@@ -1,0 +1,121 @@
+//! Project files: a folder with `project.json`, the mesh and one PNG per layer texture.
+
+use crate::document::{Document, Layer, LayerId, LayerKind};
+use crate::engine::{Engine, LayerPixels};
+use crate::mesh::Mesh;
+use anyhow::{bail, Context, Result};
+use half::f16;
+use image::{GrayImage, ImageBuffer, LumaA, RgbaImage};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum MeshSource {
+    Builtin(String),
+    File(PathBuf),
+}
+
+impl MeshSource {
+    pub fn load(&self) -> Result<Mesh> {
+        match self {
+            MeshSource::Builtin(name) => builtin_mesh(name),
+            MeshSource::File(p) => Mesh::load(p),
+        }
+    }
+}
+
+pub fn builtin_mesh(name: &str) -> Result<Mesh> {
+    match name {
+        "cube" => Ok(Mesh::rounded_cube(64, 0.12)),
+        "sphere" => Ok(Mesh::sphere(96, 48)),
+        _ => bail!("unknown built-in mesh '{name}'"),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProjectFile {
+    version: u32,
+    resolution: u32,
+    mesh: MeshSource,
+    layers: Vec<Layer>,
+    next_id: LayerId,
+}
+
+pub struct LoadedProject {
+    pub mesh: Mesh,
+    pub mesh_source: MeshSource,
+    pub resolution: u32,
+    pub doc: Document,
+    pub pixels: HashMap<LayerId, LayerPixels>,
+}
+
+pub fn save_project(dir: &Path, engine: &Engine, doc: &Document, mesh: &MeshSource) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    // Keep single-file meshes inside the project so it can be moved around.
+    let mesh = match mesh {
+        MeshSource::File(p) => {
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if (ext == "obj" || ext == "glb") && p.parent() != Some(dir) {
+                let dst = dir.join(format!("mesh.{ext}"));
+                std::fs::copy(p, &dst).with_context(|| format!("copying mesh {}", p.display()))?;
+                MeshSource::File(PathBuf::from(format!("mesh.{ext}")))
+            } else if p.parent() == Some(dir) {
+                MeshSource::File(PathBuf::from(p.file_name().unwrap()))
+            } else {
+                MeshSource::File(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            }
+        }
+        b => b.clone(),
+    };
+    let n = engine.res;
+    for layer in &doc.layers {
+        let Some(px) = engine.read_layer(layer.id) else { continue };
+        let base = dir.join(format!("layer_{}", layer.id));
+        if layer.kind == LayerKind::Paint {
+            RgbaImage::from_raw(n, n, px.a).context("layer a")?.save(base.with_extension("a.png"))?;
+            RgbaImage::from_raw(n, n, px.b).context("layer b")?.save(base.with_extension("b.png"))?;
+            let hf: &[f16] = bytemuck::cast_slice(&px.h);
+            let h16: Vec<u16> = hf.iter().map(|v| (v.to_f32().clamp(0.0, 1.0) * 65535.0 + 0.5) as u16).collect();
+            ImageBuffer::<LumaA<u16>, Vec<u16>>::from_raw(n, n, h16)
+                .context("layer h")?
+                .save(base.with_extension("h.png"))?;
+        }
+        GrayImage::from_raw(n, n, px.mask).context("mask")?.save(base.with_extension("mask.png"))?;
+    }
+    let pf = ProjectFile { version: 1, resolution: n, mesh, layers: doc.layers.clone(), next_id: doc.next_id };
+    std::fs::write(dir.join("project.json"), serde_json::to_string_pretty(&pf)?)?;
+    Ok(())
+}
+
+pub fn load_project(dir: &Path) -> Result<LoadedProject> {
+    let pf: ProjectFile = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("project.json")).context("project.json not found in folder")?,
+    )?;
+    let mesh_source = match pf.mesh {
+        MeshSource::File(p) if p.is_relative() => MeshSource::File(dir.join(p)),
+        m => m,
+    };
+    let mesh = mesh_source.load()?;
+    let n = pf.resolution;
+    let mut pixels = HashMap::new();
+    for layer in &pf.layers {
+        let base = dir.join(format!("layer_{}", layer.id));
+        let mask = image::open(base.with_extension("mask.png"))?.to_luma8();
+        let mut px = LayerPixels { size: n, a: Vec::new(), b: Vec::new(), h: Vec::new(), mask: mask.into_raw() };
+        if layer.kind == LayerKind::Paint {
+            px.a = image::open(base.with_extension("a.png"))?.to_rgba8().into_raw();
+            px.b = image::open(base.with_extension("b.png"))?.to_rgba8().into_raw();
+            let h = image::open(base.with_extension("h.png"))?.to_luma_alpha16().into_raw();
+            let hf: Vec<f16> = h.iter().map(|v| f16::from_f32(*v as f32 / 65535.0)).collect();
+            px.h = bytemuck::cast_slice(&hf).to_vec();
+        }
+        pixels.insert(layer.id, px);
+    }
+    let doc = Document {
+        selected: pf.layers.last().map(|l| l.id),
+        layers: pf.layers,
+        next_id: pf.next_id,
+    };
+    Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels })
+}

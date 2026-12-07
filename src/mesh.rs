@@ -1,0 +1,393 @@
+//! Mesh loading (OBJ / glTF), a procedural default mesh, and per-vertex
+//! attributes the painter needs: tangents and a convexity ("curvature") value.
+
+use anyhow::{bail, Context, Result};
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec2, Vec3};
+use std::collections::HashMap;
+use std::path::Path;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct Vertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    /// xyz = tangent along +U, w = handedness so that B(+V, image-down) = cross(N, T) * w
+    pub tangent: [f32; 4],
+    /// 0.5 = flat, >0.5 convex, <0.5 concave
+    pub curvature: f32,
+}
+
+#[derive(Clone)]
+pub struct Mesh {
+    pub name: String,
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+}
+
+impl Mesh {
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    /// Loads OBJ, glTF or GLB. All sub-meshes are merged into one texture set.
+    pub fn load(path: &Path) -> Result<Mesh> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut mesh = match ext.as_str() {
+            "obj" => load_obj(path)?,
+            "gltf" | "glb" => load_gltf(path)?,
+            _ => bail!("Unsupported mesh format '.{ext}' (use .obj, .gltf or .glb)"),
+        };
+        mesh.name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "mesh".into());
+        mesh.finalize();
+        Ok(mesh)
+    }
+
+    /// Centers the mesh, scales it to unit radius and computes tangents + curvature.
+    pub fn finalize(&mut self) {
+        self.normalize_scale();
+        self.compute_tangents();
+        self.compute_curvature();
+    }
+
+    fn normalize_scale(&mut self) {
+        if self.vertices.is_empty() {
+            return;
+        }
+        let mut min = Vec3::splat(f32::MAX);
+        let mut max = Vec3::splat(f32::MIN);
+        for v in &self.vertices {
+            let p = Vec3::from(v.pos);
+            min = min.min(p);
+            max = max.max(p);
+        }
+        let center = (min + max) * 0.5;
+        let radius = self
+            .vertices
+            .iter()
+            .map(|v| (Vec3::from(v.pos) - center).length())
+            .fold(0.0f32, f32::max)
+            .max(1e-6);
+        for v in &mut self.vertices {
+            v.pos = ((Vec3::from(v.pos) - center) / radius).into();
+        }
+    }
+
+    pub fn compute_smooth_normals(&mut self) {
+        let mut acc = vec![Vec3::ZERO; self.vertices.len()];
+        for t in self.indices.chunks_exact(3) {
+            let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            let pa = Vec3::from(self.vertices[a].pos);
+            let n = (Vec3::from(self.vertices[b].pos) - pa)
+                .cross(Vec3::from(self.vertices[c].pos) - pa);
+            acc[a] += n;
+            acc[b] += n;
+            acc[c] += n;
+        }
+        for (v, n) in self.vertices.iter_mut().zip(acc) {
+            v.normal = n.normalize_or(Vec3::Y).into();
+        }
+    }
+
+    fn compute_tangents(&mut self) {
+        let n = self.vertices.len();
+        let mut tan = vec![Vec3::ZERO; n];
+        let mut bit = vec![Vec3::ZERO; n];
+        for t in self.indices.chunks_exact(3) {
+            let i = [t[0] as usize, t[1] as usize, t[2] as usize];
+            let p: [Vec3; 3] = i.map(|k| Vec3::from(self.vertices[k].pos));
+            let w: [Vec2; 3] = i.map(|k| Vec2::from(self.vertices[k].uv));
+            let e1 = p[1] - p[0];
+            let e2 = p[2] - p[0];
+            let d1 = w[1] - w[0];
+            let d2 = w[2] - w[0];
+            let det = d1.x * d2.y - d2.x * d1.y;
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let r = 1.0 / det;
+            let sdir = (e1 * d2.y - e2 * d1.y) * r;
+            let tdir = (e2 * d1.x - e1 * d2.x) * r;
+            for k in i {
+                tan[k] += sdir;
+                bit[k] += tdir;
+            }
+        }
+        for (k, v) in self.vertices.iter_mut().enumerate() {
+            let nrm = Vec3::from(v.normal);
+            let mut t = tan[k] - nrm * nrm.dot(tan[k]);
+            if t.length_squared() < 1e-12 {
+                t = nrm.any_orthonormal_vector();
+            }
+            let t = t.normalize();
+            let w = if nrm.cross(t).dot(bit[k]) < 0.0 { -1.0 } else { 1.0 };
+            v.tangent = [t.x, t.y, t.z, w];
+        }
+    }
+
+    /// Per-vertex convexity from welded topology. Vertices split by UV seams or
+    /// hard edges are welded by position so hard edges register as sharp.
+    fn compute_curvature(&mut self) {
+        let n = self.vertices.len();
+        if n == 0 {
+            return;
+        }
+        let quant = |p: Vec3| -> (i32, i32, i32) {
+            let s = 1e5;
+            ((p.x * s).round() as i32, (p.y * s).round() as i32, (p.z * s).round() as i32)
+        };
+        let mut weld_map: HashMap<(i32, i32, i32), u32> = HashMap::new();
+        let mut weld = vec![0u32; n];
+        let mut wpos: Vec<Vec3> = Vec::new();
+        let mut wnrm: Vec<Vec3> = Vec::new();
+        for (i, v) in self.vertices.iter().enumerate() {
+            let p = Vec3::from(v.pos);
+            let id = *weld_map.entry(quant(p)).or_insert_with(|| {
+                wpos.push(p);
+                wnrm.push(Vec3::ZERO);
+                (wpos.len() - 1) as u32
+            });
+            weld[i] = id;
+            wnrm[id as usize] += Vec3::from(v.normal);
+        }
+        for nn in &mut wnrm {
+            *nn = nn.normalize_or(Vec3::Y);
+        }
+        let wn = wpos.len();
+        let mut sum = vec![0.0f32; wn];
+        let mut cnt = vec![0u32; wn];
+        for t in self.indices.chunks_exact(3) {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let (a, b) = (weld[a as usize] as usize, weld[b as usize] as usize);
+                if a == b {
+                    continue;
+                }
+                let d = wpos[b] - wpos[a];
+                let l2 = d.length_squared().max(1e-12);
+                let k = (wnrm[b] - wnrm[a]).dot(d) / l2;
+                sum[a] += k;
+                cnt[a] += 1;
+                sum[b] += k;
+                cnt[b] += 1;
+            }
+        }
+        let curv: Vec<f32> = (0..wn)
+            .map(|i| if cnt[i] > 0 { sum[i] / cnt[i] as f32 } else { 0.0 })
+            .collect();
+        // Robust normalization: 95th percentile of |k| maps to 0.5 offset.
+        let mut abs: Vec<f32> = curv.iter().map(|c| c.abs()).filter(|c| *c > 1e-4).collect();
+        abs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let scale = if abs.is_empty() {
+            1.0
+        } else {
+            abs[((abs.len() as f32 * 0.95) as usize).min(abs.len() - 1)].max(1e-4)
+        };
+        for (i, v) in self.vertices.iter_mut().enumerate() {
+            let k = curv[weld[i] as usize] / scale;
+            v.curvature = (0.5 + 0.5 * k).clamp(0.0, 1.0);
+        }
+    }
+
+    /// A rounded cube with one UV island per face (laid out in a 3x3 atlas).
+    /// Good default: flat areas, convex edges and clean UVs.
+    pub fn rounded_cube(subdiv: u32, bevel: f32) -> Mesh {
+        let faces: [(Vec3, Vec3, Vec3); 6] = [
+            (Vec3::X, -Vec3::Z, Vec3::Y),
+            (-Vec3::X, Vec3::Z, Vec3::Y),
+            (Vec3::Y, Vec3::X, -Vec3::Z),
+            (-Vec3::Y, Vec3::X, Vec3::Z),
+            (Vec3::Z, Vec3::X, Vec3::Y),
+            (-Vec3::Z, -Vec3::X, Vec3::Y),
+        ];
+        let inner = 1.0 - bevel;
+        let cell = 1.0 / 3.0;
+        let pad = 0.012;
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for (fi, (n, u, v)) in faces.iter().enumerate() {
+            let base = vertices.len() as u32;
+            let (cx, cy) = ((fi % 3) as f32 * cell, (fi / 3) as f32 * cell);
+            for j in 0..=subdiv {
+                for i in 0..=subdiv {
+                    let s = i as f32 / subdiv as f32;
+                    let t = j as f32 / subdiv as f32;
+                    let p = *n + *u * (s * 2.0 - 1.0) + *v * (t * 2.0 - 1.0);
+                    let c = p.clamp(Vec3::splat(-inner), Vec3::splat(inner));
+                    let nrm = (p - c).normalize();
+                    let pos = c + nrm * bevel;
+                    let uv = [
+                        cx + pad + s * (cell - 2.0 * pad),
+                        cy + pad + (1.0 - t) * (cell - 2.0 * pad),
+                    ];
+                    vertices.push(Vertex {
+                        pos: pos.into(),
+                        normal: nrm.into(),
+                        uv,
+                        ..Default::default()
+                    });
+                }
+            }
+            let row = subdiv + 1;
+            for j in 0..subdiv {
+                for i in 0..subdiv {
+                    let a = base + j * row + i;
+                    let b = a + 1;
+                    let c = a + row + 1;
+                    let d = a + row;
+                    indices.extend_from_slice(&[a, b, c, a, c, d]);
+                }
+            }
+        }
+        let mut m = Mesh { name: "Rounded Cube".into(), vertices, indices };
+        m.finalize();
+        m
+    }
+
+    /// UV sphere (single island, seam at the back).
+    pub fn sphere(segments: u32, rings: u32) -> Mesh {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for r in 0..=rings {
+            let v = r as f32 / rings as f32;
+            let theta = v * std::f32::consts::PI;
+            for s in 0..=segments {
+                let u = s as f32 / segments as f32;
+                let phi = u * std::f32::consts::TAU;
+                let n = Vec3::new(-theta.sin() * phi.cos(), theta.cos(), theta.sin() * phi.sin());
+                vertices.push(Vertex { pos: n.into(), normal: n.into(), uv: [u, v], ..Default::default() });
+            }
+        }
+        let row = segments + 1;
+        for r in 0..rings {
+            for s in 0..segments {
+                let a = r * row + s;
+                let b = a + row;
+                indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+        let mut m = Mesh { name: "Sphere".into(), vertices, indices };
+        m.finalize();
+        m
+    }
+}
+
+fn load_obj(path: &Path) -> Result<Mesh> {
+    let (models, _) = tobj::load_obj(
+        path,
+        &tobj::LoadOptions { single_index: true, triangulate: true, ..Default::default() },
+    )
+    .with_context(|| format!("reading {}", path.display()))?;
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut missing_normals = false;
+    for m in &models {
+        let mesh = &m.mesh;
+        if mesh.texcoords.is_empty() {
+            bail!("'{}' has no UVs. Unwrap the mesh before painting.", m.name);
+        }
+        let base = vertices.len() as u32;
+        let count = mesh.positions.len() / 3;
+        if mesh.normals.len() != mesh.positions.len() {
+            missing_normals = true;
+        }
+        for i in 0..count {
+            let normal = if mesh.normals.len() == mesh.positions.len() {
+                [mesh.normals[i * 3], mesh.normals[i * 3 + 1], mesh.normals[i * 3 + 2]]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            vertices.push(Vertex {
+                pos: [mesh.positions[i * 3], mesh.positions[i * 3 + 1], mesh.positions[i * 3 + 2]],
+                normal,
+                // OBJ has V pointing up; textures here are stored top-down.
+                uv: [mesh.texcoords[i * 2], 1.0 - mesh.texcoords[i * 2 + 1]],
+                ..Default::default()
+            });
+        }
+        indices.extend(mesh.indices.iter().map(|i| i + base));
+    }
+    if vertices.is_empty() {
+        bail!("OBJ contains no geometry");
+    }
+    let mut m = Mesh { name: String::new(), vertices, indices };
+    if missing_normals {
+        m.compute_smooth_normals();
+    }
+    Ok(m)
+}
+
+fn load_gltf(path: &Path) -> Result<Mesh> {
+    let (doc, buffers, _) =
+        gltf::import(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut missing_normals = false;
+
+    fn visit(
+        node: gltf::Node,
+        parent: Mat4,
+        buffers: &[gltf::buffer::Data],
+        vertices: &mut Vec<Vertex>,
+        indices: &mut Vec<u32>,
+        missing_normals: &mut bool,
+    ) -> Result<()> {
+        let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+        let nmat = world.inverse().transpose();
+        if let Some(mesh) = node.mesh() {
+            for prim in mesh.primitives() {
+                if prim.mode() != gltf::mesh::Mode::Triangles {
+                    continue;
+                }
+                let reader = prim.reader(|b| Some(&buffers[b.index()]));
+                let Some(pos) = reader.read_positions() else { continue };
+                let pos: Vec<[f32; 3]> = pos.collect();
+                let Some(uvs) = reader.read_tex_coords(0) else {
+                    bail!("mesh '{}' has no UVs. Unwrap it before painting.", mesh.name().unwrap_or("?"));
+                };
+                let uvs: Vec<[f32; 2]> = uvs.into_f32().collect();
+                let nrm: Option<Vec<[f32; 3]>> = reader.read_normals().map(|n| n.collect());
+                if nrm.is_none() {
+                    *missing_normals = true;
+                }
+                let base = vertices.len() as u32;
+                for i in 0..pos.len() {
+                    let p = world.transform_point3(Vec3::from(pos[i]));
+                    let n = nrm
+                        .as_ref()
+                        .map(|n| nmat.transform_vector3(Vec3::from(n[i])).normalize_or(Vec3::Y))
+                        .unwrap_or(Vec3::Y);
+                    vertices.push(Vertex { pos: p.into(), normal: n.into(), uv: uvs[i], ..Default::default() });
+                }
+                match reader.read_indices() {
+                    Some(ix) => indices.extend(ix.into_u32().map(|i| i + base)),
+                    None => indices.extend((0..pos.len() as u32).map(|i| i + base)),
+                }
+            }
+        }
+        for child in node.children() {
+            visit(child, world, buffers, vertices, indices, missing_normals)?;
+        }
+        Ok(())
+    }
+
+    let scene = doc.default_scene().or_else(|| doc.scenes().next()).context("glTF has no scene")?;
+    for node in scene.nodes() {
+        visit(node, Mat4::IDENTITY, &buffers, &mut vertices, &mut indices, &mut missing_normals)?;
+    }
+    if vertices.is_empty() {
+        bail!("glTF contains no triangle geometry");
+    }
+    let mut m = Mesh { name: String::new(), vertices, indices };
+    if missing_normals {
+        m.compute_smooth_normals();
+    }
+    Ok(m)
+}

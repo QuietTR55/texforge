@@ -1,0 +1,30 @@
+//! TexForge — a GPU 3D texture painter.
+
+/// Re-exported so the app, the engine and egui all share one wgpu version.
+pub use eframe::egui_wgpu::wgpu;
+
+pub mod camera;
+pub mod document;
+pub mod engine;
+pub mod export;
+pub mod mesh;
+pub mod project;
+
+/// Creates a headless device (used by tests and the CLI).
+pub fn headless_device() -> anyhow::Result<(wgpu::Device, wgpu::Queue, String)> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    }))?;
+    let info = adapter.get_info();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("texforge"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::default(),
+        ..Default::default()
+    }))?;
+    Ok((device, queue, format!("{} ({:?})", info.name, info.backend)))
+}

@@ -1,0 +1,40 @@
+[package]
+name = "texforge"
+version = "0.1.0"
+edition = "2021"
+description = "Open-source GPU 3D texture painter"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/QuietTR55/texforge"
+
+[lib]
+name = "texforge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "texforge"
+path = "src/main.rs"
+
+[[bin]]
+name = "texforge-headless"
+path = "src/headless.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11", "persistence"] }
+glam = { version = "0.34", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga"] }
+tobj = "4"
+gltf = "1.4"
+rfd = "0.18"
+pollster = "0.4"
+env_logger = "0.11"
+log = "0.4"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+half = { version = "2", features = ["bytemuck"] }
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
