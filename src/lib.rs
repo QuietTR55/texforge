@@ -10,6 +10,7 @@ pub mod engine;
 pub mod export;
 pub mod mesh;
 pub mod project;
+pub mod smart_material;
 
 /// Creates a headless device (used by tests and the CLI).
 pub fn headless_device() -> anyhow::Result<(wgpu::Device, wgpu::Queue, String)> {
