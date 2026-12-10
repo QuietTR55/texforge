@@ -14,7 +14,7 @@ procedural generators, and export game-ready texture sets.
 | GPU | **wgpu** (WGSL) | Metal on macOS, Vulkan/DX12 elsewhere, WebGPU later from the same code |
 | UI | **egui / eframe** | Immediate-mode, shares the wgpu device so the viewport is a zero-copy texture |
 | Math | glam | |
-| Mesh I/O | tobj, gltf | OBJ, glTF, GLB |
+| Mesh I/O | tobj, gltf, fbxcel | OBJ, glTF, GLB, binary FBX |
 
 There's no compute shader dependency: everything is render passes, so it runs on any
 wgpu backend (it is tested on a software Vulkan driver in CI-like conditions).
@@ -24,6 +24,7 @@ wgpu backend (it is tested on a software Vulkan driver in CI-like conditions).
 ```bash
 cargo run --release            # editor
 cargo run --release --bin texforge-headless out/   # scripted demo: paints, renders, exports to out/
+cargo run --release --bin texforge-export -- my.tfproj out/ --template Unreal   # export from a build pipeline
 cargo test --release           # mesh loading + GPU painting tests
 ```
 
@@ -31,46 +32,93 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
 
 ## Features
 
+### Painting
+
 - **Projection painting.** The brush works in screen space, and each texel projects its
   3D position through the camera. Strokes wrap across UV seams and hard edges with no visible
   seams. A depth test against the viewport stops paint from reaching hidden surfaces, and
-  angle fade softens paint on surfaces that face away from the camera.
+  angle fade softens paint on surfaces that face away from the camera. It works with
+  perspective and orthographic cameras.
+- **2D texture view.** Paint directly in UV space next to (or instead of) the 3D view, with
+  pan/zoom, channel modes and a UV wireframe. Strokes show up in both views at once.
 - **Channels:** base color, roughness, metallic, and height. Each brush channel can be turned
   on or off, so you can, for example, paint roughness only or carve height only.
 - **Brush:** size, hardness, flow (builds up within a stroke), opacity (cap per stroke),
-  spacing, angle fade; paint/erase; material presets.
+  spacing, angle fade, flow and size jitter; paint/erase; material presets.
+- **Brush presets:** eight built-ins (hard round, soft airbrush, grunge dirt, scratches,
+  spatter, chalk, height bump, eraser) plus your own, saved with their alpha.
+- **Pen pressure** to size and/or flow, with a minimum and a curve.
 - **Brush alphas:** built-in stamps (Square, Spatter, Grunge, Scratches) or any image, with
   rotation, follow-stroke, angle/size jitter and scatter.
+- **Stencils:** a screen-space image that masks the brush; move, scale and rotate it in the
+  viewport, tiled or not.
+- **Clone tool:** copy a layer's content from a source offset you set with Ctrl+click.
+- **Polygon fill:** fill a triangle, a connected mesh part, a UV island or the whole mesh
+  with the brush material (or clear it), on content or masks. Drag a rectangle to fill many
+  faces; the faces under the cursor are highlighted first.
 - **Symmetry** across the object's X, Y and Z planes, **lazy mouse**, Shift+click straight
   lines, and an **eyedropper** that copies the material under the cursor into the brush.
-- **Layers:** paint, fill and adjustment layers. Every layer has a paintable mask, plus
-  visibility (Alt+click to solo), opacity, color blend modes (Normal/Multiply/Screen/Overlay/Add)
-  and additive height. Drag to reorder, double-click to rename. Images can be imported as a
+
+### Layers and materials
+
+- **Layers:** paint, fill, adjustment and filter layers, and folders. Every layer has a
+  paintable mask, plus visibility (Alt+click to solo), opacity, color blend modes
+  (Normal/Multiply/Screen/Overlay/Add) and additive height. Drag to reorder (also into and
+  out of folders), double-click to rename, lock, thumbnails. Images can be imported as a
   paint layer in any channel.
+- **Folders** blend their contents as one, with their own blend mode, opacity, mask and
+  generator.
+- **Merge down and flatten**, both undoable.
 - **Adjustment layers:** hue, saturation, brightness, contrast, roughness and metallic
   offsets applied to everything below, shaped by the layer's mask and generator.
-- **Mask generators** (fill and adjustment layers): Edges (wear), Cavity (dirt), Top (dust),
-  Noise, Gradient (height), each with level, contrast, noise breakup and invert. These use
-  baked per-texel position, normal and curvature.
-- **Undo/redo** for strokes, mask operations and every layer change: adding, deleting,
-  duplicating, reordering and editing properties. Pixel undo swaps GPU snapshots, so nothing
-  is read back to the CPU, and a deleted layer keeps its textures until its undo step expires.
-  History is capped by GPU memory (1.5 GB by default, Edit menu) and survives resolution
-  changes.
-- **UV dilation:** islands are padded by 12 px, so mipmaps and bilinear filtering don't bleed
-  across seams.
-- **Viewport:** PBR shading with image-based lighting from an analytic studio environment,
-  normals derived from height, ACES tone mapping, trilinear/anisotropic mipmapped sampling,
-  a wireframe overlay, and views for base color, roughness, metallic, height, normal,
-  curvature and a UV checker.
-- **Export:** BaseColor (sRGB), Roughness, Metallic, packed ORM, Unity Metallic+Smoothness,
-  Height (16-bit in PNG), and a Normal map in OpenGL or DirectX convention. Presets for
-  Unreal, Unity, Godot and glTF; PNG or TGA; any output size.
-- **Projects:** a `.tfproj` folder holding JSON, the mesh, and one PNG per layer texture
-  (16-bit height). Unsaved changes are guarded on close/new/open, autosaved every three
-  minutes for crash recovery, and recent projects are one click away. Drop a mesh or a
-  `.tfproj` folder on the window to open it.
+- **Filter layers:** blur and sharpen everything below, shaped by a mask and generator.
+- **Fill layers** take each channel from a constant, an image (UV projection with tiling,
+  offset and rotation, or triplanar) or a procedural pattern (noise, cells, fractal noise).
+- **Smart materials:** save fill and adjustment layers (with their generators and images) as
+  a `.tfmat` in your library and apply them to any project in one undoable step. Six
+  built-ins: painted metal, rusty iron, worn plastic, dusty surface, gold, rubber. Paint
+  layers and hand-painted masks are not included.
+- **Mask generators** (fill, adjustment, filter layers and folders): Edges (wear), Cavity
+  (dirt), Top (dust), Noise, Gradient (height), AO dirt, Thickness, World-space gradient,
+  Edge wear with a width in world units, and a directional Light. Each has level, contrast,
+  noise breakup and invert.
+- **Mesh map baking:** ambient occlusion and thickness, baked on the GPU in the background
+  and saved with the project. Baked AO also shades the viewport and can be exported.
+- **Undo/redo** for strokes, fills, mask operations and every layer change: adding, deleting,
+  duplicating, reordering, merging and editing properties. Pixel undo swaps GPU snapshots, so
+  nothing is read back to the CPU, and a deleted layer keeps its textures until its undo step
+  expires. History is capped by GPU memory (1.5 GB by default, Edit menu) and survives
+  resolution changes.
+
+### Viewport
+
+- PBR shading with image-based lighting from built-in environments (studio, outdoor sky,
+  neutral) or your own `.hdr`/`.exr`, with rotation, exposure and intensity.
+- Environment background with blur, directional shadows, SSAO, and ACES, Filmic or linear
+  tone mapping.
+- Orthographic or perspective camera, field of view, frame the mesh or orbit around the
+  point under the cursor.
+- Trilinear/anisotropic mipmapped sampling, normals derived from height, a wireframe
+  overlay, and views for base color, roughness, metallic, height, normal, curvature and a UV
+  checker.
+
+### Files and export
+
+- **Export templates:** pack any channel (base color, roughness, metallic, height, normal,
+  baked AO, constants, each optionally inverted) into any output file, with `$project`,
+  `$mesh` and `$map` name patterns. Built-in templates for Unreal, Unity, Godot and glTF, and
+  your own saved as JSON.
+- PNG (8/16-bit), TGA and EXR (half/float), any output size, configurable UV padding
+  (including infinite), Normal map in OpenGL or DirectX convention. Export settings are saved
+  with the project.
+- **Projects:** a `.tfproj` folder holding JSON, the mesh, one PNG per layer texture (16-bit
+  height), the images used by fills, and the baked maps. Unsaved changes are guarded on
+  close/new/open, autosaved every three minutes for crash recovery, and recent projects are
+  one click away. Drop a mesh or a `.tfproj` folder on the window to open it.
+- **Meshes:** OBJ, glTF/GLB and binary FBX; reload the mesh from disk while keeping layers.
 - **Resolution:** 512 to 4096. Changing it resamples every layer.
+- **UV dilation:** islands are padded in the viewport so mipmaps and bilinear filtering
+  don't bleed across seams.
 
 ### Controls
 
@@ -82,10 +130,17 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
 | Scroll | Zoom |
 | `[` `]` | Brush size |
 | Shift + click | Straight line from the end of the last stroke |
-| `B` / `E` | Paint / Erase |
+| `B` / `E` / `C` | Paint / Erase / Clone |
+| Ctrl + click (Clone) | Set the clone source |
+| `G` | Polygon fill (click to fill, drag a rectangle for many faces) |
+| `S` + left / right drag | Move / scale and rotate the stencil |
 | `I` | Pick material from the model |
 | `M` | Toggle content / mask |
-| `F` | Frame mesh |
+| `F` / `Home` | Frame mesh (in the 2D view, `Home` fits the texture) |
+| Shift + `F` | Orbit around the point under the cursor |
+| `5` | Orthographic / perspective |
+| `F2` / `F3` / `F4` | 3D / 2D / split view |
+| Space + drag (2D view) | Pan |
 | `W` | Toggle wireframe |
 | `1` / `3` / `7` | Front / right / top view (Ctrl: opposite side) |
 | Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z | Undo / Redo |
@@ -96,14 +151,21 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
 ```
 src/
   engine.rs      GPU core: bake, dab stamping, stroke apply, composite, dilate, viewport, readback
+  engine/        Engine features in child modules: brush (stencil, clone), fill (polygon fill),
+                 layers (folders, filters, merge, thumbnails), materials (image fills),
+                 bake (AO, thickness), viewport (IBL, shadows, SSAO), uvview (2D view), io
   document.rs    Layer stack, brush, materials (pure data, serde)
-  mesh.rs        OBJ/glTF loading, procedural meshes, tangents, curvature
-  camera.rs      Orbit camera, picking rays, axis views
+  mesh.rs        OBJ/glTF/FBX loading, procedural meshes, tangents, curvature
+  bvh.rs         Ray-cast acceleration; mesh_topology.rs: mesh parts and UV islands
+  camera.rs      Orbit camera (perspective/ortho), picking rays, axis views
   alpha.rs       Brush alphas (built-in stamps, image loading, mips)
-  export.rs      Texture-set export and engine presets
+  presets.rs     Brush presets
+  environment.rs HDRI loading and built-in environments
+  export.rs      Texture-set export; export_template.rs: channel-packing templates
+  smart_material.rs  Smart materials (.tfmat)
   project.rs     Save/load .tfproj, map import
-  app.rs         egui editor
-  shaders/       bake · dab · apply · composite · dilate · mip · viewport · blit (WGSL)
+  app.rs, app/   egui editor
+  shaders/       WGSL, one file per pass family
 ```
 
 **One stroke, per frame:**
@@ -128,11 +190,9 @@ store only the mask (4 MB).
 ## Roadmap (not implemented yet)
 
 - Texture sets / multiple materials per mesh, UDIMs
-- High→low poly baking (AO, curvature, thickness, ID) instead of per-vertex curvature
-- Stencils, tablet pressure
-- Image-based fills (triplanar), smart materials, HDRI environments
-- Layer folders, anchors, blur/sharpen filters
-- Viewport shadows
+- High→low poly baking (normal, AO, curvature, ID from a high-poly mesh)
+- Smudge tool, anchors, nested folders
+- Viewport ground shadows, dirty-rect painting for faster 4096² strokes
 
 ## License
 
