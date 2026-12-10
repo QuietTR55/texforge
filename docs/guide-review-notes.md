@@ -20,36 +20,37 @@ Items are things that are unclear, inconsistent, stale, or missing.
 5. **Stale hard-coded label.** The export padding option is labelled "12 px (default)"
    (`src/app/export.rs`), but the default is `Padding::ENGINE`, which comes from `DILATE_RADIUS`
    (`src/engine.rs`). Change the label to read the constant, or it will go stale.
+   Fixed: the label comes from `Padding::label`, which marks `Padding::ENGINE`.
 
 ## Inconsistent labels
 
-6. **Polygon fill naming.** The toggle is "Polygon Fill (G)" (`src/app/fill.rs`, title case). The
+Fixed. 6. **Polygon fill naming.** The toggle is "Polygon Fill (G)" (`src/app/fill.rs`, title case). The
    shortcut description says "Polygon fill mode (toggle)", and the README says "Polygon fill".
    Pick one.
-7. **Eyedropper naming.** The shortcut is described as "Eyedropper: pick the material under the
+Fixed. 7. **Eyedropper naming.** The shortcut is described as "Eyedropper: pick the material under the
    cursor", the button is "Pick (I)", and its tooltip says it copies color, roughness and metallic
    (not height). Pick one name and make the tooltip match.
-8. **Two "pick" modes.** The brush has "Pick (I)" and the color-selection generator has "Pick".
+Fixed. 8. **Two "pick" modes.** The brush has "Pick (I)" and the color-selection generator has "Pick".
    Both change what a click on the model does. The tooltips explain this, but the names collide.
-9. **"Paint with" vs "Pick up as brush material".** The Materials window uses "Paint with" for a
+Fixed. 9. **"Paint with" vs "Pick up as brush material".** The Materials window uses "Paint with" for a
    smart material's first fill layer, and the layer panel uses "Pick up as brush material" for a
    fill layer with its sources. They do similar things and read as synonyms.
-10. **Duplicate controls.** "Load HDRI…" appears in the View menu and again in "Environment & tone".
+Fixed. 10. **Duplicate controls.** "Load HDRI…" appears in the View menu and again in "Environment & tone".
     "Frame mesh   F / Home" in the View menu and "Frame mesh (F)" in the Camera section use
     different key text.
 11. **Bake units.** The "Samples" drop-down shows "N directions", but the label says "Samples".
     "AO distance" and "Max thickness" say "relative to the mesh radius" only in tooltips.
 12. **Height row.** The layer properties show a "Height" label next to a checkbox "Add to layers
     below". The label does not say what the checkbox does until you read the rest of the sentence.
-13. **Folder lock.** The padlock tooltip says "Locked: no painting, mask changes or deletion". It
+Fixed. 13. **Folder lock.** (The tooltip now says folder locks don't cover members.) The padlock tooltip says "Locked: no painting, mask changes or deletion". It
     does not say that locking a folder does not lock its members (a known limit in `TODO.md`).
 
 ## Confusing behaviour
 
-14. **Clone tool in the 2D view.** The Clone button stays active in the 2D layout and the status
+Fixed (verified): 14. **Clone tool in the 2D view.** Clone works in the 2D view (`uv_clone_start` in `src/app/uvview.rs`); the guide and TODO.md were out of date. The Clone button stays active in the 2D layout and the status
     line asks for a Ctrl+click source, but `TODO.md` says clone does not work in the 2D view.
     Either disable the tool there or say so in the UI.
-15. **Export button depends on history.** "Export to {folder}" only appears after one export has
+Fixed. 15. **Export button depends on history.** "Export to {folder}" only appears after one export has
     picked a folder (`src/app/export.rs`). Nothing explains this, and the disabled "Export to
     folder…" has no tooltip.
 16. **Reload mesh from disk** is disabled unless the mesh came from a file, with no tooltip
@@ -64,7 +65,7 @@ Items are things that are unclear, inconsistent, stale, or missing.
 
 ## Missing or expected but not present
 
-20. **No shortcuts for layer actions.** Add paint/fill/adjust layer, duplicate, delete, merge down,
+Fixed. 20. **No shortcuts for layer actions.** (Add paint, fill, duplicate, delete, merge down, flatten, save as, and bookmarks 1 to 9.) Add paint/fill/adjust layer, duplicate, delete, merge down,
     flatten and folder creation have no default keys. "Save project as…" has none either.
 21. **Emissive and opacity channels** are absent from the brush channels, the layer properties and
     the export templates. These are expected by artists coming from Substance Painter (`TODO.md`).

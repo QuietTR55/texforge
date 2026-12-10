@@ -12,7 +12,11 @@ const THUMB_PX: f32 = 24.0;
 /// A padlock the user can click. Returns true if it was clicked.
 fn lock_toggle(ui: &mut egui::Ui, locked: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::click());
-    let resp = resp.on_hover_text(if locked { "Locked: no painting, mask changes or deletion" } else { "Lock layer" });
+    let resp = resp.on_hover_text(if locked {
+        "Locked: no painting, mask changes or deletion. Locking a folder does not lock the layers inside it"
+    } else {
+        "Lock layer (locking a folder does not lock its members)"
+    });
     let col = if locked { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color().gamma_multiply(0.6) };
     let p = ui.painter();
     let body = egui::Rect::from_min_max(rect.left_top() + Vec2::new(1.0, 7.0), rect.right_bottom() - Vec2::new(1.0, 1.0));
@@ -107,25 +111,35 @@ impl TexForgeApp {
                 .on_hover_text("Merge the layer into the paint layer below it (bakes blend mode, opacity and masks)")
                 .clicked()
             {
-                self.commit_layer_edit();
-                if let Some(id) = self.doc.selected {
-                    if self.engine.merge_down(&mut self.doc, id).is_some() {
-                        self.status = "Merged down".into();
-                    }
-                }
+                self.merge_selected_down();
             }
             if ui
                 .add_enabled(Engine::can_flatten(&self.doc), egui::Button::new("Flatten"))
                 .on_hover_text("Replace the whole stack with one paint layer of what you see (undoable)")
                 .clicked()
             {
-                self.commit_layer_edit();
-                self.autosave_before_risky();
-                if self.engine.flatten(&mut self.doc).is_some() {
-                    self.status = "Flattened the layer stack".into();
-                }
+                self.flatten_stack();
             }
         });
+    }
+
+    /// Merge down (Ctrl+Alt+M and the stack button): the selected layer into the one below.
+    pub(super) fn merge_selected_down(&mut self) {
+        self.commit_layer_edit();
+        if let Some(id) = self.doc.selected {
+            if self.engine.merge_down(&mut self.doc, id).is_some() {
+                self.status = "Merged down".into();
+            }
+        }
+    }
+
+    /// Flatten (Ctrl+Alt+E and the stack button): the whole stack becomes one paint layer.
+    pub(super) fn flatten_stack(&mut self) {
+        self.commit_layer_edit();
+        self.autosave_before_risky();
+        if self.engine.flatten(&mut self.doc).is_some() {
+            self.status = "Flattened the layer stack".into();
+        }
     }
 
     /// Id and name of every folder that `for_layer` may be put into: not the layer itself

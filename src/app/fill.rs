@@ -1,4 +1,4 @@
-//! Polygon Fill tool: click a face, part or UV island to fill it with the brush material,
+//! Polygon fill tool: click a face, part or UV island to fill it with the brush material,
 //! or drag a rectangle to fill every face in it. The faces a click would fill are tinted in
 //! the viewport. While it's on, Paint fills and Erase clears (white / black on a mask).
 
@@ -30,7 +30,7 @@ const DRAG_THRESHOLD: f32 = 4.0;
 impl TexForgeApp {
     pub(super) fn fill_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.toggle_value(&mut self.fill.active, "Polygon Fill (G)").on_hover_text(
+            ui.toggle_value(&mut self.fill.active, "Polygon fill (G)").on_hover_text(
                 "Click to fill a triangle, part, UV island or the whole mesh with the brush material. \
                  Drag a rectangle to fill every face in it. Paint fills, Erase clears. B returns to the brush.",
             );

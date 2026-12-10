@@ -208,7 +208,7 @@ impl TexForgeApp {
                         if thumb_button(ui, builtin_thumbs[i], sm.swatch, &sm.name).on_hover_text(&sm.description).clicked() {
                             action = Some(Action::Builtin(i));
                         }
-                        if ui.small_button("Paint with").on_hover_text("Load its first fill layer into the brush").clicked() {
+                        if ui.small_button("Load into brush").on_hover_text("Load its first fill layer into the brush").clicked() {
                             action = Some(Action::PaintBuiltin(i));
                         }
                     });
@@ -234,7 +234,7 @@ impl TexForgeApp {
                         if thumb_button(ui, library_thumbs[i], e.swatch, &e.name).on_hover_text(e.path.display().to_string()).clicked() {
                             action = Some(Action::File(e.path.clone()));
                         }
-                        if ui.small_button("Paint with").on_hover_text("Load its first fill layer into the brush").clicked() {
+                        if ui.small_button("Load into brush").on_hover_text("Load its first fill layer into the brush").clicked() {
                             action = Some(Action::PaintFile(e.path.clone()));
                         }
                         if ui.small_button("Delete").clicked() {

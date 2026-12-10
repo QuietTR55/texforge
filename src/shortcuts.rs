@@ -49,6 +49,22 @@ pub enum Action {
     Help,
     CopyLayer,
     PasteLayer,
+    NewPaintLayer,
+    NewFillLayer,
+    DuplicateLayer,
+    DeleteLayer,
+    MergeDown,
+    Flatten,
+    SaveProjectAs,
+    Bookmark1,
+    Bookmark2,
+    Bookmark3,
+    Bookmark4,
+    Bookmark5,
+    Bookmark6,
+    Bookmark7,
+    Bookmark8,
+    Bookmark9,
 }
 
 const CMD: u8 = 1;
@@ -57,7 +73,7 @@ const ALT: u8 = 4;
 
 impl Action {
     /// All actions, in the order the editor lists them.
-    pub const ALL: [Action; 37] = [
+    pub const ALL: [Action; 53] = [
         Action::ToolPaint,
         Action::ToolErase,
         Action::ToolClone,
@@ -95,6 +111,22 @@ impl Action {
         Action::Help,
         Action::CopyLayer,
         Action::PasteLayer,
+        Action::NewPaintLayer,
+        Action::NewFillLayer,
+        Action::DuplicateLayer,
+        Action::DeleteLayer,
+        Action::MergeDown,
+        Action::Flatten,
+        Action::SaveProjectAs,
+        Action::Bookmark1,
+        Action::Bookmark2,
+        Action::Bookmark3,
+        Action::Bookmark4,
+        Action::Bookmark5,
+        Action::Bookmark6,
+        Action::Bookmark7,
+        Action::Bookmark8,
+        Action::Bookmark9,
     ];
 
     /// The (id, description, default key name, default modifiers) of the action. The id is
@@ -138,6 +170,38 @@ impl Action {
             Action::Help => ("help", "Controls window", "F1", 0),
             Action::CopyLayer => ("copy_layer", "Copy the selected layer (and its folder contents)", "C", CMD),
             Action::PasteLayer => ("paste_layer", "Paste copied layers above the selected layer", "V", CMD),
+            Action::NewPaintLayer => ("new_paint_layer", "New paint layer", "N", CMD | ALT),
+            Action::NewFillLayer => ("new_fill_layer", "New fill layer", "F", CMD | ALT),
+            Action::DuplicateLayer => ("duplicate_layer", "Duplicate the selected layer", "D", CMD | ALT),
+            Action::DeleteLayer => ("delete_layer", "Delete the selected layer", "Delete", 0),
+            Action::MergeDown => ("merge_down", "Merge the selected layer down", "M", CMD | ALT),
+            Action::Flatten => ("flatten", "Flatten the layer stack", "E", CMD | ALT),
+            Action::SaveProjectAs => ("save_project_as", "Save project as…", "S", CMD | SHIFT),
+            Action::Bookmark1 => ("bookmark_1", "Go to camera bookmark 1", "1", CMD | ALT),
+            Action::Bookmark2 => ("bookmark_2", "Go to camera bookmark 2", "2", CMD | ALT),
+            Action::Bookmark3 => ("bookmark_3", "Go to camera bookmark 3", "3", CMD | ALT),
+            Action::Bookmark4 => ("bookmark_4", "Go to camera bookmark 4", "4", CMD | ALT),
+            Action::Bookmark5 => ("bookmark_5", "Go to camera bookmark 5", "5", CMD | ALT),
+            Action::Bookmark6 => ("bookmark_6", "Go to camera bookmark 6", "6", CMD | ALT),
+            Action::Bookmark7 => ("bookmark_7", "Go to camera bookmark 7", "7", CMD | ALT),
+            Action::Bookmark8 => ("bookmark_8", "Go to camera bookmark 8", "8", CMD | ALT),
+            Action::Bookmark9 => ("bookmark_9", "Go to camera bookmark 9", "9", CMD | ALT),
+        }
+    }
+
+    /// The camera bookmark slot (0..9) this action recalls, for Bookmark1..Bookmark9.
+    pub fn bookmark_slot(self) -> Option<usize> {
+        match self {
+            Action::Bookmark1 => Some(0),
+            Action::Bookmark2 => Some(1),
+            Action::Bookmark3 => Some(2),
+            Action::Bookmark4 => Some(3),
+            Action::Bookmark5 => Some(4),
+            Action::Bookmark6 => Some(5),
+            Action::Bookmark7 => Some(6),
+            Action::Bookmark8 => Some(7),
+            Action::Bookmark9 => Some(8),
+            _ => None,
         }
     }
 

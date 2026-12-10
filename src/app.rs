@@ -167,7 +167,7 @@ pub struct TexForgeApp {
     cams: cams::CamState,
     /// Reference image window (`app/references.rs`).
     refs: references::RefState,
-    /// The "Pick" toggle of the color selection generator (`app/idmask.rs`).
+    /// The "Add color from mesh" toggle of the color selection generator (`app/idmask.rs`).
     id_pick: bool,
 }
 
@@ -787,6 +787,14 @@ impl TexForgeApp {
                 Action::Help => self.show_help = !self.show_help,
                 Action::CopyLayer => self.copy_layer(),
                 Action::PasteLayer => self.paste_layer(),
+                Action::NewPaintLayer => self.add_layer(LayerKind::Paint),
+                Action::NewFillLayer => self.add_layer(LayerKind::Fill),
+                Action::DuplicateLayer => self.duplicate_layer(),
+                Action::DeleteLayer => self.delete_layer(),
+                Action::MergeDown => self.merge_selected_down(),
+                Action::Flatten => self.flatten_stack(),
+                Action::SaveProjectAs => self.save(true),
+                _ if a.bookmark_slot().is_some() => self.recall_bookmark(a.bookmark_slot().unwrap_or(0), ctx),
                 // Handled elsewhere: fill mode and blur/erase input, stencil and pan (held),
                 // focus on cursor (viewport), layouts (2D view).
                 _ => {}
@@ -944,7 +952,7 @@ impl TexForgeApp {
                     self.save(false);
                     ui.close();
                 }
-                if ui.button("Save project as…").clicked() {
+                if ui.button(format!("Save project as…    {}", self.keymap.label(Action::SaveProjectAs))).clicked() {
                     self.save(true);
                     ui.close();
                 }
@@ -1067,7 +1075,7 @@ impl TexForgeApp {
                 .on_hover_text("Drags the layer's existing content along the stroke");
             ui.selectable_value(&mut self.tool, Tool::Blur, "Blur (J)")
                 .on_hover_text("Softens the layer's existing content under the stroke");
-            ui.toggle_value(&mut self.picking, "Pick (I)")
+            ui.toggle_value(&mut self.picking, "Eyedropper (I)")
                 .on_hover_text("Click the model to copy its color, roughness and metallic into the brush");
         });
         match self.tool {
@@ -1434,7 +1442,7 @@ impl TexForgeApp {
                         ui.label("Fill");
                         Self::material_editor(ui, &mut layer.fill, "fill_mat");
                         Self::sources_editor(ui, &mut self.engine, &mut self.status, &mut layer.sources, layer.fill.enabled);
-                        if ui.button("Pick up as brush material").on_hover_text("Copy this fill and its sources into the brush").clicked() {
+                        if ui.button("Copy to brush").on_hover_text("Copy this fill and its sources into the brush").clicked() {
                             self.brush.material = layer.fill;
                             self.brush.sources = layer.sources;
                             self.status = format!("Brush paints '{}' material", layer.name);
@@ -1617,6 +1625,7 @@ impl TexForgeApp {
 
         self.fill_overlay(&painter);
         self.stencil_overlay(&painter, rect, false);
+        self.symmetry_overlay(&painter, rect);
         if self.tool == Tool::Clone {
             self.clone_overlay(&painter, rect, ppp, hover_pos);
         }

@@ -33,15 +33,6 @@ impl ExportUi {
 
 const PADDINGS: [u32; 7] = [0, 2, 4, 8, 12, 16, 32];
 
-fn padding_label(p: Padding) -> String {
-    match p {
-        Padding::Pixels(0) => "None".into(),
-        Padding::Pixels(12) => "12 px (default)".into(),
-        Padding::Pixels(n) => format!("{n} px"),
-        Padding::Infinite => "Infinite".into(),
-    }
-}
-
 fn channel_combo(ui: &mut egui::Ui, id: String, src: &mut ChannelSource) {
     egui::ComboBox::from_id_salt(id).selected_text(src.channel.label()).width(150.0).show_ui(ui, |ui| {
         for c in Channel::ALL {
@@ -129,10 +120,17 @@ impl TexForgeApp {
                         go = Some(dir);
                     }
                 }
-                if ui.add_enabled(ok, egui::Button::new("Export to folder…")).clicked() {
+                if ui
+                    .add_enabled(ok, egui::Button::new("Export to folder…"))
+                    .on_hover_text("Choose the output folder and export there. Once you have exported, an \"Export to <folder>\" button repeats it.")
+                    .clicked()
+                {
                     go = rfd::FileDialog::new().set_title("Export textures to…").pick_folder();
                 }
             });
+            if self.export_dir.is_none() {
+                ui.label(RichText::new("\"Export to <folder>\" appears here after your first export.").weak());
+            }
         });
         self.show_export = open && self.show_export;
         if let Some(dir) = go {
@@ -322,11 +320,11 @@ impl TexForgeApp {
             ui.end_row();
             ui.label("Padding");
             ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("export_padding").selected_text(padding_label(self.export.padding)).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("export_padding").selected_text(self.export.padding.label()).show_ui(ui, |ui| {
                     for p in PADDINGS {
-                        ui.selectable_value(&mut self.export.padding, Padding::Pixels(p), padding_label(Padding::Pixels(p)));
+                        ui.selectable_value(&mut self.export.padding, Padding::Pixels(p), Padding::Pixels(p).label());
                     }
-                    ui.selectable_value(&mut self.export.padding, Padding::Infinite, padding_label(Padding::Infinite));
+                    ui.selectable_value(&mut self.export.padding, Padding::Infinite, Padding::Infinite.label());
                 });
                 if let Padding::Pixels(n) = &mut self.export.padding {
                     ui.add(egui::DragValue::new(n).range(0..=4096).suffix(" px"));

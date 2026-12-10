@@ -144,10 +144,10 @@ The tool buttons at the top of the Brush panel:
 | **Clone** | `C` | Copies the content of the layer from a source point. Ctrl+click sets the source, then paint. |
 | **Smudge** | `U` | Drags the layer's existing content along the stroke. Has a **Smudge strength** slider (default 0.7). |
 | **Blur** | `J` | Softens the layer's existing content under the stroke. Has a **Blur radius** slider (default 6, 0.5 to 40). |
-| **Pick (I)** | `I` | While on, click the model to copy its color, roughness and metallic into the brush |
-| **Polygon Fill** | `G` | Fills faces with the brush material (see below) |
+| **Eyedropper (I)** | `I` | While on, click the model to copy its color, roughness and metallic into the brush |
+| **Polygon fill (G)** | `G` | Fills faces with the brush material (see below) |
 
-The eyedropper is the **Pick (I)** toggle (or `I`). While it is on, click the model to copy
+The eyedropper is the **Eyedropper (I)** toggle (or `I`). While it is on, click the model to copy
 its color, roughness and metallic into the brush.
 
 Pressing `B` (the **Paint** tool) also leaves polygon fill mode.
@@ -160,12 +160,12 @@ Pressing `B` (the **Paint** tool) also leaves polygon fill mode.
 
 If you paint before setting a source, the status line asks you to Ctrl+click first. In the
 Brush panel, **Aligned** keeps the same offset for every stroke, instead of restarting at
-the source point. Clone is not available in the 2D view yet (see
-[Coming from Substance Painter](#10-coming-from-substance-painter)).
+the source point. In the 2D view, clone works the same way (Ctrl+click the texture to set the
+source), but only with the target set to **Content**, not the mask.
 
 #### Polygon fill
 
-1. Press `G` or click **Polygon Fill (G)**.
+1. Press `G` or click **Polygon fill (G)**.
 2. Use the **Fill** mode drop-down. Its options are **Triangle**, **Polygon (element)**,
    **UV island**, **Whole mesh**.
 3. Click on the mesh to fill the triangle, part, UV island or whole mesh under the cursor.
@@ -277,12 +277,14 @@ A stencil is a screen-space image that masks the brush. White paints, black bloc
    - **Center** moves it to the middle of the view.
    - **Remove** clears it.
 
-Stencils work in the 3D view. They are not available in the 2D view yet.
+Stencils work in the 3D view and in the 2D view. Each view has its own placement.
 
 ### Symmetry
 
 Tick **X**, **Y** or **Z** under **Symmetry** to mirror strokes across the object's planes.
-Ticks can be combined. Symmetry does not apply to the 2D view.
+Ticks can be combined. While symmetry is on, the 3D view draws the mirror planes as translucent
+squares through the **Center**, and a radial axis when **Radial copies** is 2 or more. Symmetry
+does not apply to the 2D view; there, **UV mirror** draws the U = 0.5 and V = 0.5 lines.
 
 ### Lazy mouse
 
@@ -383,7 +385,8 @@ With a layer selected, the panel shows:
 - **Folder** (layers inside a folder): a drop-down with **None** and the folder names.
 - **Anchor** (paint layers only): see [Anchors](#anchors).
 - **Lock**: a padlock button in the layer row. A locked layer can't be painted, have its
-  mask changed or be deleted. The tooltip reads "Locked: no painting, mask changes or deletion".
+  mask changed or be deleted. The tooltip reads "Locked: no painting, mask changes or deletion.
+  Locking a folder does not lock the layers inside it".
 
 Adjustment, fill and filter layers have their own sections (see below).
 
@@ -521,9 +524,9 @@ The **Materials** button in the menu bar opens the Materials window. It has thre
 - **Material presets**: click one to add a fill layer with that flat color, roughness and
   metallic.
 - **Smart materials**: click one to add its layers above the selected layer (one undo step).
-  **Paint with** loads a smart material's first fill layer into the brush.
+  **Load into brush** loads a smart material's first fill layer into the brush.
 - **My smart materials**: your saved smart materials, with **Refresh**, **Open file…** (apply a
-  `.tfmat` file from anywhere), **Paint with** and **Delete**.
+  `.tfmat` file from anywhere), **Load into brush** and **Delete**.
 
 ### Fill layers
 
@@ -544,7 +547,7 @@ Under **Images & patterns** (collapsed by default):
   **Contrast**. A pattern darkens the fill color.
 - **Invert** flips a channel.
 
-**Pick up as brush material** (in the fill section of the Layers panel) copies the fill and its
+**Copy to brush** (in the fill section of the Layers panel) copies the fill and its
 sources into the brush, so you can paint with it.
 
 Fill layers have no normal-map channel. Normals come from height, and from the high-poly
@@ -589,7 +592,7 @@ Each smart material is saved as `<name>.tfmat`. Saving with the same name replac
 ### Brush materials
 
 The brush paints a flat material (the **Channels** section) or the material of a
-fill layer ("Pick up as brush material"). In the Images & patterns section you can give
+fill layer ("Copy to brush"). In the Images & patterns section you can give
 each brush channel an image or a pattern instead of a flat value, and **Reset to flat**
 returns it to plain values.
 
@@ -660,8 +663,8 @@ it to select areas.
 To use it:
 
 1. Select a fill or adjustment layer and choose **Color selection (ID)** as its generator.
-2. Tick **Pick** and click the model to add that part's color to **Selected colors**. Clicks
-   with **Pick** on don't paint.
+2. Tick **Add color from mesh** and click the model to add that part's color to **Selected
+   colors**. Clicks with it on don't paint.
 3. Adjust **Tolerance** and **Softness**.
 4. **Clear** empties the selected colors. The **×** beside a color removes it.
 
@@ -685,6 +688,7 @@ Under **View > Environment & tone** (also in the Display panel):
 
 - **Environment**: **Studio**, **Outdoor sky**, **Neutral**, or **HDRI file** after you load one.
 - **Load HDRI…**: loads a `.hdr`, `.exr` or ordinary image. You can also drop one onto the window.
+  The **Environment & tone** section has **Browse for HDRI…**, which does the same.
 - **Rotation**: turns the environment around the model.
 - **Intensity**: multiplies the environment's light.
 - **Exposure**
@@ -806,6 +810,8 @@ File name tokens: `$project`, `$mesh`, `$map`, `$convention`, `$size`. The defau
 - **Export to {folder}**: writes to the folder from the last export.
 - **Export to folder…**: pick a folder. The button is disabled until the preset has maps or
   the template has files.
+- **Export to {folder}** only appears after your first export, because it needs a folder to
+  remember. Until then, the panel says so.
 
 Export settings are saved with the project.
 
@@ -940,6 +946,7 @@ editor's built-in bindings. In the tables, Ctrl means Ctrl on Linux and Windows,
 | Open project | Ctrl+`O` | Open project |
 | Save project | Ctrl+`S` | Save project |
 | Export textures | Ctrl+`E` | Export textures |
+| Save project as… | Ctrl+Shift+`S` | Save project as… |
 | Preferences | Ctrl+`,` | Preferences |
 
 #### Viewport and views
@@ -1001,7 +1008,7 @@ The **Help > Controls** window lists the same keys.
 | Stencil | Stencil | Screen-space image, with tile, invert, scale, rotation |
 | Clone | Clone tool | Ctrl+click for the source |
 | Smudge, blur | Smudge (`U`), Blur (`J`) | Both in 3D and 2D |
-| Polygon fill | Polygon Fill (`G`) | Triangle, polygon (element), UV island, whole mesh |
+| Polygon fill | Polygon fill (`G`) | Triangle, polygon (element), UV island, whole mesh |
 | Symmetry | Symmetry X / Y / Z | |
 | Lazy mouse | Lazy mouse | |
 | Pen pressure | Pen pressure | Size and/or flow |
@@ -1021,7 +1028,6 @@ These features are missing or unfinished. The project's roadmap is in `TODO.md`.
   mesh. There are no separate sets.
 - **UDIMs.** Not supported.
 - **Emissive and opacity channels.** Planned, not implemented.
-- **Clone and stencils in the 2D view.** Both only work in the 3D view.
 - **Anchors** exist, but the project's TODO.md still lists them as next. Check the release
   notes before relying on them for a production project.
 - **Normal-map channel in the composite.** Fill layers do not carry their own normal map.

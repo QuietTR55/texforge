@@ -302,6 +302,7 @@ impl TexForgeApp {
             painter.image(id, rect, egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
         self.stencil_overlay(&painter, rect, true);
+        self.uv_mirror_overlay(&painter, rect, ppp);
         // Clone source: at its UV, or following the cursor by the offset while painting.
         if let (true, Some(src)) = (self.tool == Tool::Clone, self.uv.clone_src) {
             let k = self.uv.view.scale / ppp;
