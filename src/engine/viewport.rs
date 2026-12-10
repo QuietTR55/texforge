@@ -27,7 +27,7 @@ const BRDF_LUT_SIZE: u32 = 64;
 // Settings types (the fields live in `ViewSettings`)
 
 /// Which lighting environment is used.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EnvPreset {
     #[default]
     Studio,
@@ -54,7 +54,7 @@ impl EnvPreset {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BackgroundMode {
     /// The editor's dark vignette.
     #[default]
@@ -76,7 +76,7 @@ impl BackgroundMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ToneMap {
     #[default]
     Aces,
@@ -116,6 +116,10 @@ struct FxUniform {
     ssao: [f32; 4],
     bg: [f32; 4],
     bg2: [f32; 4],
+    /// x: ground height, yz: ground center (world xz), w: half extent (0 when no ground).
+    ground: [f32; 4],
+    /// x: shadow opacity on the ground, y: grid on, z: grid spacing.
+    ground2: [f32; 4],
 }
 
 #[repr(C)]
@@ -170,6 +174,7 @@ pub struct ViewportFx {
     p_prepass: wgpu::RenderPipeline,
     p_ssao: wgpu::RenderPipeline,
     p_blur: wgpu::RenderPipeline,
+    p_ground: wgpu::RenderPipeline,
 
     fx_buf: wgpu::Buffer,
     env_buf: wgpu::Buffer,
@@ -187,6 +192,8 @@ pub struct ViewportFx {
     custom: Option<EnvImage>,
     /// Bounding sphere of the mesh (center, radius); reset when the mesh changes.
     bounds: Option<(Vec3, f32)>,
+    /// Lowest point of the mesh (the ground height); reset when the mesh changes.
+    ground_y: Option<f32>,
 }
 
 fn depth_only_pipeline(
@@ -274,6 +281,14 @@ fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
+/// Height of the mesh's lowest vertex (0 for an empty mesh).
+fn mesh_lowest_y(mesh: &Mesh) -> f32 {
+    if mesh.vertices.is_empty() {
+        return 0.0;
+    }
+    mesh.vertices.iter().map(|v| v.pos[1]).fold(f32::MAX, f32::min)
+}
+
 /// Bounding sphere of a mesh: the center of its bounding box and the farthest vertex from it.
 fn mesh_sphere(mesh: &Mesh) -> (Vec3, f32) {
     if mesh.vertices.is_empty() {
@@ -295,10 +310,11 @@ impl ViewportFx {
         let fx_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("viewport_fx"),
             entries: &[
-                layout_entry(
-                    0,
-                    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                ),
+                // The vertex stage reads it too: the ground plane's corners come from `fx.ground`.
+                wgpu::BindGroupLayoutEntry {
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ..layout_entry(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None })
+                },
                 layout_entry(1, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
                 tex_entry(2, T::Float { filterable: true }),
                 tex_entry(3, T::Float { filterable: true }),
@@ -351,6 +367,31 @@ impl ViewportFx {
         let p_brdf = env_pipe("fs_brdf", "env_brdf");
         let p_ssao = ao_pipe("fs_ssao", "ssao");
         let p_blur = ao_pipe("fs_blur", "ssao_blur");
+        let l_ground = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("viewport_ground_layout"),
+            bind_group_layouts: &[Some(cam_layout), Some(&fx_layout)],
+            immediate_size: 0,
+        });
+        let p_ground = make_pipeline(device, PipeDesc {
+            label: "viewport_ground",
+            layout: &l_ground,
+            module: m_vp,
+            vs: "vs_ground",
+            fs: "fs_ground",
+            mesh: false,
+            targets: &[Some(wgpu::ColorTargetState {
+                format: FMT_VIEWPORT,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            depth: Some(wgpu::DepthStencilState {
+                format: FMT_DEPTH,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+        });
         let p_shadow = depth_only_pipeline(device, "shadow", &l_shadow, &m_shadow, "vs_shadow");
         let p_prepass = depth_only_pipeline(device, "ao_prepass", &l_cam, m_vp, "vs_mesh");
 
@@ -398,6 +439,7 @@ impl ViewportFx {
             p_prepass,
             p_ssao,
             p_blur,
+            p_ground,
             fx_buf: ubuf("fx", std::mem::size_of::<FxUniform>()),
             env_buf: ubuf("env", std::mem::size_of::<EnvUniform>()),
             shadow_buf: ubuf("shadow", std::mem::size_of::<ShadowUniform>()),
@@ -410,6 +452,7 @@ impl ViewportFx {
             envs: [None, None, None, None],
             custom: None,
             bounds: None,
+            ground_y: None,
         };
 
         // The BRDF table doesn't depend on anything: render it once.
@@ -442,6 +485,7 @@ impl ViewportFx {
 
     pub(super) fn mesh_changed(&mut self) {
         self.bounds = None;
+        self.ground_y = None;
     }
 
     /// Prepares a source image: uploads it, builds its mips, prefilters the specular chain
@@ -548,6 +592,34 @@ impl Engine {
         self.vp_color.as_ref().map(|t| t.width as f32 / t.height as f32).unwrap_or(1.0)
     }
 
+    /// Pixel size of the last rendered viewport (512 x 512 before the first render).
+    pub fn viewport_size(&self) -> (u32, u32) {
+        self.vp_color.as_ref().map(|t| (t.width, t.height)).unwrap_or((512, 512))
+    }
+
+    /// Renders the scene at `width` x `height` and reads it back as the sRGB pixels the viewport
+    /// shows (no UI). Painting keeps using the view of the last on-screen render: the paint
+    /// view, the depth buffer and the SSAO targets are saved and restored around the render.
+    pub fn render_viewport_image(&mut self, cam: &OrbitCamera, width: u32, height: u32, settings: &ViewSettings) -> image::RgbaImage {
+        let saved = (self.vp_color.take(), self.vp_depth.take(), self.vp_ui_view.take());
+        let saved_fx = (self.fx.ao_depth.take(), self.fx.ssao_raw.take(), self.fx.ssao_blur.take());
+        let saved_paint = self.paint_view;
+        let saved_generation = self.viewport_generation;
+
+        self.render_viewport(cam, width, height, settings);
+        let (w, h, px) = self.read_viewport().expect("viewport rendered");
+
+        self.vp_color = saved.0;
+        self.vp_depth = saved.1;
+        self.vp_ui_view = saved.2;
+        self.fx.ao_depth = saved_fx.0;
+        self.fx.ssao_raw = saved_fx.1;
+        self.fx.ssao_blur = saved_fx.2;
+        self.paint_view = saved_paint;
+        self.viewport_generation = saved_generation;
+        image::RgbaImage::from_raw(w, h, px).expect("viewport pixels match the texture size")
+    }
+
     /// Bounding sphere (center, radius) of the mesh.
     pub fn mesh_bounds(&self) -> (Vec3, f32) {
         self.fx.bounds.unwrap_or_else(|| mesh_sphere(&self.mesh))
@@ -584,7 +656,11 @@ impl Engine {
         if self.fx.bounds.is_none() {
             self.fx.bounds = Some(mesh_sphere(&self.mesh));
         }
+        if self.fx.ground_y.is_none() {
+            self.fx.ground_y = Some(mesh_lowest_y(&self.mesh));
+        }
         let (center, radius) = self.fx.bounds.unwrap();
+        let ground_y = self.fx.ground_y.unwrap();
         let fx = &self.fx;
         let env = fx.envs[env_idx].as_ref().unwrap();
 
@@ -630,6 +706,8 @@ impl Engine {
             ssao: [settings.ssao as u32 as f32, 0.0, 0.0, 0.0],
             bg: [bg_color[0], bg_color[1], bg_color[2], settings.bg_opacity.clamp(0.0, 1.0)],
             bg2: [settings.background as u32 as f32, bg_lod, (env.spec_levels - 1) as f32, 0.0],
+            ground: [ground_y, center.x, center.z, if settings.ground { radius * 4.0 } else { 0.0 }],
+            ground2: [settings.ground_shadow_opacity.clamp(0.0, 1.0), settings.ground_grid as u32 as f32, 0.25, 0.0],
         };
         self.queue.write_buffer(&fx.fx_buf, 0, bytemuck::bytes_of(&fxu));
         self.queue.write_buffer(&fx.shadow_buf, 0, bytemuck::bytes_of(&ShadowUniform { light_vp: light_vp.to_cols_array_2d() }));
@@ -701,6 +779,10 @@ impl Engine {
             pass.set_bind_group(2, self.bakes.viewport_group(), &[]);
             pass.set_pipeline(&self.pipes.vp_background);
             pass.draw(0..3, 0..1);
+            if settings.ground {
+                pass.set_pipeline(&fx.p_ground);
+                pass.draw(0..6, 0..1);
+            }
             pass.set_pipeline(&self.pipes.vp_mesh);
             draw_mesh(&mut pass, mesh);
             if settings.wireframe && mesh.edge_count > 0 {

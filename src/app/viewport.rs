@@ -2,7 +2,13 @@
 //! the camera shortcuts. Kept out of `app.rs` so the rest of the editor stays untouched.
 
 use super::*;
+use std::f32::consts::{PI, TAU};
+use std::path::Path;
+use texforge::display_prefs::DisplayPrefs;
 use texforge::engine::{BackgroundMode, EnvPreset, ToneMap};
+
+/// eframe storage key of the persisted display settings.
+const DISPLAY_KEY: &str = "display_prefs";
 
 impl TexForgeApp {
     pub(super) fn toggle_ortho(&mut self) {
@@ -36,13 +42,82 @@ impl TexForgeApp {
         else {
             return;
         };
-        match self.engine.load_environment(&path) {
+        self.load_hdri_path(&path);
+    }
+
+    fn load_hdri_path(&mut self, path: &Path) {
+        match self.engine.load_environment(path) {
             Ok(name) => {
                 self.view.env = EnvPreset::Custom;
+                self.hdri_path = Some(path.to_path_buf());
                 self.status = format!("Environment: {name}");
             }
             Err(e) => self.status = format!("Couldn't load the environment: {e:#}"),
         }
+    }
+
+    /// A dropped `.hdr` / `.exr` becomes the environment, as "Load HDRI…" does. Returns false
+    /// for other files.
+    pub(super) fn drop_environment(&mut self, path: &Path) -> bool {
+        let is_hdri = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("hdr") || e.eq_ignore_ascii_case("exr"));
+        if is_hdri {
+            self.load_hdri_path(path);
+        }
+        is_hdri
+    }
+
+    /// The display settings as they are now, for eframe's storage.
+    pub(super) fn save_display_prefs(&self, storage: &mut dyn eframe::Storage) {
+        let prefs = DisplayPrefs::from_view(&self.view, self.hdri_path.clone());
+        eframe::set_value(storage, DISPLAY_KEY, &prefs);
+    }
+
+    /// Restores the saved display settings. A custom environment that no longer loads falls
+    /// back to the studio light with a status message.
+    pub(super) fn restore_display_prefs(&mut self, storage: Option<&dyn eframe::Storage>) {
+        let Some(prefs) = storage.and_then(|s| eframe::get_value::<DisplayPrefs>(s, DISPLAY_KEY)) else {
+            return;
+        };
+        self.view = prefs.to_view();
+        self.hdri_path = prefs.hdri_path.clone();
+        if prefs.env == EnvPreset::Custom {
+            let loaded = match &prefs.hdri_path {
+                Some(path) => self.engine.load_environment(path).map(|_| ()).map_err(|e| format!("{e:#}")),
+                None => Err("no file was saved".to_owned()),
+            };
+            if let Err(e) = loaded {
+                self.view.env = EnvPreset::Studio;
+                self.hdri_path = None;
+                self.status = format!("Saved environment couldn't be loaded ({e}); using the studio light");
+            }
+        }
+    }
+
+    /// Advances the turntable: the environment turns at `turntable_speed` degrees per second.
+    pub(super) fn tick_turntable(&mut self, ui: &egui::Ui) {
+        if !self.turntable {
+            return;
+        }
+        let dt = ui.input(|i| i.stable_dt);
+        self.view.env_rotation = (self.view.env_rotation + self.turntable_speed.to_radians() * dt + PI).rem_euclid(TAU) - PI;
+        ui.ctx().request_repaint();
+    }
+
+    /// Renders the viewport offscreen at `size` and saves it as a PNG.
+    fn save_viewport_image(&mut self, (w, h): (u32, u32)) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Save viewport image")
+            .set_file_name("viewport.png")
+            .add_filter("PNG image", &["png"])
+            .save_file()
+        else {
+            return;
+        };
+        let image = self.engine.render_viewport_image(&self.cam, w, h, &self.view);
+        self.status = match image.save(&path) {
+            Ok(()) => format!("Saved {} ({w}×{h})", path.display()),
+            Err(e) => format!("Couldn't save the image: {e}"),
+        };
     }
 
     pub(super) fn view_menu(&mut self, ui: &mut egui::Ui) {
@@ -71,6 +146,20 @@ impl TexForgeApp {
                 ui.close();
                 self.load_hdri();
             }
+            ui.menu_button("Save viewport image…", |ui| {
+                let (w, h) = self.engine.viewport_size();
+                let sizes = [
+                    (format!("Window size ({w}×{h})"), (w, h)),
+                    (format!("2× ({}×{})", w * 2, h * 2), (w * 2, h * 2)),
+                    ("4K square (3840×3840)".to_owned(), (3840, 3840)),
+                ];
+                for (label, size) in sizes {
+                    if ui.button(label).clicked() {
+                        ui.close();
+                        self.save_viewport_image(size);
+                    }
+                }
+            });
         });
     }
 
@@ -175,6 +264,30 @@ impl TexForgeApp {
                     ui.end_row();
                     ui.label("Strength");
                     ui.add(egui::Slider::new(&mut self.view.ssao_strength, 0.0..=2.0));
+                    ui.end_row();
+                }
+            });
+        });
+        ui.collapsing("Ground & turntable", |ui| {
+            egui::Grid::new("ground_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                ui.label("Ground");
+                ui.checkbox(&mut self.view.ground, "Shadow-catcher plane")
+                    .on_hover_text("A plane at the mesh's lowest point that shows its shadow. Painting never hits it.");
+                ui.end_row();
+                if self.view.ground {
+                    ui.label("Shadow opacity");
+                    ui.add(egui::Slider::new(&mut self.view.ground_shadow_opacity, 0.0..=1.0));
+                    ui.end_row();
+                    ui.label("Grid");
+                    ui.checkbox(&mut self.view.ground_grid, "Faint grid lines");
+                    ui.end_row();
+                }
+                ui.label("Turntable");
+                ui.checkbox(&mut self.turntable, "Rotate the environment").on_hover_text("Not saved between sessions");
+                ui.end_row();
+                if self.turntable {
+                    ui.label("Speed");
+                    ui.add(egui::Slider::new(&mut self.turntable_speed, -90.0..=90.0).suffix("°/s"));
                     ui.end_row();
                 }
             });

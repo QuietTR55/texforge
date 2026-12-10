@@ -6,6 +6,7 @@ pub use eframe::egui_wgpu::wgpu;
 pub mod alpha;
 pub mod bvh;
 pub mod camera;
+pub mod display_prefs;
 pub mod document;
 pub mod engine;
 pub mod environment;
