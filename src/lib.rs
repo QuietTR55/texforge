@@ -11,6 +11,7 @@ pub mod engine;
 pub mod export;
 pub mod mesh;
 pub mod mesh_topology;
+pub mod presets;
 pub mod project;
 
 /// Creates a headless device (used by tests and the CLI).

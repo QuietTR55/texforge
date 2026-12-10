@@ -168,13 +168,17 @@ pub enum PaintTarget {
     Mask,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tool {
     Paint,
     Erase,
+    /// Copies the layer's existing content from a source point (Ctrl+click) into the
+    /// painted area. See `engine::brush`.
+    Clone,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Brush {
     /// Radius in screen pixels.
     pub radius: f32,
@@ -200,6 +204,16 @@ pub struct Brush {
     /// Random offset per dab, in brush radii.
     pub scatter: f32,
     pub material: Material,
+    /// Pen pressure scales the dab size (see `pressure_min` / `pressure_curve`).
+    pub pressure_size: bool,
+    /// Pen pressure scales the per-dab flow.
+    pub pressure_flow: bool,
+    /// What pressure 0 maps to (0..1); pressure 1 always maps to 1.
+    pub pressure_min: f32,
+    /// Response curve exponent: pressure^curve (1 = linear, >1 = harder to press).
+    pub pressure_curve: f32,
+    /// Random flow per dab, 0..1 (1 = down to zero).
+    pub flow_jitter: f32,
 }
 
 impl Brush {
@@ -225,6 +239,11 @@ impl Default for Brush {
             size_jitter: 0.0,
             scatter: 0.0,
             material: Material { color: [0.72, 0.12, 0.1], roughness: 0.4, metallic: 0.0, height: 0.6, enabled: [true, true, true, false] },
+            pressure_size: false,
+            pressure_flow: false,
+            pressure_min: 0.1,
+            pressure_curve: 1.0,
+            flow_jitter: 0.0,
         }
     }
 }

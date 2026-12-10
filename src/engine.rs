@@ -11,6 +11,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use wgpu::util::DeviceExt;
 
+pub mod brush;
+
 pub const FMT_A: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm; // color rgb + alpha
 pub const FMT_B: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm; // rough, metal, rough_a, metal_a
 pub const FMT_H: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float; // height, height_a
@@ -47,6 +49,8 @@ struct PaintUniform {
     dabs: [[f32; 4]; MAX_DABS],
     /// Per dab: x = rotation in radians
     dabs2: [[f32; 4]; MAX_DABS],
+    /// Screen-space stencil, see `brush::StencilParams`.
+    stencil: [[f32; 4]; 3],
 }
 
 #[repr(C)]
@@ -332,6 +336,8 @@ pub struct Engine {
     pub revision: u64,
     /// Polygon fill pipelines and the hover highlight.
     fill: fill::FillState,
+    /// Stencil and clone state (`engine/brush.rs`).
+    ext: brush::BrushExt,
 }
 
 // --------------------------------------------------------------------------------------------
@@ -517,7 +523,7 @@ impl Engine {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, mesh: Mesh, res: u32) -> Engine {
         let layouts = Layouts {
             empty: bgl(&device, "empty", &[]),
-            dab: bgl(&device, "dab", &[Bind::Uniform, Bind::TexDepth, Bind::TexFilter, Bind::Sampler]),
+            dab: bgl(&device, "dab", &[Bind::Uniform, Bind::TexDepth, Bind::TexFilter, Bind::Sampler, Bind::TexFilter]),
             apply: bgl(&device, "apply", &[Bind::Uniform, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad]),
             composite: bgl(
                 &device,
@@ -780,6 +786,7 @@ impl Engine {
             undo_budget: DEFAULT_UNDO_BUDGET,
             revision: 0,
             fill: Default::default(),
+            ext: Default::default(),
         };
         engine.prepare_blit_pipelines();
         engine.bake();
@@ -1111,6 +1118,9 @@ impl Engine {
 
     /// Stamps dabs into the stroke mask and re-applies the stroke onto the layer.
     pub fn stroke_dabs(&mut self, dabs: &[Dab], brush: &Brush, tool: Tool) {
+        if tool == Tool::Clone && !self.prepare_clone() {
+            return;
+        }
         let (Some(snap), Some(view)) = (&self.stroke, self.paint_view) else { return };
         let Some(layer) = self.layers.get(&snap.layer) else { return };
         let Some(vp_depth) = &self.vp_depth else { return };
@@ -1122,6 +1132,7 @@ impl Engine {
             u.viewport = [view.width as f32, view.height as f32, view.near, view.far];
             u.params = [brush.hardness, brush.angle_fade, brush.symmetry_bits() as f32, 0.0];
             u.alpha = [self.has_brush_alpha as u32 as f32, self.brush_alpha.width as f32, 0.0, 0.0];
+            u.stencil = self.stencil_uniform();
             for (i, d) in chunk.iter().enumerate() {
                 u.dabs[i] = [d.x, d.y, d.radius, d.strength];
                 u.dabs2[i] = [d.angle, 0.0, 0.0, 0.0];
@@ -1132,6 +1143,7 @@ impl Engine {
                 Res::View(&vp_depth.view),
                 Res::View(&self.brush_alpha.view),
                 Res::Samp(&self.mip_sampler),
+                Res::View(self.stencil_view()),
             ]);
             let mut enc = self.device.create_command_encoder(&Default::default());
             {
@@ -1157,6 +1169,7 @@ impl Engine {
 
         let mut enc = self.device.create_command_encoder(&Default::default());
         match snap.target {
+            PaintTarget::Content if tool == Tool::Clone => self.apply_clone(&mut enc, layer, snap, &view, brush),
             PaintTarget::Content => {
                 let bg = bind_group(&self.device, &self.layouts.apply, &[
                     Res::Buf(&self.brush_buf),

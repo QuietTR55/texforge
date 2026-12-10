@@ -60,3 +60,20 @@ fn fbm(p: vec3<f32>) -> f32 {
     }
     return s / 0.96875;
 }
+
+// Straight-alpha "over": returns (value, alpha).
+fn over_scalar(v: f32, s: f32, bv: f32, ba: f32) -> vec2<f32> {
+    let oa = s + ba * (1.0 - s);
+    if (oa <= 1e-5) {
+        return vec2<f32>(v, 0.0);
+    }
+    return vec2<f32>((v * s + bv * ba * (1.0 - s)) / oa, oa);
+}
+
+fn over_color(c: vec3<f32>, s: f32, bc: vec3<f32>, ba: f32) -> vec4<f32> {
+    let oa = s + ba * (1.0 - s);
+    if (oa <= 1e-5) {
+        return vec4<f32>(c, 0.0);
+    }
+    return vec4<f32>((c * s + bc * ba * (1.0 - s)) / oa, oa);
+}

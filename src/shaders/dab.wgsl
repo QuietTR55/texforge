@@ -16,12 +16,14 @@ struct PaintUniform {
     alpha: vec4<f32>,      // brush alpha enabled, alpha size (texels), _, _
     dabs: array<vec4<f32>, 128>,  // x, y (pixels), radius (pixels), strength
     dabs2: array<vec4<f32>, 128>, // rotation (radians), _, _, _
+    stencil: array<vec4<f32>, 3>, // [center x, y, size x, y (px)], [cos, sin, enabled, flags (1 tile, 2 invert)], [strength, _, _, _]
 };
 
 @group(0) @binding(0) var<uniform> pu: PaintUniform;
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
 @group(0) @binding(2) var brush_alpha: texture_2d<f32>;
 @group(0) @binding(3) var alpha_samp: sampler;
+@group(0) @binding(4) var stencil_tex: texture_2d<f32>;
 
 struct DabOut {
     @builtin(position) clip: vec4<f32>,
@@ -42,6 +44,28 @@ fn vs_dab(v: MeshIn, @builtin(instance_index) inst: u32) -> DabOut {
 
 fn linear_depth(d: f32, n: f32, f: f32) -> f32 {
     return n * f / (f - d * (f - n));
+}
+
+// Screen-space stencil: how much paint passes at a viewport pixel (1 when no stencil is set).
+fn stencil_at(sp: vec2<f32>) -> f32 {
+    if (pu.stencil[1].z < 0.5) {
+        return 1.0;
+    }
+    let c = pu.stencil[1].x;
+    let s = pu.stencil[1].y;
+    let d = sp - pu.stencil[0].xy;
+    let local = vec2<f32>(c * d.x + s * d.y, -s * d.x + c * d.y) / pu.stencil[0].zw + vec2<f32>(0.5, 0.5);
+    let flags = u32(pu.stencil[1].w + 0.5);
+    var v = 0.0;
+    if ((flags & 1u) != 0u) {
+        v = textureSampleLevel(stencil_tex, alpha_samp, fract(local), 0.0).r;
+    } else if (all(local >= vec2<f32>(0.0, 0.0)) && all(local < vec2<f32>(1.0, 1.0))) {
+        v = textureSampleLevel(stencil_tex, alpha_samp, local, 0.0).r;
+    }
+    if ((flags & 2u) != 0u) {
+        v = 1.0 - v;
+    }
+    return mix(1.0, v, pu.stencil[2].x);
 }
 
 // Brush coverage of one surface point (0 when outside the brush, hidden or back-facing).
@@ -98,7 +122,7 @@ fn coverage(world: vec3<f32>, normal: vec3<f32>, dab: vec4<f32>, angle: f32) -> 
     if (use_alpha) {
         falloff = shape;
     }
-    return clamp(falloff * dab.w * fade, 0.0, 1.0);
+    return clamp(falloff * dab.w * fade * stencil_at(sp), 0.0, 1.0);
 }
 
 @fragment
