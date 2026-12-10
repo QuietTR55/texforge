@@ -11,6 +11,8 @@ use texforge::export::{export_textures, ExportSettings, FileFormat, MapKind, Pre
 use texforge::project::{import_map, load_project, save_project, ImportChannel, MeshSource};
 use texforge::wgpu;
 
+mod viewport;
+
 const RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
 
 /// An action that throws away the current project, held back while the user decides what
@@ -617,8 +619,11 @@ impl TexForgeApp {
                     PaintTarget::Mask => PaintTarget::Content,
                 };
             }
-            if i.key_pressed(Key::F) {
-                self.cam.frame();
+            if (i.key_pressed(Key::F) && !i.modifiers.shift) || i.key_pressed(Key::Home) {
+                self.frame_mesh();
+            }
+            if i.key_pressed(Key::Num5) {
+                self.toggle_ortho();
             }
             if i.key_pressed(Key::W) {
                 self.view.wireframe = !self.view.wireframe;
@@ -826,6 +831,7 @@ impl TexForgeApp {
                     }
                 }
             });
+            self.view_menu(ui);
             ui.menu_button("Help", |ui| {
                 if ui.button("Controls   F1").clicked() {
                     self.show_help = true;
@@ -1209,12 +1215,6 @@ impl TexForgeApp {
         ui.add_space(8.0);
         ui.collapsing("Display", |ui| {
             egui::Grid::new("display").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                ui.label("Exposure");
-                ui.add(egui::Slider::new(&mut self.view.exposure, 0.2..=3.0));
-                ui.end_row();
-                ui.label("Environment");
-                ui.add(egui::Slider::new(&mut self.view.env_rotation, -std::f32::consts::PI..=std::f32::consts::PI).text("rotation"));
-                ui.end_row();
                 ui.label("Height → normal");
                 ui.add(egui::Slider::new(&mut self.view.normal_strength, 0.0..=4.0));
                 ui.end_row();
@@ -1222,6 +1222,7 @@ impl TexForgeApp {
                 ui.checkbox(&mut self.view.wireframe, "Show mesh edges (W)");
                 ui.end_row();
             });
+            self.viewport_settings_ui(ui);
         });
     }
 
@@ -1249,6 +1250,7 @@ impl TexForgeApp {
         let to_px = |p: Pos2| Pos2::new((p.x - rect.min.x) * ppp, (p.y - rect.min.y) * ppp);
         let hover_pos = pointer.hover_pos().filter(|p| rect.contains(*p));
         let shift = ctx.input(|i| i.modifiers.shift);
+        self.focus_cursor_key(&ctx, hover_pos.map(to_px), px_w as f32, px_h as f32);
         let press_pos = hover_pos.filter(|_| !self.painting && !alt && pointer.primary_pressed() && resp.hovered());
         if let (true, Some(p)) = (self.picking, press_pos) {
             self.pick_material(to_px(p), px_w as f32, px_h as f32);
@@ -1446,7 +1448,9 @@ impl TexForgeApp {
                     ("B / E", "Paint / Erase"),
                     ("I", "Pick material from the model"),
                     ("M", "Toggle content / mask"),
-                    ("F", "Frame mesh"),
+                    ("F / Home", "Frame mesh"),
+                    ("Shift+F", "Orbit around the point under the cursor"),
+                    ("5", "Toggle orthographic / perspective"),
                     ("W", "Toggle wireframe"),
                     ("1 / 3 / 7", "Front / right / top view (Ctrl: opposite side)"),
                     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / Redo"),
