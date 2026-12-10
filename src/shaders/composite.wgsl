@@ -10,6 +10,8 @@ struct LayerUniform {
     gen2: vec4<f32>,        // noise scale, noise amount
     adj: vec4<f32>,         // hue shift (turns), saturation, brightness, contrast
     adj2: vec4<f32>,        // roughness offset, metallic offset
+    levels: vec4<f32>,      // levels: input black, input white, 1/gamma, target (0 color, 1 rough, 2 metal, 3 height)
+    levels_out: vec4<f32>,  // levels: output black, output white
 };
 
 fn rgb_to_hsv(c: vec3<f32>) -> vec3<f32> {
@@ -44,6 +46,17 @@ fn adjust_color(c: vec3<f32>) -> vec3<f32> {
     hsv.z = hsv.z * lu.adj.z;
     let rgb = hsv_to_rgb(hsv);
     return clamp((rgb - 0.5) * lu.adj.w + 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Levels: remaps v through the input range, gamma and the output range.
+fn levels1(v: f32) -> f32 {
+    let t = clamp((v - lu.levels.x) / max(lu.levels.y - lu.levels.x, 1e-4), 0.0, 1.0);
+    let g = pow(t, lu.levels.z);
+    return mix(lu.levels_out.x, lu.levels_out.y, g);
+}
+
+fn levels3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(levels1(c.x), levels1(c.y), levels1(c.z));
 }
 
 @group(0) @binding(0) var<uniform> lu: LayerUniform;
@@ -242,10 +255,19 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> CompOut {
     if (lu.params.x > 1.5) {
         // Adjustment: change what's below, as far as the mask (and generator) reach.
         mask = mask * generator(p);
-        o.o0 = vec4<f32>(mix(c0.rgb, adjust_color(c0.rgb), mask), union_alpha(c0.a, mask));
-        let ar = clamp(c1.x + lu.adj2.x, 0.0, 1.0);
-        let am = clamp(c1.y + lu.adj2.y, 0.0, 1.0);
-        o.o1 = vec4<f32>(mix(c1.x, ar, mask), mix(c1.y, am, mask), c1.z, 1.0);
+        let tgt = u32(lu.levels.w + 0.5);
+        var adj = adjust_color(c0.rgb);
+        if (tgt == 0u) {
+            adj = levels3(adj);
+        }
+        o.o0 = vec4<f32>(mix(c0.rgb, adj, mask), union_alpha(c0.a, mask));
+        var ar = clamp(c1.x + lu.adj2.x, 0.0, 1.0);
+        var am = clamp(c1.y + lu.adj2.y, 0.0, 1.0);
+        var ah = c1.z;
+        if (tgt == 1u) { ar = levels1(ar); }
+        if (tgt == 2u) { am = levels1(am); }
+        if (tgt == 3u) { ah = levels1(ah); }
+        o.o1 = vec4<f32>(mix(c1.x, ar, mask), mix(c1.y, am, mask), mix(c1.z, ah, mask), 1.0);
         return o;
     }
     let blended = blend_color(u32(lu.params.y + 0.5), c0.rgb, col);

@@ -7,6 +7,10 @@ use super::*;
 /// Edge length of a layer thumbnail. Matches `THUMB` in `layers.wgsl`.
 pub const THUMB_SIZE: u32 = 48;
 
+/// Folders nest this deep at most. A folder at this depth composites flat: its members join
+/// the folder's level without its own blend mode, opacity or mask.
+pub const MAX_FOLDER_DEPTH: usize = 8;
+
 struct LayerPipes {
     group_begin: wgpu::RenderPipeline,
     group_end: wgpu::RenderPipeline,
@@ -27,8 +31,9 @@ struct Thumb {
 /// State owned by this module (one field on `Engine`).
 pub(super) struct LayerState {
     pipes: LayerPipes,
-    /// Scratch pairs for the members of a folder, allocated the first time one is needed.
-    group: Option<[[Tex; 2]; 2]>,
+    /// Scratch pairs for the members of folders, one level per folder depth (`group[d]` holds
+    /// the members of the folders at depth `d`). Allocated as deep as the document needs.
+    group: Vec<[[Tex; 2]; 2]>,
     /// Intermediate of the separable blur, allocated with the first filter layer.
     scratch: Option<[Tex; 2]>,
     locked: HashSet<LayerId>,
@@ -58,7 +63,13 @@ impl LayerState {
             thumb_color: pipe("thumb_color", "fs_thumb_color", &[target(FMT_A)]),
             thumb_mask: pipe("thumb_mask", "fs_thumb_mask", &[target(FMT_A)]),
         };
-        LayerState { pipes, group: None, scratch: None, locked: HashSet::new(), thumbs: HashMap::new(), thumbs_stale: true }
+        LayerState { pipes, group: Vec::new(), scratch: None, locked: HashSet::new(), thumbs: HashMap::new(), thumbs_stale: true }
+    }
+
+    /// Frees the scratch textures (they are allocated again by `prepare_layer_buffers`).
+    pub(super) fn free_buffers(&mut self) {
+        self.group.clear();
+        self.scratch = None;
     }
 
     /// Remembers which layers are locked (`Engine` consults this when a stroke or mask
@@ -103,9 +114,23 @@ impl Engine {
         let d = &self.device;
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let has = |kind: LayerKind| doc.layers.iter().any(|l| l.kind == kind);
-        if has(LayerKind::Folder) && self.lx.group.as_ref().is_none_or(|g| g[0][0].width != res) {
-            let t = |label: &str| create_tex(d, label, res, res, FMT_MAT, usage);
-            self.lx.group = Some([[t("group_a0"), t("group_a1")], [t("group_b0"), t("group_b1")]]);
+        // One group level per folder depth that is in use (folders deeper than the cap are
+        // composited flat, so they need none).
+        let need = doc
+            .layers
+            .iter()
+            .filter(|l| l.kind == LayerKind::Folder)
+            .map(|f| doc.depth(f.id) + 1)
+            .filter(|&n| n <= MAX_FOLDER_DEPTH)
+            .max()
+            .unwrap_or(0);
+        if self.lx.group.first().is_some_and(|g| g[0][0].width != res) {
+            self.lx.group.clear();
+        }
+        while self.lx.group.len() < need {
+            let k = self.lx.group.len();
+            let t = |label: &str| create_tex(d, &format!("{label}{k}"), res, res, FMT_MAT, usage);
+            self.lx.group.push([[t("group_a"), t("group_b")], [t("group_c"), t("group_d")]]);
         }
         if has(LayerKind::Filter) && self.lx.scratch.as_ref().is_none_or(|s| s[0].width != res) {
             self.lx.scratch = Some([create_tex(d, "blur_0", res, res, FMT_MAT, usage), create_tex(d, "blur_1", res, res, FMT_MAT, usage)]);
@@ -154,6 +179,12 @@ impl Engine {
         lu
     }
 
+    /// The two views of ping-pong pair `g` at folder depth `depth`.
+    fn group_pair(&self, depth: usize, g: usize) -> [&wgpu::TextureView; 2] {
+        let p = &self.lx.group[depth][g];
+        [&p[0].view, &p[1].view]
+    }
+
     /// Composites one top-level layer (or folder) from `accum[cur]` into the other pair and
     /// returns the index of the pair that now holds the result.
     pub(super) fn composite_item(&self, enc: &mut wgpu::CommandEncoder, doc: &Document, layer: &Layer, cur: usize) -> usize {
@@ -162,36 +193,11 @@ impl Engine {
         let (src, dst) = ([&self.accum[cur][0].view, &self.accum[cur][1].view], [&self.accum[nxt][0].view, &self.accum[nxt][1].view]);
         match layer.kind {
             LayerKind::Folder => {
-                let Some(group) = &self.lx.group else { return cur };
-                let members: Vec<&Layer> = doc
-                    .layers
-                    .iter()
-                    .filter(|l| l.visible && l.opacity > 0.0 && l.kind != LayerKind::Folder && doc.folder_of(l) == Some(layer.id))
-                    .collect();
-                if members.is_empty() {
-                    return cur;
+                if self.composite_folder(enc, doc, layer, 0, src, dst) {
+                    nxt
+                } else {
+                    cur
                 }
-                self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&self.layer_uniform_for(layer)));
-                let (a, b) = (&self.dummy[0].view, &self.dummy[1].view);
-                let none = Inputs { prev: src, a, b, h: a, mask: &gpu.mask.view };
-                let bg = self.inputs_bind_group(&gpu.uniform, &none);
-                self.full_pass(enc, "group_begin", &self.lx.pipes.group_begin, &bg, layer, &[&group[0][0].view, &group[0][1].view]);
-                let mut g = 0usize;
-                for m in members {
-                    let Some(mgpu) = self.layers.get(&m.id) else { continue };
-                    let gs = [&group[g][0].view, &group[g][1].view];
-                    let gd = [&group[1 - g][0].view, &group[1 - g][1].view];
-                    if m.kind == LayerKind::Filter {
-                        self.filter_pass(enc, m, mgpu, gs, gd);
-                    } else {
-                        self.composite_layer(enc, m, mgpu, gs, gd);
-                    }
-                    g = 1 - g;
-                }
-                let end = Inputs { prev: src, a: &group[g][0].view, b: &group[g][1].view, h: a, mask: &gpu.mask.view };
-                let bg = self.inputs_bind_group(&gpu.uniform, &end);
-                self.full_pass(enc, "group_end", &self.lx.pipes.group_end, &bg, layer, &dst);
-                nxt
             }
             LayerKind::Filter => {
                 self.filter_pass(enc, layer, gpu, src, dst);
@@ -200,6 +206,73 @@ impl Engine {
             _ => {
                 self.composite_layer(enc, layer, gpu, src, dst);
                 nxt
+            }
+        }
+    }
+
+    /// Composites `folder`, whose group lives at folder depth `depth`, from `below` into
+    /// `out`: its visible members go onto a copy of `below` in the group pool, then the
+    /// finished group blends into `below` with the folder's mode, opacity and mask. Returns
+    /// false, and writes nothing, if the folder has no visible members.
+    fn composite_folder(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        doc: &Document,
+        folder: &Layer,
+        depth: usize,
+        below: [&wgpu::TextureView; 2],
+        out: [&wgpu::TextureView; 2],
+    ) -> bool {
+        let Some(gpu) = self.layers.get(&folder.id) else { return false };
+        if depth >= self.lx.group.len() {
+            return false;
+        }
+        let has_members = doc.layers.iter().any(|l| l.visible && l.opacity > 0.0 && doc.folder_of(l) == Some(folder.id));
+        if !has_members {
+            return false;
+        }
+        self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&self.layer_uniform_for(folder)));
+        let (a, b) = (&self.dummy[0].view, &self.dummy[1].view);
+        let none = Inputs { prev: below, a, b, h: a, mask: &gpu.mask.view };
+        let bg = self.inputs_bind_group(&gpu.uniform, &none);
+        self.full_pass(enc, "group_begin", &self.lx.pipes.group_begin, &bg, folder, &self.group_pair(depth, 0));
+        let mut g = 0usize;
+        self.composite_members(enc, doc, folder, depth, &mut g);
+        let [ga, gb] = self.group_pair(depth, g);
+        let end = Inputs { prev: below, a: ga, b: gb, h: a, mask: &gpu.mask.view };
+        let bg = self.inputs_bind_group(&gpu.uniform, &end);
+        self.full_pass(enc, "group_end", &self.lx.pipes.group_end, &bg, folder, &out);
+        true
+    }
+
+    /// Composites the visible members of `folder` one after another onto the group pair of
+    /// `depth`, whose current result is at index `*g` (updated as it goes).
+    fn composite_members(&self, enc: &mut wgpu::CommandEncoder, doc: &Document, folder: &Layer, depth: usize, g: &mut usize) {
+        for m in doc.layers.iter().filter(|l| l.visible && l.opacity > 0.0 && doc.folder_of(l) == Some(folder.id)) {
+            let Some(mgpu) = self.layers.get(&m.id) else { continue };
+            let gs = self.group_pair(depth, *g);
+            let gd = self.group_pair(depth, 1 - *g);
+            match m.kind {
+                LayerKind::Folder if depth + 1 < MAX_FOLDER_DEPTH => {
+                    if self.composite_folder(enc, doc, m, depth + 1, gs, gd) {
+                        *g = 1 - *g;
+                    }
+                }
+                LayerKind::Folder => {
+                    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        log::warn!("folders nest deeper than {MAX_FOLDER_DEPTH} levels: the deeper ones are composited flat");
+                    }
+                    self.composite_members(enc, doc, m, depth, g);
+                }
+                LayerKind::Filter => {
+                    self.filter_pass(enc, m, mgpu, gs, gd);
+                    *g = 1 - *g;
+                }
+                _ => {
+                    self.composite_layer(enc, m, mgpu, gs, gd);
+                    *g = 1 - *g;
+                }
             }
         }
     }

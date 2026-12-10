@@ -85,6 +85,10 @@ struct LayerUniform {
     gen2: [f32; 4],
     adj: [f32; 4],
     adj2: [f32; 4],
+    /// Levels: input black, input white, 1 / gamma, target (see `LevelsTarget::index`).
+    levels: [f32; 4],
+    /// Levels: output black, output white.
+    levels_out: [f32; 4],
 }
 
 #[repr(C)]
@@ -1649,6 +1653,7 @@ impl Engine {
         self.mat1 = rt.5;
         self.mat_mips = [mip_views(&self.mat0), mip_views(&self.mat1)];
         self.stroke_mask = rt.6;
+        self.lx.free_buffers();
         self.bake();
         self.bakes_invalidate();
         self.trim_history();
@@ -1810,6 +1815,13 @@ fn layer_uniform(layer: &Layer) -> LayerUniform {
         gen2: [g.noise_scale, g.noise_amount, 0.0, 0.0],
         adj: [layer.adjust.hue, layer.adjust.saturation, layer.adjust.brightness, layer.adjust.contrast],
         adj2: [layer.adjust.roughness, layer.adjust.metallic, 0.0, 0.0],
+        levels: [
+            layer.adjust.levels_in[0],
+            layer.adjust.levels_in[1],
+            1.0 / layer.adjust.levels_gamma.max(1e-3),
+            layer.adjust.levels_target.index() as f32,
+        ],
+        levels_out: [layer.adjust.levels_out[0], layer.adjust.levels_out[1], 0.0, 0.0],
     }
 }
 

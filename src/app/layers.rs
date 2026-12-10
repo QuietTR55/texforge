@@ -59,7 +59,7 @@ impl TexForgeApp {
     pub(super) fn layer_row_prefix(
         ui: &mut egui::Ui,
         l: &mut Layer,
-        member: bool,
+        depth: usize,
         thumbs: Option<(egui::TextureId, egui::TextureId)>,
         i: usize,
         collapse: &mut Option<usize>,
@@ -67,9 +67,8 @@ impl TexForgeApp {
         if lock_toggle(ui, l.locked).clicked() {
             l.locked = !l.locked;
         }
-        if member {
-            ui.add_space(14.0);
-        }
+        // Indent by folder depth.
+        ui.add_space(14.0 * depth as f32);
         if l.kind == LayerKind::Folder {
             let arrow = if l.collapsed { "▶" } else { "▼" };
             if ui.small_button(arrow).on_hover_text("Collapse or expand the folder").clicked() {
@@ -128,14 +127,19 @@ impl TexForgeApp {
         });
     }
 
-    /// Id and name of every folder, for the folder picker in `stack_props`.
-    pub(super) fn folder_list(doc: &Document) -> Vec<(LayerId, String)> {
-        doc.layers.iter().filter(|f| f.kind == LayerKind::Folder).map(|f| (f.id, f.name.clone())).collect()
+    /// Id and name of every folder that `for_layer` may be put into: not the layer itself
+    /// and not one of its own folders (that would make a cycle).
+    pub(super) fn folder_list(doc: &Document, for_layer: LayerId) -> Vec<(LayerId, String)> {
+        doc.layers
+            .iter()
+            .filter(|f| f.kind == LayerKind::Folder && f.id != for_layer && !doc.is_descendant(f.id, for_layer))
+            .map(|f| (f.id, f.name.clone()))
+            .collect()
     }
 
     /// Properties that only some layer kinds have: the folder a layer is in, and filters.
     pub(super) fn stack_props(ui: &mut egui::Ui, layer: &mut Layer, folders: &[(LayerId, String)]) {
-        if layer.kind != LayerKind::Folder && !folders.is_empty() {
+        if !folders.is_empty() {
             ui.horizontal(|ui| {
                 ui.label("Folder");
                 let current = layer.parent.and_then(|p| folders.iter().find(|f| f.0 == p)).map(|f| f.1.as_str()).unwrap_or("None");
