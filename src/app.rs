@@ -19,6 +19,7 @@ mod uvview;
 mod materials;
 mod export;
 mod layers;
+mod layerops;
 mod adjust2;
 mod bake;
 mod idmask;
@@ -117,6 +118,8 @@ pub struct TexForgeApp {
     focus_layer_name: bool,
     /// Layer being dragged in the layer list, by its index in `doc.layers`.
     dragging_layer: Option<usize>,
+    /// Layers copied with Ctrl+C, kept across New / Open (`app/layerops.rs`).
+    layer_clip: Option<texforge::engine::layerops::LayerClipboard>,
 
     status: String,
     gpu_name: String,
@@ -209,6 +212,7 @@ impl TexForgeApp {
             layer_edit: None,
             focus_layer_name: false,
             dragging_layer: None,
+            layer_clip: None,
             status: "Ready. Left-drag to paint · Right-drag orbit · Middle-drag pan · Scroll zoom".into(),
             gpu_name: format!("{} ({:?})", info.name, info.backend),
             show_help: false,
@@ -751,6 +755,8 @@ impl TexForgeApp {
                 Action::AxisLeft => self.cam.axis_view(1, true),
                 Action::AxisBottom => self.cam.axis_view(2, true),
                 Action::Help => self.show_help = !self.show_help,
+                Action::CopyLayer => self.copy_layer(),
+                Action::PasteLayer => self.paste_layer(),
                 // Handled elsewhere: fill mode and blur/erase input, stencil and pan (held),
                 // focus on cursor (viewport), layouts (2D view).
                 _ => {}
@@ -1160,6 +1166,7 @@ impl TexForgeApp {
         let mut collapse = None;
         let selected_before = self.doc.selected;
         let mut mask_action = None;
+        let mut layer_pick: layerops::LayerPick = None;
         let mut solo = None;
         let mut drop_at = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -1202,6 +1209,8 @@ impl TexForgeApp {
                         if name.drag_started() {
                             self.dragging_layer = Some(i);
                         }
+                        let (lid, lkind, llocked) = (l.id, l.kind, l.locked);
+                        name.context_menu(|ui| layerops::layer_menu(ui, lid, lkind, llocked, &mut layer_pick));
                         ui.label(RichText::new(tag).small().weak());
                     });
                     rows.push((i, row.response.rect));
@@ -1405,6 +1414,9 @@ impl TexForgeApp {
             if self.layer_edit.is_none() {
                 self.layer_edit = Some((before, selected_before));
             }
+        }
+        if let Some((id, cmd)) = layer_pick {
+            self.layer_command(id, cmd);
         }
         if let Some((id, value)) = mask_action {
             self.commit_layer_edit();
