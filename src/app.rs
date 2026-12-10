@@ -11,6 +11,8 @@ use texforge::export::{export_textures, ExportSettings, FileFormat, MapKind, Pre
 use texforge::project::{import_map, load_project, save_project, ImportChannel, MeshSource};
 use texforge::wgpu;
 
+mod fill;
+
 const RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
 
 /// An action that throws away the current project, held back while the user decides what
@@ -111,6 +113,7 @@ pub struct TexForgeApp {
     recovery_offer: Option<PathBuf>,
     /// Most recent first.
     recent: Vec<PathBuf>,
+    fill: fill::FillUi,
 }
 
 impl TexForgeApp {
@@ -163,6 +166,7 @@ impl TexForgeApp {
             autosaved: (0, std::time::Instant::now()),
             recovery_offer: recovery_dir().filter(|d| is_project_dir(d)),
             recent: cc.storage.and_then(|s| eframe::get_value(s, RECENT_KEY)).unwrap_or_default(),
+            fill: Default::default(),
         };
         if let Some(mb) = cc.storage.and_then(|s| eframe::get_value::<u64>(s, UNDO_BUDGET_KEY)) {
             app.engine.undo_budget = mb << 20;
@@ -899,6 +903,7 @@ impl TexForgeApp {
             ui.toggle_value(&mut self.picking, "Pick (I)")
                 .on_hover_text("Click the model to copy its color, roughness and metallic into the brush");
         });
+        self.fill_panel(ui);
         let is_fill = self.doc.selected_layer().is_some_and(Layer::is_mask_only);
         ui.horizontal(|ui| {
             ui.label("Target:");
@@ -1250,6 +1255,8 @@ impl TexForgeApp {
         let hover_pos = pointer.hover_pos().filter(|p| rect.contains(*p));
         let shift = ctx.input(|i| i.modifiers.shift);
         let press_pos = hover_pos.filter(|_| !self.painting && !alt && pointer.primary_pressed() && resp.hovered());
+        let fill_active = self.fill_input(&ctx, &resp, rect, hover_pos, (px_w, px_h));
+        let press_pos = press_pos.filter(|_| !fill_active);
         if let (true, Some(p)) = (self.picking, press_pos) {
             self.pick_material(to_px(p), px_w as f32, px_h as f32);
         } else if let Some(press_pos) = press_pos {
@@ -1303,6 +1310,7 @@ impl TexForgeApp {
             self.engine.composite(&self.doc);
         }
         self.engine.render_viewport(&self.cam, px_w, px_h, &self.view);
+        self.fill_draw_highlight();
         if self.engine.viewport_generation != self.vp_generation {
             let view = self.engine.viewport_view().unwrap();
             let mut r = self.render_state.renderer.write();
@@ -1319,11 +1327,19 @@ impl TexForgeApp {
             painter.image(id, rect, egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
 
+        self.fill_overlay(&painter);
+
         // Brush cursor
         if let (true, Some(lp), Some(p)) = (self.painting && self.lazy_radius > 0.0, self.lazy_pos, hover_pos) {
             painter.line_segment([lp, p], Stroke::new(1.0, Color32::from_white_alpha(90)));
         }
-        let brush_pos = if self.painting && self.lazy_radius > 0.0 { self.lazy_pos } else { hover_pos };
+        let brush_pos = if fill_active {
+            None
+        } else if self.painting && self.lazy_radius > 0.0 {
+            self.lazy_pos
+        } else {
+            hover_pos
+        };
         if let Some(p) = brush_pos {
             if self.picking {
                 painter.circle_stroke(p, 6.0, Stroke::new(1.5, Color32::WHITE));
