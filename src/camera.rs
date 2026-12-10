@@ -1,4 +1,6 @@
 use glam::{Mat4, Vec3};
+use serde::{Deserialize, Serialize};
+use std::f32::consts::{PI, TAU};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrbitCamera {
@@ -147,5 +149,61 @@ impl OrbitCamera {
     /// Makes `p` the orbit target (the view re-centers on it), keeping orientation and zoom.
     pub fn focus_point(&mut self, p: Vec3) {
         self.target = p;
+    }
+}
+
+/// A named saved view. Plain numbers, so it serializes without glam's serde feature.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraBookmark {
+    pub name: String,
+    pub target: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    /// Vertical field of view in radians.
+    pub fov_y: f32,
+    pub ortho: bool,
+}
+
+impl CameraBookmark {
+    pub fn capture(name: &str, cam: &OrbitCamera) -> Self {
+        CameraBookmark {
+            name: name.to_owned(),
+            target: cam.target.to_array(),
+            yaw: cam.yaw,
+            pitch: cam.pitch,
+            distance: cam.distance,
+            fov_y: cam.fov_y,
+            ortho: cam.ortho,
+        }
+    }
+
+    pub fn camera(&self) -> OrbitCamera {
+        OrbitCamera {
+            yaw: self.yaw,
+            pitch: self.pitch,
+            distance: self.distance,
+            target: Vec3::from_array(self.target),
+            fov_y: self.fov_y,
+            ortho: self.ortho,
+        }
+    }
+}
+
+/// The view between `a` (t = 0) and `b` (t = 1). Yaw turns the short way round, so 350° to
+/// 10° passes 0°. At t = 1 the result is exactly `b`.
+pub fn blend(a: &OrbitCamera, b: &OrbitCamera, t: f32) -> OrbitCamera {
+    let t = t.clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return *b;
+    }
+    let dyaw = (b.yaw - a.yaw + PI).rem_euclid(TAU) - PI;
+    OrbitCamera {
+        yaw: a.yaw + dyaw * t,
+        pitch: a.pitch + (b.pitch - a.pitch) * t,
+        distance: a.distance + (b.distance - a.distance) * t,
+        target: a.target.lerp(b.target, t),
+        fov_y: a.fov_y + (b.fov_y - a.fov_y) * t,
+        ortho: if t < 0.5 { a.ortho } else { b.ortho },
     }
 }

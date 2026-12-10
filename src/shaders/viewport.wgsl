@@ -34,7 +34,7 @@ struct Fx {
     shadow: vec4<f32>,     // x: map size, y: softness (texels), z: depth range, w: world units per texel
     ssao: vec4<f32>,       // x: enabled
     bg: vec4<f32>,         // rgb: background color (linear), w: environment opacity
-    bg2: vec4<f32>,        // x: mode (0 gradient, 1 color, 2 environment), y: lod, z: last specular mip
+    bg2: vec4<f32>,        // x: mode (0 gradient, 1 color, 2 environment), y: lod, z: last specular mip, w: 1 = transparent background
     ground: vec4<f32>,     // x: ground height, yz: center (world xz), w: half extent (0 = no ground drawn)
     ground2: vec4<f32>,    // x: shadow opacity on the ground, y: grid on, z: grid spacing
 };
@@ -343,7 +343,8 @@ fn fs_background(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let e = textureSampleLevel(env_bg, env_samp, env_uv(rotate_y(dir, cam.cam_pos.w)), fx.bg2.y).rgb;
         base = mix(base, tonemap(e * fx.cam_up.w * cam.params.w), fx.bg.w);
     }
-    return vec4<f32>(base, 1.0);
+    // Beauty renders with a transparent background: the mesh and ground keep their alpha.
+    return vec4<f32>(base, select(1.0, 0.0, fx.bg2.w > 0.5));
 }
 
 // Ground plane (shadow catcher). Drawn after the background and before the mesh, blended over

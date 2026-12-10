@@ -194,6 +194,9 @@ pub struct ViewportFx {
     bounds: Option<(Vec3, f32)>,
     /// Lowest point of the mesh (the ground height); reset when the mesh changes.
     ground_y: Option<f32>,
+    /// Set while `render_viewport_image_with(.., transparent: true)` runs: the background
+    /// pass writes alpha 0 (see `fs_background`).
+    transparent_bg: bool,
 }
 
 fn depth_only_pipeline(
@@ -453,6 +456,7 @@ impl ViewportFx {
             custom: None,
             bounds: None,
             ground_y: None,
+            transparent_bg: false,
         };
 
         // The BRDF table doesn't depend on anything: render it once.
@@ -601,12 +605,20 @@ impl Engine {
     /// shows (no UI). Painting keeps using the view of the last on-screen render: the paint
     /// view, the depth buffer and the SSAO targets are saved and restored around the render.
     pub fn render_viewport_image(&mut self, cam: &OrbitCamera, width: u32, height: u32, settings: &ViewSettings) -> image::RgbaImage {
+        self.render_viewport_image_with(cam, width, height, settings, false)
+    }
+
+    /// Like `render_viewport_image`. With `transparent`, the background is alpha 0 (the mesh
+    /// and any ground shadow keep alpha), for compositing renders.
+    pub fn render_viewport_image_with(&mut self, cam: &OrbitCamera, width: u32, height: u32, settings: &ViewSettings, transparent: bool) -> image::RgbaImage {
         let saved = (self.vp_color.take(), self.vp_depth.take(), self.vp_ui_view.take());
         let saved_fx = (self.fx.ao_depth.take(), self.fx.ssao_raw.take(), self.fx.ssao_blur.take());
         let saved_paint = self.paint_view;
         let saved_generation = self.viewport_generation;
 
+        self.fx.transparent_bg = transparent;
         self.render_viewport(cam, width, height, settings);
+        self.fx.transparent_bg = false;
         let (w, h, px) = self.read_viewport().expect("viewport rendered");
 
         self.vp_color = saved.0;
@@ -618,6 +630,12 @@ impl Engine {
         self.paint_view = saved_paint;
         self.viewport_generation = saved_generation;
         image::RgbaImage::from_raw(w, h, px).expect("viewport pixels match the texture size")
+    }
+
+    /// Largest square size `render_viewport_image` is asked for: the device's 2D texture limit,
+    /// capped at 8192.
+    pub fn max_render_size(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d.min(8192)
     }
 
     /// Bounding sphere (center, radius) of the mesh.
@@ -705,7 +723,7 @@ impl Engine {
             shadow: [SHADOW_SIZE as f32, settings.shadow_softness.max(0.0), l_far - l_near, 2.0 * reach / SHADOW_SIZE as f32],
             ssao: [settings.ssao as u32 as f32, 0.0, 0.0, 0.0],
             bg: [bg_color[0], bg_color[1], bg_color[2], settings.bg_opacity.clamp(0.0, 1.0)],
-            bg2: [settings.background as u32 as f32, bg_lod, (env.spec_levels - 1) as f32, 0.0],
+            bg2: [settings.background as u32 as f32, bg_lod, (env.spec_levels - 1) as f32, fx.transparent_bg as u32 as f32],
             ground: [ground_y, center.x, center.z, if settings.ground { radius * 4.0 } else { 0.0 }],
             ground2: [settings.ground_shadow_opacity.clamp(0.0, 1.0), settings.ground_grid as u32 as f32, 0.25, 0.0],
         };
