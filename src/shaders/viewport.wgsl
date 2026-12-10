@@ -16,6 +16,8 @@ struct Camera {
 @group(0) @binding(4) var bake1: texture_2d<f32>;
 // Baked mesh maps (bake.rs): r = ambient occlusion, b = AO has been baked.
 @group(2) @binding(0) var bake_maps: texture_2d<f32>;
+// Color ID map (engine/idmask.rs), shown by the "Color ID" view mode.
+@group(2) @binding(1) var id_map: texture_2d<f32>;
 
 // Group 1: lighting resources (see ViewportFx in src/engine/viewport.rs; keep in sync with FxUniform).
 struct Fx {
@@ -262,6 +264,11 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
         case 4u: { return gray(s1.z); }
         case 5u: { return vec4<f32>(srgb_to_linear(n * 0.5 + 0.5), 1.0); }
         case 6u: { return gray(curv_tex); }
+        case 8u: {
+            let dims = vec2<i32>(textureDimensions(id_map, 0));
+            let id = textureLoad(id_map, clamp(vec2<i32>(floor(i.uv * vec2<f32>(dims))), vec2<i32>(0), dims - 1), 0);
+            return vec4<f32>(srgb_to_linear(select(vec3<f32>(0.05), id.rgb, id.a > 0.5)), 1.0);
+        }
         case 7u: {
             let cell = floor(i.uv * 32.0);
             let chk = fract((cell.x + cell.y) * 0.5) * 2.0;

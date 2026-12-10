@@ -79,6 +79,8 @@ pub struct LoadedProject {
     pub export: Option<ExportSettings>,
     /// Baked mesh maps (AO, thickness); empty for projects saved without them.
     pub bakes: crate::engine::bake::BakedData,
+    /// Color ID map source and image; empty for projects saved without them.
+    pub id: crate::engine::idmask::IdData,
 }
 
 impl LoadedProject {
@@ -169,6 +171,7 @@ pub fn save_project_with_export(
     };
     std::fs::write(dir.join("project.json"), serde_json::to_string_pretty(&pf)?)?;
     crate::engine::bake::save_bakes(dir, engine)?;
+    crate::engine::idmask::save_id_map(dir, engine)?;
     Ok(())
 }
 
@@ -225,7 +228,7 @@ pub fn load_project(dir: &Path) -> Result<LoadedProject> {
         layers: pf.layers,
         next_id: pf.next_id,
     };
-    Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels, images, export: pf.export, bakes: crate::engine::bake::load_bakes(dir) })
+    Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels, images, export: pf.export, bakes: crate::engine::bake::load_bakes(dir), id: crate::engine::idmask::load_id_map(dir) })
 }
 
 /// Which channel an imported image fills.

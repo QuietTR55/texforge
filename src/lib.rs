@@ -13,6 +13,7 @@ pub mod export;
 pub mod export_cli;
 pub mod export_template;
 pub mod fbx;
+pub mod idmap;
 pub mod mesh;
 pub mod mesh_topology;
 pub mod presets;

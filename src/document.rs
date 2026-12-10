@@ -104,10 +104,13 @@ pub enum MaskGenerator {
     EdgeWear,
     /// Surfaces facing a world-space directional light.
     Light,
+    /// Texels whose color id is one of the selected colors (needs an ID map, see
+    /// `engine::idmask`). Parameters in `Layer::color_select`.
+    ColorSelect,
 }
 
 impl MaskGenerator {
-    pub const ALL: [MaskGenerator; 11] = [
+    pub const ALL: [MaskGenerator; 12] = [
         MaskGenerator::None,
         MaskGenerator::Edges,
         MaskGenerator::Cavity,
@@ -119,6 +122,7 @@ impl MaskGenerator {
         MaskGenerator::WorldGradient,
         MaskGenerator::EdgeWear,
         MaskGenerator::Light,
+        MaskGenerator::ColorSelect,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -133,6 +137,7 @@ impl MaskGenerator {
             MaskGenerator::WorldGradient => "World gradient",
             MaskGenerator::EdgeWear => "Edge wear (world width)",
             MaskGenerator::Light => "Light (directional)",
+            MaskGenerator::ColorSelect => "Color selection (ID)",
         }
     }
     pub fn index(self) -> u32 {
@@ -207,6 +212,27 @@ pub struct GeneratorParams {
 impl Default for GeneratorParams {
     fn default() -> Self {
         GeneratorParams { mode: MaskGenerator::None, level: 0.5, contrast: 0.6, noise_scale: 6.0, noise_amount: 0.3, invert: false }
+    }
+}
+
+/// Parameters of the color selection generator. Older project files don't have them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorSelectParams {
+    /// Selected id colors (sRGB 0..1). At most `COLOR_SELECT_MAX` are used.
+    pub colors: Vec<[f32; 3]>,
+    /// Distance in color space that still counts as a match (0..1 per channel).
+    pub tolerance: f32,
+    /// Width of the falloff past the tolerance, for soft edges.
+    pub soft: f32,
+}
+
+/// The most colors a color selection can hold (the composite shader's fixed array).
+pub const COLOR_SELECT_MAX: usize = 8;
+
+impl Default for ColorSelectParams {
+    fn default() -> Self {
+        ColorSelectParams { colors: Vec::new(), tolerance: 0.1, soft: 0.02 }
     }
 }
 
@@ -409,6 +435,9 @@ pub struct Layer {
     /// Extra parameters of the world-space and baked-map mask generators (`generator.mode`).
     #[serde(default)]
     pub world: WorldGenParams,
+    /// Parameters of the color selection generator (`MaskGenerator::ColorSelect`).
+    #[serde(default)]
+    pub color_select: ColorSelectParams,
 }
 
 impl Layer {
@@ -536,10 +565,12 @@ pub enum ViewMode {
     Normal,
     Curvature,
     UvCoverage,
+    /// The color ID map (see `idmap.rs`).
+    Id,
 }
 
 impl ViewMode {
-    pub const ALL: [ViewMode; 8] = [
+    pub const ALL: [ViewMode; 9] = [
         ViewMode::Material,
         ViewMode::BaseColor,
         ViewMode::Roughness,
@@ -548,6 +579,7 @@ impl ViewMode {
         ViewMode::Normal,
         ViewMode::Curvature,
         ViewMode::UvCoverage,
+        ViewMode::Id,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -559,6 +591,7 @@ impl ViewMode {
             ViewMode::Normal => "Normal",
             ViewMode::Curvature => "Curvature",
             ViewMode::UvCoverage => "UV islands",
+            ViewMode::Id => "Color ID",
         }
     }
     pub fn index(self) -> u32 {
@@ -610,6 +643,7 @@ impl Document {
             collapsed: false,
             filter: FilterSettings::default(),
             world: WorldGenParams::default(),
+            color_select: ColorSelectParams::default(),
         }
     }
 

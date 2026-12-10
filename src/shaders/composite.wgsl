@@ -76,9 +76,31 @@ struct GenUniform {
     axis: vec4<f32>,    // xyz: world gradient axis, w: range
     light: vec4<f32>,   // xyz: direction towards the light, w: wrap
     params: vec4<f32>,  // x: gradient offset, y: edge width, z: AO influence on edge wear
+    colors: array<vec4<f32>, 8>, // color selection: rgb of each selected id color
+    select: vec4<f32>,  // x: number of colors, y: tolerance, z: softness
 };
 @group(1) @binding(0) var bake_maps: texture_2d<f32>;
 @group(1) @binding(1) var<uniform> gx: GenUniform;
+// Color ID map (engine/idmask.rs): rgb = id color, a = 0 where there is no id.
+@group(1) @binding(2) var id_map: texture_2d<f32>;
+
+// Color selection: 1 where the id color is one of the selected colors (within the tolerance,
+// with a soft falloff), 0 elsewhere and on texels without an id.
+fn color_select_mask(p: vec2<i32>) -> f32 {
+    let id = textureLoad(id_map, p, 0);
+    if (id.a < 0.5) {
+        return 0.0;
+    }
+    var best = 0.0;
+    let count = i32(gx.select.x + 0.5);
+    let tol = gx.select.y;
+    let edge = tol + max(gx.select.z, 1e-4);
+    for (var i = 0; i < count; i = i + 1) {
+        let d = distance(id.rgb, gx.colors[i].rgb);
+        best = max(best, 1.0 - smoothstep(tol, edge, d));
+    }
+    return best;
+}
 
 // Curvature (1 / world units) at a distance of `width`, from the baked position and normal
 // maps: positive on convex edges, negative in creases, 0 on flat surfaces. It is measured
@@ -139,6 +161,10 @@ fn generator(p: vec2<i32>) -> f32 {
     }
     let b0 = textureLoad(bake0, p, 0);
     let b1 = textureLoad(bake1, p, 0);
+    if (mode == 11u) {
+        let sel = color_select_mask(p);
+        return select(sel, 1.0 - sel, lu.gen.w > 0.5);
+    }
     let maps = textureLoad(bake_maps, p, 0);
     let noise = fbm(b0.xyz * lu.gen2.x + vec3<f32>(3.1, 7.7, 1.3));
     var feature = 0.0;
