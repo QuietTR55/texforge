@@ -10,9 +10,9 @@ const MAX_DABS: u32 = 128u;
 
 struct PaintUniform {
     view_proj: mat4x4<f32>,
-    cam_pos: vec4<f32>,
+    cam_pos: vec4<f32>,    // w = 1: camera position; w = 0 (orthographic): unit direction towards the camera
     viewport: vec4<f32>,   // width, height, near, far
-    params: vec4<f32>,     // hardness, angle_fade, symmetry axes (bits), _
+    params: vec4<f32>,     // hardness, angle_fade, symmetry axes (bits), orthographic (1/0)
     alpha: vec4<f32>,      // brush alpha enabled, alpha size (texels), _, _
     dabs: array<vec4<f32>, 128>,  // x, y (pixels), radius (pixels), strength
     dabs2: array<vec4<f32>, 128>, // rotation (radians), _, _, _
@@ -41,13 +41,16 @@ fn vs_dab(v: MeshIn, @builtin(instance_index) inst: u32) -> DabOut {
 }
 
 fn linear_depth(d: f32, n: f32, f: f32) -> f32 {
+    if (pu.params.w > 0.5) {
+        return n + d * (f - n); // orthographic: depth is linear already
+    }
     return n * f / (f - d * (f - n));
 }
 
 // Brush coverage of one surface point (0 when outside the brush, hidden or back-facing).
 fn coverage(world: vec3<f32>, normal: vec3<f32>, dab: vec4<f32>, angle: f32) -> f32 {
     let clip = pu.view_proj * vec4<f32>(world, 1.0);
-    if (clip.w <= 0.0) {
+    if (clip.w <= 0.0) { // behind a perspective camera
         return 0.0;
     }
     let ndc = clip.xyz / clip.w;
@@ -87,7 +90,10 @@ fn coverage(world: vec3<f32>, normal: vec3<f32>, dab: vec4<f32>, angle: f32) -> 
     if (lin_frag > lin_scene * 1.01 + 0.002) {
         return 0.0;
     }
-    let view_dir = normalize(pu.cam_pos.xyz - world);
+    var view_dir = pu.cam_pos.xyz;
+    if (pu.cam_pos.w > 0.5) {
+        view_dir = normalize(pu.cam_pos.xyz - world);
+    }
     let facing = dot(normalize(normal), view_dir);
     if (facing <= 0.0) {
         return 0.0;
