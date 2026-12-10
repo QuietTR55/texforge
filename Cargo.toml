@@ -23,6 +23,10 @@ path = "src/headless.rs"
 name = "texforge-export"
 path = "src/bin_export.rs"
 
+[[bin]]
+name = "texforge-bench"
+path = "src/bin_bench.rs"
+
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11", "persistence"] }
 glam = { version = "0.34", features = ["bytemuck"] }

@@ -1744,6 +1744,8 @@ impl Engine {
         self.bakes_invalidate();
         self.ids_rebuild();
         self.trim_history();
+        // The new targets are empty until the next composite.
+        self.composite_dirty = true;
         self.revision += 1;
     }
 
