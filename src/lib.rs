@@ -4,11 +4,13 @@
 pub use eframe::egui_wgpu::wgpu;
 
 pub mod alpha;
+pub mod bvh;
 pub mod camera;
 pub mod document;
 pub mod engine;
 pub mod export;
 pub mod mesh;
+pub mod mesh_topology;
 pub mod project;
 
 /// Creates a headless device (used by tests and the CLI).

@@ -3,9 +3,12 @@
 
 use anyhow::{bail, Context, Result};
 use bytemuck::{Pod, Zeroable};
+use crate::bvh::{intersect_triangle, Bvh};
+use crate::mesh_topology::Topology;
 use glam::{Mat4, Vec2, Vec3};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -24,6 +27,14 @@ pub struct Mesh {
     pub name: String,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
+    /// Ray-cast hierarchy and face ids, built by `finalize` / `Mesh::new`.
+    accel: Option<Arc<MeshAccel>>,
+}
+
+/// Data derived from the geometry once per mesh.
+struct MeshAccel {
+    bvh: Bvh,
+    topology: Topology,
 }
 
 /// Where a ray hits a mesh.
@@ -40,40 +51,58 @@ impl Mesh {
         self.indices.len() / 3
     }
 
+    /// Builds a mesh from raw geometry and its ray-cast hierarchy and face ids. Doesn't
+    /// normalize the mesh or compute tangents and curvature (see `finalize`).
+    pub fn new(name: impl Into<String>, vertices: Vec<Vertex>, indices: Vec<u32>) -> Mesh {
+        let mut m = Mesh { name: name.into(), vertices, indices, accel: None };
+        m.build_accel();
+        m
+    }
+
+    /// (Re)builds the ray-cast hierarchy and the face ids. `finalize` does this; call it again
+    /// after editing `vertices` or `indices` by hand (a stale hierarchy is detected only when
+    /// the triangle count changed, and then `raycast` falls back to a linear scan).
+    pub fn build_accel(&mut self) {
+        let bvh = Bvh::build(&self.vertices, &self.indices);
+        let topology = Topology::build(self);
+        self.accel = Some(Arc::new(MeshAccel { bvh, topology }));
+    }
+
+    pub(crate) fn topology(&self) -> Option<&Topology> {
+        self.accel.as_deref().map(|a| &a.topology).filter(|t| t.element.len() == self.triangle_count())
+    }
+
     /// Closest intersection of the ray `origin + t * dir` (t > 0) with the mesh, both sides
-    /// of each triangle counted (Möller–Trumbore).
+    /// of each triangle counted (Möller–Trumbore). Uses the BVH built at load.
     pub fn raycast(&self, origin: Vec3, dir: Vec3) -> Option<RayHit> {
-        let mut best: Option<RayHit> = None;
-        for (ti, t) in self.indices.as_chunks::<3>().0.iter().enumerate() {
-            let [a, b, c] = t.map(|k| &self.vertices[k as usize]);
-            let p0 = Vec3::from(a.pos);
-            let e1 = Vec3::from(b.pos) - p0;
-            let e2 = Vec3::from(c.pos) - p0;
-            let pv = dir.cross(e2);
-            let det = e1.dot(pv);
-            if det.abs() < 1e-12 {
-                continue;
+        match self.accel.as_deref().map(|a| &a.bvh).filter(|b| b.triangle_count() == self.triangle_count()) {
+            Some(bvh) => {
+                let (ti, h) = bvh.raycast(&self.vertices, &self.indices, origin, dir)?;
+                Some(self.make_hit(origin, dir, ti, h.dist, h.u, h.v))
             }
-            let inv = 1.0 / det;
-            let tv = origin - p0;
-            let u = tv.dot(pv) * inv;
-            if !(0.0..=1.0).contains(&u) {
-                continue;
-            }
-            let qv = tv.cross(e1);
-            let v = dir.dot(qv) * inv;
-            if v < 0.0 || u + v > 1.0 {
-                continue;
-            }
-            let dist = e2.dot(qv) * inv;
-            if dist <= 0.0 || best.is_some_and(|h| h.distance <= dist) {
-                continue;
-            }
-            let w = 1.0 - u - v;
-            let uv = Vec2::from(a.uv) * w + Vec2::from(b.uv) * u + Vec2::from(c.uv) * v;
-            best = Some(RayHit { distance: dist, pos: (origin + dir * dist).into(), uv: uv.into(), triangle: ti });
+            None => self.raycast_brute(origin, dir),
         }
-        best
+    }
+
+    /// Linear scan over every triangle; what `raycast` is checked against.
+    pub fn raycast_brute(&self, origin: Vec3, dir: Vec3) -> Option<RayHit> {
+        let mut best: Option<(usize, f32, f32, f32)> = None;
+        for (ti, t) in self.indices.as_chunks::<3>().0.iter().enumerate() {
+            let [a, b, c] = t.map(|k| Vec3::from(self.vertices[k as usize].pos));
+            if let Some(h) = intersect_triangle(origin, dir, a, b, c) {
+                if best.is_none_or(|b| h.dist < b.1) {
+                    best = Some((ti, h.dist, h.u, h.v));
+                }
+            }
+        }
+        best.map(|(ti, dist, u, v)| self.make_hit(origin, dir, ti, dist, u, v))
+    }
+
+    fn make_hit(&self, origin: Vec3, dir: Vec3, ti: usize, dist: f32, u: f32, v: f32) -> RayHit {
+        let [a, b, c] = [0, 1, 2].map(|j| &self.vertices[self.indices[ti * 3 + j] as usize]);
+        let w = 1.0 - u - v;
+        let uv = Vec2::from(a.uv) * w + Vec2::from(b.uv) * u + Vec2::from(c.uv) * v;
+        RayHit { distance: dist, pos: (origin + dir * dist).into(), uv: uv.into(), triangle: ti }
     }
 
     /// Loads OBJ, glTF or GLB. All sub-meshes are merged into one texture set.
@@ -101,6 +130,7 @@ impl Mesh {
         self.normalize_scale();
         self.compute_tangents();
         self.compute_curvature();
+        self.build_accel();
     }
 
     fn normalize_scale(&mut self) {
@@ -291,7 +321,7 @@ impl Mesh {
                 }
             }
         }
-        let mut m = Mesh { name: "Rounded Cube".into(), vertices, indices };
+        let mut m = Mesh { name: "Rounded Cube".into(), vertices, indices, accel: None };
         m.finalize();
         m
     }
@@ -318,7 +348,7 @@ impl Mesh {
                 indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
             }
         }
-        let mut m = Mesh { name: "Sphere".into(), vertices, indices };
+        let mut m = Mesh { name: "Sphere".into(), vertices, indices, accel: None };
         m.finalize();
         m
     }
@@ -362,7 +392,7 @@ fn load_obj(path: &Path) -> Result<Mesh> {
     if vertices.is_empty() {
         bail!("OBJ contains no geometry");
     }
-    let mut m = Mesh { name: String::new(), vertices, indices };
+    let mut m = Mesh { name: String::new(), vertices, indices, accel: None };
     if missing_normals {
         m.compute_smooth_normals();
     }
@@ -430,7 +460,7 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
     if vertices.is_empty() {
         bail!("glTF contains no triangle geometry");
     }
-    let mut m = Mesh { name: String::new(), vertices, indices };
+    let mut m = Mesh { name: String::new(), vertices, indices, accel: None };
     if missing_normals {
         m.compute_smooth_normals();
     }
