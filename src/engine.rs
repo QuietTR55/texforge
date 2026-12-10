@@ -30,6 +30,9 @@ const DILATE_RADIUS: u8 = 12;
 
 const SHADER_COMMON: &str = include_str!("shaders/common.wgsl");
 
+mod viewport;
+pub use viewport::{BackgroundMode, EnvPreset, ToneMap, ViewportFx};
+
 // --------------------------------------------------------------------------------------------
 // Uniforms
 
@@ -223,11 +226,58 @@ pub struct ViewSettings {
     pub env_rotation: f32,
     /// Draw mesh edges over the surface.
     pub wireframe: bool,
+    /// Lighting environment, and a multiplier on all its light.
+    pub env: EnvPreset,
+    pub env_intensity: f32,
+    pub background: BackgroundMode,
+    /// Solid background color (sRGB); also what the environment is faded over.
+    pub bg_color: [f32; 3],
+    /// 0..1: how blurry the environment background is.
+    pub bg_blur: f32,
+    /// 0..1: how much of the environment shows over `bg_color`.
+    pub bg_opacity: f32,
+    pub tone_map: ToneMap,
+    /// Shadows cast by the key light onto the model itself.
+    pub shadows: bool,
+    pub shadow_strength: f32,
+    /// Shadow edge softness, in shadow-map texels.
+    pub shadow_softness: f32,
+    /// Use the environment's own key light for shadows; otherwise `light_yaw` / `light_pitch`.
+    pub light_auto: bool,
+    pub light_yaw: f32,
+    pub light_pitch: f32,
+    /// Screen-space ambient occlusion on the lighting.
+    pub ssao: bool,
+    /// Occlusion reach in world units (the mesh is normalized to unit radius).
+    pub ssao_radius: f32,
+    pub ssao_strength: f32,
 }
 
 impl Default for ViewSettings {
     fn default() -> Self {
-        ViewSettings { mode: ViewMode::Material, normal_strength: 1.0, exposure: 1.0, env_rotation: 0.0, wireframe: false }
+        ViewSettings {
+            mode: ViewMode::Material,
+            normal_strength: 1.0,
+            exposure: 1.0,
+            env_rotation: 0.0,
+            wireframe: false,
+            env: EnvPreset::Studio,
+            env_intensity: 1.0,
+            background: BackgroundMode::Gradient,
+            bg_color: [0.12, 0.12, 0.13],
+            bg_blur: 0.0,
+            bg_opacity: 1.0,
+            tone_map: ToneMap::Aces,
+            shadows: false,
+            shadow_strength: 0.85,
+            shadow_softness: 2.0,
+            light_auto: true,
+            light_yaw: 0.8,
+            light_pitch: 0.9,
+            ssao: false,
+            ssao_radius: 0.25,
+            ssao_strength: 1.0,
+        }
     }
 }
 
@@ -240,6 +290,10 @@ struct PaintView {
     height: u32,
     near: f32,
     far: f32,
+    /// Orthographic camera: all view rays are parallel, along `-view_dir`.
+    ortho: bool,
+    /// Unit vector from the target towards the camera.
+    view_dir: glam::Vec3,
 }
 
 struct MeshGpu {
@@ -328,6 +382,8 @@ pub struct Engine {
     /// Bumped by every change to the project's content (strokes, layer changes, undo/redo,
     /// mesh or resolution changes). Compare with a saved value to detect unsaved work.
     pub revision: u64,
+    /// Environment lighting, shadows and SSAO for the viewport (`engine/viewport.rs`).
+    fx: ViewportFx,
 }
 
 // --------------------------------------------------------------------------------------------
@@ -555,7 +611,13 @@ impl Engine {
         let l_comp = layout(&device, &layouts.composite);
         let l_dil = layout(&device, &layouts.dilate);
         let l_mip = layout(&device, &layouts.mip);
-        let l_vp = layout(&device, &layouts.viewport);
+        // Viewport pipelines use two groups: camera + material (0), lighting (1).
+        let fx = ViewportFx::new(&device, &queue, &m_vp, &layouts.viewport);
+        let l_vp = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layouts.viewport), Some(fx.layout())],
+            immediate_size: 0,
+        });
         let l_blit = layout(&device, &layouts.blit);
 
         let over_blend = wgpu::BlendComponent {
@@ -775,6 +837,7 @@ impl Engine {
             composite_dirty: true,
             undo_budget: DEFAULT_UNDO_BUDGET,
             revision: 0,
+            fx,
         };
         engine.prepare_blit_pipelines();
         engine.bake();
@@ -835,6 +898,7 @@ impl Engine {
     pub fn set_mesh(&mut self, mesh: Mesh) {
         self.mesh_gpu = Self::upload_mesh(&self.device, &mesh);
         self.mesh = mesh;
+        self.fx.mesh_changed();
         self.bake();
         self.revision += 1;
     }
@@ -1112,9 +1176,15 @@ impl Engine {
         for chunk in dabs.chunks(MAX_DABS) {
             let mut u = PaintUniform::zeroed();
             u.view_proj = view.view_proj.to_cols_array_2d();
-            u.cam_pos = [view.eye.x, view.eye.y, view.eye.z, 1.0];
+            // A perspective camera is a point (w = 1); an orthographic one is a direction
+            // towards the camera (w = 0), and params.w tells the shader how depth is encoded.
+            u.cam_pos = if view.ortho {
+                [view.view_dir.x, view.view_dir.y, view.view_dir.z, 0.0]
+            } else {
+                [view.eye.x, view.eye.y, view.eye.z, 1.0]
+            };
             u.viewport = [view.width as f32, view.height as f32, view.near, view.far];
-            u.params = [brush.hardness, brush.angle_fade, brush.symmetry_bits() as f32, 0.0];
+            u.params = [brush.hardness, brush.angle_fade, brush.symmetry_bits() as f32, view.ortho as u32 as f32];
             u.alpha = [self.has_brush_alpha as u32 as f32, self.brush_alpha.width as f32, 0.0, 0.0];
             for (i, d) in chunk.iter().enumerate() {
                 u.dabs[i] = [d.x, d.y, d.radius, d.strength];
@@ -1365,6 +1435,7 @@ impl Engine {
                 FMT_DEPTH,
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             ));
+            self.fx.resize(&self.device, width, height);
             self.viewport_generation += 1;
         }
         let aspect = width as f32 / height as f32;
@@ -1384,37 +1455,19 @@ impl Engine {
             Res::View(&self.mat1.view),
             Res::View(&self.bake1.view),
         ]);
-        let color = self.vp_color.as_ref().unwrap();
-        let depth = self.vp_depth.as_ref().unwrap();
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = begin_pass(
-                &mut enc,
-                "viewport",
-                &[color_attachment(&color.view, Some([0.0, 0.0, 0.0, 1.0]))],
-                Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth.view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-            );
-            pass.set_bind_group(0, &bg, &[]);
-            pass.set_pipeline(&self.pipes.vp_background);
-            pass.draw(0..3, 0..1);
-            pass.set_pipeline(&self.pipes.vp_mesh);
-            pass.set_vertex_buffer(0, self.mesh_gpu.vbuf.slice(..));
-            pass.set_index_buffer(self.mesh_gpu.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.mesh_gpu.index_count, 0, 0..1);
-            if settings.wireframe && self.mesh_gpu.edge_count > 0 {
-                pass.set_pipeline(&self.pipes.vp_wire);
-                pass.set_index_buffer(self.mesh_gpu.edge_buf.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..self.mesh_gpu.edge_count, 0, 0..1);
-            }
-        }
-        self.queue.submit([enc.finish()]);
+        self.draw_viewport(cam, settings, &bg);
         // Painting must not use a camera that changed mid-stroke.
         if self.stroke.is_none() || self.paint_view.is_none() {
-            self.paint_view = Some(PaintView { view_proj: vp, eye, width, height, near: cam.near(), far: cam.far() });
+            self.paint_view = Some(PaintView {
+                view_proj: vp,
+                eye,
+                width,
+                height,
+                near: cam.near(),
+                far: cam.far(),
+                ortho: cam.ortho,
+                view_dir: cam.view_dir(),
+            });
         }
     }
 

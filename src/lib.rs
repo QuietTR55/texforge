@@ -7,6 +7,7 @@ pub mod alpha;
 pub mod camera;
 pub mod document;
 pub mod engine;
+pub mod environment;
 pub mod export;
 pub mod mesh;
 pub mod project;

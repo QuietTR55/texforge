@@ -1,0 +1,713 @@
+//! Viewport rendering beyond the bare mesh: environment lighting (equirectangular HDRIs
+//! prefiltered into specular mips and an irradiance image, plus a split-sum BRDF table),
+//! the background, shadows, SSAO, tone mapping and camera helpers.
+//!
+//! Everything here is render passes only. The lighting resources live in bind group 1 of
+//! the viewport pipelines (`viewport.wgsl`); group 0 is the existing camera + material group.
+//!
+//! Painting is unaffected: the passes that decide what the user sees (the main pass with its
+//! depth buffer) are the ones painting projects through. SSAO uses its own depth prepass
+//! (`ao_depth`), so the depth used for occlusion while painting is never touched by effects.
+
+use super::*;
+use crate::environment::{rotate_y, DominantLight, EnvImage};
+use glam::Vec3;
+use std::path::Path;
+
+const FMT_ENV: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const FMT_AO: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+const SHADOW_SIZE: u32 = 2048;
+/// Roughness levels in the prefiltered specular image (fewer for tiny environments).
+const SPEC_LEVELS: u32 = 7;
+const SPEC_BASE_WIDTH: u32 = 1024;
+const IRR_SIZE: (u32, u32) = (64, 32);
+const BRDF_LUT_SIZE: u32 = 64;
+
+// --------------------------------------------------------------------------------------------
+// Settings types (the fields live in `ViewSettings`)
+
+/// Which lighting environment is used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EnvPreset {
+    #[default]
+    Studio,
+    Sky,
+    Neutral,
+    /// The image loaded with [`Engine::load_environment`] (Studio until one is loaded).
+    Custom,
+}
+
+impl EnvPreset {
+    pub const ALL: [EnvPreset; 4] = [EnvPreset::Studio, EnvPreset::Sky, EnvPreset::Neutral, EnvPreset::Custom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EnvPreset::Studio => "Studio",
+            EnvPreset::Sky => "Outdoor sky",
+            EnvPreset::Neutral => "Neutral",
+            EnvPreset::Custom => "HDRI file",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackgroundMode {
+    /// The editor's dark vignette.
+    #[default]
+    Gradient,
+    Color,
+    /// The lighting environment, optionally blurred and faded over the background color.
+    Environment,
+}
+
+impl BackgroundMode {
+    pub const ALL: [BackgroundMode; 3] = [BackgroundMode::Gradient, BackgroundMode::Color, BackgroundMode::Environment];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BackgroundMode::Gradient => "Dark gradient",
+            BackgroundMode::Color => "Solid color",
+            BackgroundMode::Environment => "Environment",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToneMap {
+    #[default]
+    Aces,
+    /// AgX-style filmic curve.
+    Filmic,
+    /// No curve: values are clamped.
+    Linear,
+}
+
+impl ToneMap {
+    pub const ALL: [ToneMap; 3] = [ToneMap::Aces, ToneMap::Filmic, ToneMap::Linear];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ToneMap::Aces => "ACES",
+            ToneMap::Filmic => "Filmic (AgX)",
+            ToneMap::Linear => "Linear",
+        }
+    }
+}
+
+// --------------------------------------------------------------------------------------------
+// Uniforms (must match viewport.wgsl `Fx`, env.wgsl `EnvUniform`, shadow.wgsl, ssao.wgsl)
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FxUniform {
+    light_vp: [[f32; 4]; 4],
+    view_dir: [f32; 4],
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
+    cam_fwd: [f32; 4],
+    light_dir: [f32; 4],
+    light_rad: [f32; 4],
+    env_light: [f32; 4],
+    shadow: [f32; 4],
+    ssao: [f32; 4],
+    bg: [f32; 4],
+    bg2: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EnvUniform {
+    params: [f32; 4],
+    size: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ShadowUniform {
+    light_vp: [[f32; 4]; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SsaoUniform {
+    view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
+    params: [f32; 4],
+    flags: [f32; 4],
+}
+
+// --------------------------------------------------------------------------------------------
+// GPU state
+
+/// One prepared environment: the source image with mips (background and filtered sampling),
+/// the prefiltered specular chain, the irradiance image and the key light.
+struct EnvGpu {
+    bg: Tex,
+    spec: Tex,
+    irr: Tex,
+    spec_levels: u32,
+    light: DominantLight,
+}
+
+/// Lighting, shadow and SSAO resources of the viewport. Owned by the `Engine`.
+pub struct ViewportFx {
+    fx_layout: wgpu::BindGroupLayout,
+    env_layout: wgpu::BindGroupLayout,
+    shadow_layout: wgpu::BindGroupLayout,
+    ssao_layout: wgpu::BindGroupLayout,
+
+    env_samp: wgpu::Sampler,
+    cmp_samp: wgpu::Sampler,
+
+    p_down: wgpu::RenderPipeline,
+    p_prefilter: wgpu::RenderPipeline,
+    p_irradiance: wgpu::RenderPipeline,
+    p_shadow: wgpu::RenderPipeline,
+    p_prepass: wgpu::RenderPipeline,
+    p_ssao: wgpu::RenderPipeline,
+    p_blur: wgpu::RenderPipeline,
+
+    fx_buf: wgpu::Buffer,
+    env_buf: wgpu::Buffer,
+    shadow_buf: wgpu::Buffer,
+    ssao_buf: wgpu::Buffer,
+
+    brdf: Tex,
+    shadow_map: Tex,
+    ao_depth: Option<Tex>,
+    ssao_raw: Option<Tex>,
+    ssao_blur: Option<Tex>,
+
+    /// Studio, sky, neutral, custom; built on first use.
+    envs: [Option<EnvGpu>; 4],
+    custom: Option<EnvImage>,
+    /// Bounding sphere of the mesh (center, radius); reset when the mesh changes.
+    bounds: Option<(Vec3, f32)>,
+}
+
+fn depth_only_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    vs: &str,
+) -> wgpu::RenderPipeline {
+    let vbufs = [Some(vertex_layout())];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some(vs),
+            compilation_options: Default::default(),
+            buffers: &vbufs,
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: FMT_DEPTH,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: None,
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn draw_mesh(pass: &mut wgpu::RenderPass<'_>, mesh: &MeshGpu) {
+    pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
+    pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+}
+
+fn depth_att(view: &wgpu::TextureView) -> wgpu::RenderPassDepthStencilAttachment<'_> {
+    wgpu::RenderPassDepthStencilAttachment {
+        view,
+        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+        stencil_ops: None,
+    }
+}
+
+fn layout_entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None }
+}
+
+fn tex_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
+    layout_entry(
+        binding,
+        wgpu::BindingType::Texture { sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+    )
+}
+
+fn tex_with_mips(device: &wgpu::Device, label: &str, w: u32, h: u32, levels: u32, usage: wgpu::TextureUsages) -> Tex {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FMT_ENV,
+        usage,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Tex { texture, view, format: FMT_ENV, width: w, height: h }
+}
+
+fn f16_bytes(pixels: &[f32]) -> Vec<u8> {
+    let halves: Vec<half::f16> = pixels.iter().map(|v| half::f16::from_f32(*v)).collect();
+    bytemuck::cast_slice(&halves).to_vec()
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Bounding sphere of a mesh: the center of its bounding box and the farthest vertex from it.
+fn mesh_sphere(mesh: &Mesh) -> (Vec3, f32) {
+    if mesh.vertices.is_empty() {
+        return (Vec3::ZERO, 1.0);
+    }
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for v in &mesh.vertices {
+        lo = lo.min(Vec3::from(v.pos));
+        hi = hi.max(Vec3::from(v.pos));
+    }
+    let center = (lo + hi) * 0.5;
+    let radius = mesh.vertices.iter().map(|v| (Vec3::from(v.pos) - center).length()).fold(0.0f32, f32::max);
+    (center, radius.max(1e-3))
+}
+
+impl ViewportFx {
+    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, m_vp: &wgpu::ShaderModule, cam_layout: &wgpu::BindGroupLayout) -> ViewportFx {
+        use wgpu::TextureSampleType as T;
+        let fx_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viewport_fx"),
+            entries: &[
+                layout_entry(
+                    0,
+                    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                ),
+                layout_entry(1, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                tex_entry(2, T::Float { filterable: true }),
+                tex_entry(3, T::Float { filterable: true }),
+                tex_entry(4, T::Float { filterable: true }),
+                tex_entry(5, T::Float { filterable: true }),
+                tex_entry(6, T::Depth),
+                layout_entry(7, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
+                tex_entry(8, T::Float { filterable: false }),
+            ],
+        });
+        let env_layout = bgl(device, "env", &[Bind::Uniform, Bind::TexFilter, Bind::Sampler]);
+        let shadow_layout = bgl(device, "shadow", &[Bind::Uniform]);
+        let ssao_layout = bgl(device, "ssao", &[Bind::Uniform, Bind::TexDepth, Bind::TexLoad]);
+
+        let m_env = shader(device, "env", include_str!("../shaders/env.wgsl"));
+        let m_shadow = shader(device, "shadow", include_str!("../shaders/shadow.wgsl"));
+        let m_ssao = shader(device, "ssao", include_str!("../shaders/ssao.wgsl"));
+        let l_env = layout(device, &env_layout);
+        let l_shadow = layout(device, &shadow_layout);
+        let l_ssao = layout(device, &ssao_layout);
+        let l_cam = layout(device, cam_layout);
+
+        let env_pipe = |fs: &str, label: &str| {
+            make_pipeline(device, PipeDesc {
+                label,
+                layout: &l_env,
+                module: &m_env,
+                vs: "vs_fullscreen",
+                fs,
+                mesh: false,
+                targets: &[target(FMT_ENV)],
+                depth: None,
+            })
+        };
+        let ao_pipe = |fs: &str, label: &str| {
+            make_pipeline(device, PipeDesc {
+                label,
+                layout: &l_ssao,
+                module: &m_ssao,
+                vs: "vs_fullscreen",
+                fs,
+                mesh: false,
+                targets: &[target(FMT_AO)],
+                depth: None,
+            })
+        };
+        let p_down = env_pipe("fs_downsample", "env_downsample");
+        let p_prefilter = env_pipe("fs_prefilter", "env_prefilter");
+        let p_irradiance = env_pipe("fs_irradiance", "env_irradiance");
+        let p_brdf = env_pipe("fs_brdf", "env_brdf");
+        let p_ssao = ao_pipe("fs_ssao", "ssao");
+        let p_blur = ao_pipe("fs_blur", "ssao_blur");
+        let p_shadow = depth_only_pipeline(device, "shadow", &l_shadow, &m_shadow, "vs_shadow");
+        let p_prepass = depth_only_pipeline(device, "ao_prepass", &l_cam, m_vp, "vs_mesh");
+
+        let env_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("env"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let cmp_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow_cmp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let ubuf = |label: &str, size: usize| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let rt = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let brdf = create_tex(device, "brdf_lut", BRDF_LUT_SIZE, BRDF_LUT_SIZE, FMT_ENV, rt);
+        let shadow_map = create_tex(device, "shadow_map", SHADOW_SIZE, SHADOW_SIZE, FMT_DEPTH, rt);
+
+        let fx = ViewportFx {
+            fx_layout,
+            env_layout,
+            shadow_layout,
+            ssao_layout,
+            env_samp,
+            cmp_samp,
+            p_down,
+            p_prefilter,
+            p_irradiance,
+            p_shadow,
+            p_prepass,
+            p_ssao,
+            p_blur,
+            fx_buf: ubuf("fx", std::mem::size_of::<FxUniform>()),
+            env_buf: ubuf("env", std::mem::size_of::<EnvUniform>()),
+            shadow_buf: ubuf("shadow", std::mem::size_of::<ShadowUniform>()),
+            ssao_buf: ubuf("ssao", std::mem::size_of::<SsaoUniform>()),
+            brdf,
+            shadow_map,
+            ao_depth: None,
+            ssao_raw: None,
+            ssao_blur: None,
+            envs: [None, None, None, None],
+            custom: None,
+            bounds: None,
+        };
+
+        // The BRDF table doesn't depend on anything: render it once.
+        let dummy = create_tex(device, "env_dummy", 1, 1, FMT_ENV, rt);
+        let bg = bind_group(device, &fx.env_layout, &[Res::Buf(&fx.env_buf), Res::View(&dummy.view), Res::Samp(&fx.env_samp)]);
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = begin_pass(&mut enc, "brdf_lut", &[color_attachment(&fx.brdf.view, None)], None);
+            let size = BRDF_LUT_SIZE as f32;
+            queue.write_buffer(&fx.env_buf, 0, bytemuck::bytes_of(&EnvUniform { params: [0.0; 4], size: [size, size, 0.0, 0.0] }));
+            pass.set_pipeline(&p_brdf);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([enc.finish()]);
+        fx
+    }
+
+    /// (Re)creates the screen-sized targets.
+    pub(super) fn resize(&mut self, device: &wgpu::Device, w: u32, h: u32) {
+        let rt = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        self.ao_depth = Some(create_tex(device, "ao_depth", w, h, FMT_DEPTH, rt));
+        self.ssao_raw = Some(create_tex(device, "ssao_raw", w, h, FMT_AO, rt));
+        self.ssao_blur = Some(create_tex(device, "ssao_blur", w, h, FMT_AO, rt));
+    }
+
+    pub(super) fn layout(&self) -> &wgpu::BindGroupLayout {
+        &self.fx_layout
+    }
+
+    pub(super) fn mesh_changed(&mut self) {
+        self.bounds = None;
+    }
+
+    /// Prepares a source image: uploads it, builds its mips, prefilters the specular chain
+    /// and convolves the irradiance image.
+    fn build_env(&self, device: &wgpu::Device, queue: &wgpu::Queue, img: &EnvImage) -> EnvGpu {
+        let (w, h) = (img.width, img.height);
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        // Mips stop at the level where the height reaches 1, so a 2x2 box never reads past an edge.
+        let bg_levels = h.ilog2() + 1;
+        let bg = tex_with_mips(device, "env_bg", w, h, bg_levels, usage);
+        queue.write_texture(
+            bg.texture.as_image_copy(),
+            &f16_bytes(&img.pixels),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 8), rows_per_image: None },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let bg_views = mip_views(&bg);
+        let mut enc = device.create_command_encoder(&Default::default());
+        for level in 1..bg_levels as usize {
+            let g = bind_group(device, &self.env_layout, &[Res::Buf(&self.env_buf), Res::View(&bg_views[level - 1]), Res::Samp(&self.env_samp)]);
+            let mut pass = begin_pass(&mut enc, "env_mips", &[color_attachment(&bg_views[level], None)], None);
+            pass.set_pipeline(&self.p_down);
+            pass.set_bind_group(0, &g, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([enc.finish()]);
+
+        let run = |pipe: &wgpu::RenderPipeline, dst: &wgpu::TextureView, size: (u32, u32), roughness: f32, samples: f32| {
+            let u = EnvUniform { params: [roughness, samples, w as f32, h as f32], size: [size.0 as f32, size.1 as f32, 0.0, 0.0] };
+            queue.write_buffer(&self.env_buf, 0, bytemuck::bytes_of(&u));
+            let g = bind_group(device, &self.env_layout, &[Res::Buf(&self.env_buf), Res::View(&bg.view), Res::Samp(&self.env_samp)]);
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = begin_pass(&mut enc, "env_filter", &[color_attachment(dst, None)], None);
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, &g, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            queue.submit([enc.finish()]);
+        };
+
+        let base_w = w.min(SPEC_BASE_WIDTH);
+        let spec_levels = SPEC_LEVELS.min(base_w.ilog2() - 1);
+        let spec = tex_with_mips(device, "env_spec", base_w, base_w / 2, spec_levels, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
+        for (level, view) in mip_views(&spec).iter().enumerate() {
+            let size = ((base_w >> level).max(1), ((base_w / 2) >> level).max(1));
+            let roughness = level as f32 / (spec_levels - 1) as f32;
+            run(&self.p_prefilter, view, size, roughness, if level == 0 { 1.0 } else { 128.0 });
+        }
+        let irr = create_tex(device, "env_irr", IRR_SIZE.0, IRR_SIZE.1, FMT_ENV, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
+        run(&self.p_irradiance, &irr.view, IRR_SIZE, 0.0, 256.0);
+        EnvGpu { bg, spec, irr, spec_levels, light: img.dominant_light() }
+    }
+
+    /// Index into `envs` of the environment to use, building it if needed.
+    fn ensure_env(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, preset: EnvPreset) -> usize {
+        let mut idx = preset.index();
+        if preset == EnvPreset::Custom && self.custom.is_none() {
+            idx = EnvPreset::Studio.index();
+        }
+        if self.envs[idx].is_none() {
+            let img = match idx {
+                0 => EnvImage::studio(),
+                1 => EnvImage::sky(),
+                2 => EnvImage::neutral(),
+                _ => self.custom.clone().expect("checked above"),
+            };
+            self.envs[idx] = Some(self.build_env(device, queue, &img));
+        }
+        idx
+    }
+}
+
+// --------------------------------------------------------------------------------------------
+// Engine API
+
+impl Engine {
+    /// Loads an `.hdr` / `.exr` (or ordinary image) as the custom environment. Select it
+    /// with `ViewSettings::env = EnvPreset::Custom`. Returns the environment's name.
+    pub fn load_environment(&mut self, path: &Path) -> anyhow::Result<String> {
+        let img = EnvImage::load(path)?;
+        let name = img.name.clone();
+        self.set_environment(img);
+        Ok(name)
+    }
+
+    /// Makes `img` the custom environment.
+    pub fn set_environment(&mut self, img: EnvImage) {
+        self.fx.custom = Some(img);
+        self.fx.envs[EnvPreset::Custom.index()] = None;
+    }
+
+    pub fn has_custom_environment(&self) -> bool {
+        self.fx.custom.is_some()
+    }
+
+    /// The custom environment's name, if one is loaded.
+    pub fn custom_environment_name(&self) -> Option<&str> {
+        self.fx.custom.as_ref().map(|e| e.name.as_str())
+    }
+
+    /// Width / height of the last rendered viewport (1 before the first render).
+    pub fn viewport_aspect(&self) -> f32 {
+        self.vp_color.as_ref().map(|t| t.width as f32 / t.height as f32).unwrap_or(1.0)
+    }
+
+    /// Bounding sphere (center, radius) of the mesh.
+    pub fn mesh_bounds(&self) -> (Vec3, f32) {
+        self.fx.bounds.unwrap_or_else(|| mesh_sphere(&self.mesh))
+    }
+
+    /// Frames the whole mesh: centers the camera on it and zooms until it fits `aspect`.
+    pub fn frame_mesh(&self, cam: &mut OrbitCamera, aspect: f32) {
+        let (c, r) = self.mesh_bounds();
+        cam.frame_sphere(c, r, aspect);
+    }
+
+    /// Makes the surface point under a viewport pixel the camera's orbit target. Returns
+    /// false (and changes nothing) when the pixel doesn't show the mesh.
+    pub fn focus_point_under(&self, cam: &mut OrbitCamera, x: f32, y: f32, width: f32, height: f32) -> bool {
+        let (origin, dir) = cam.ray(x, y, width, height);
+        match self.mesh.raycast(origin, dir) {
+            Some(hit) => {
+                cam.focus_point(Vec3::from(hit.pos));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Draws background, mesh (and wireframe) with all lighting effects into the viewport
+    /// color/depth targets, which `render_viewport` has already sized.
+    pub(super) fn draw_viewport(&mut self, cam: &OrbitCamera, settings: &ViewSettings, cam_bg: &wgpu::BindGroup) {
+        let (width, height) = {
+            let c = self.vp_color.as_ref().unwrap();
+            (c.width, c.height)
+        };
+        let aspect = width as f32 / height as f32;
+        let env_idx = self.fx.ensure_env(&self.device, &self.queue, settings.env);
+        if self.fx.bounds.is_none() {
+            self.fx.bounds = Some(mesh_sphere(&self.mesh));
+        }
+        let (center, radius) = self.fx.bounds.unwrap();
+        let fx = &self.fx;
+        let env = fx.envs[env_idx].as_ref().unwrap();
+
+        // Key light: the environment's own, or the user's direction.
+        let rot = settings.env_rotation;
+        let env_light = rotate_y(env.light.dir, -rot);
+        let light_dir = if settings.light_auto {
+            env_light
+        } else {
+            let (y, p) = (settings.light_yaw, settings.light_pitch);
+            Vec3::new(p.cos() * y.sin(), p.sin(), p.cos() * y.cos()).normalize()
+        };
+        let up = if light_dir.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
+        let reach = radius * 1.05;
+        let (l_near, l_far) = (radius * 0.9, radius * 3.2);
+        let light_vp = glam::camera::rh::proj::directx::orthographic(-reach, reach, -reach, reach, l_near, l_far)
+            * glam::camera::rh::view::look_at_mat4(center + light_dir * radius * 2.0, center, up);
+
+        let tan_half = (cam.fov_y * 0.5).tan();
+        let (right, cam_up, fwd) = cam.basis();
+        let bg_levels = env.bg.texture.mip_level_count() as f32;
+        // Magnifying the background needs no blur, but a shrunk one (wide field of view,
+        // small window) would alias: start at the level matching the screen resolution.
+        let env_px_per_rad = env.bg.width as f32 / std::f32::consts::TAU;
+        let screen_px_per_rad = height as f32 / cam.fov_y.max(0.05);
+        let min_lod = (env_px_per_rad / screen_px_per_rad).max(1.0).log2();
+        let bg_lod = (settings.bg_blur.clamp(0.0, 1.0) * (bg_levels - 1.0)).max(min_lod);
+        let bg_color = settings.bg_color.map(srgb_to_linear);
+        let shadows = settings.shadows;
+        let fxu = FxUniform {
+            light_vp: light_vp.to_cols_array_2d(),
+            view_dir: [cam.view_dir().x, cam.view_dir().y, cam.view_dir().z, cam.ortho as u32 as f32],
+            cam_right: [right.x * tan_half * aspect, right.y * tan_half * aspect, right.z * tan_half * aspect, 0.0],
+            cam_up: [cam_up.x * tan_half, cam_up.y * tan_half, cam_up.z * tan_half, settings.env_intensity],
+            cam_fwd: [fwd.x, fwd.y, fwd.z, settings.tone_map as u32 as f32],
+            light_dir: [light_dir.x, light_dir.y, light_dir.z, settings.shadow_strength.clamp(0.0, 1.0)],
+            light_rad: {
+                let r = env.light.radiance * settings.env_intensity;
+                [r.x, r.y, r.z, shadows as u32 as f32]
+            },
+            env_light: [env_light.x, env_light.y, env_light.z, 0.0],
+            shadow: [SHADOW_SIZE as f32, settings.shadow_softness.max(0.0), l_far - l_near, 2.0 * reach / SHADOW_SIZE as f32],
+            ssao: [settings.ssao as u32 as f32, 0.0, 0.0, 0.0],
+            bg: [bg_color[0], bg_color[1], bg_color[2], settings.bg_opacity.clamp(0.0, 1.0)],
+            bg2: [settings.background as u32 as f32, bg_lod, (env.spec_levels - 1) as f32, 0.0],
+        };
+        self.queue.write_buffer(&fx.fx_buf, 0, bytemuck::bytes_of(&fxu));
+        self.queue.write_buffer(&fx.shadow_buf, 0, bytemuck::bytes_of(&ShadowUniform { light_vp: light_vp.to_cols_array_2d() }));
+
+        let vp = cam.view_proj(aspect);
+        let ssao_raw = fx.ssao_raw.as_ref().unwrap();
+        let ssao_blur = fx.ssao_blur.as_ref().unwrap();
+        let ao_depth = fx.ao_depth.as_ref().unwrap();
+        if settings.ssao {
+            let su = SsaoUniform {
+                view_proj: vp.to_cols_array_2d(),
+                inv_view_proj: vp.inverse().to_cols_array_2d(),
+                params: [settings.ssao_radius.max(0.005), settings.ssao_strength.max(0.0), cam.near(), cam.far()],
+                flags: [cam.ortho as u32 as f32, width as f32, height as f32, 0.0],
+            };
+            self.queue.write_buffer(&fx.ssao_buf, 0, bytemuck::bytes_of(&su));
+        }
+
+        let fx_bg = bind_group(&self.device, &fx.fx_layout, &[
+            Res::Buf(&fx.fx_buf),
+            Res::Samp(&fx.env_samp),
+            Res::View(&env.spec.view),
+            Res::View(&env.irr.view),
+            Res::View(&env.bg.view),
+            Res::View(&fx.brdf.view),
+            Res::View(&fx.shadow_map.view),
+            Res::Samp(&fx.cmp_samp),
+            Res::View(&ssao_blur.view),
+        ]);
+
+        let color = self.vp_color.as_ref().unwrap();
+        let depth = self.vp_depth.as_ref().unwrap();
+        let mesh = &self.mesh_gpu;
+        let mut enc = self.device.create_command_encoder(&Default::default());
+
+        if shadows {
+            let g = bind_group(&self.device, &fx.shadow_layout, &[Res::Buf(&fx.shadow_buf)]);
+            let mut pass = begin_pass(&mut enc, "shadow", &[], Some(depth_att(&fx.shadow_map.view)));
+            pass.set_pipeline(&fx.p_shadow);
+            pass.set_bind_group(0, &g, &[]);
+            draw_mesh(&mut pass, mesh);
+        }
+        if settings.ssao {
+            {
+                let mut pass = begin_pass(&mut enc, "ao_prepass", &[], Some(depth_att(&ao_depth.view)));
+                pass.set_pipeline(&fx.p_prepass);
+                pass.set_bind_group(0, cam_bg, &[]);
+                draw_mesh(&mut pass, mesh);
+            }
+            // Raw occlusion, then the blur (the `ao_in` slot of the first pass is unused).
+            let g1 = bind_group(&self.device, &fx.ssao_layout, &[Res::Buf(&fx.ssao_buf), Res::View(&ao_depth.view), Res::View(&ssao_blur.view)]);
+            let g2 = bind_group(&self.device, &fx.ssao_layout, &[Res::Buf(&fx.ssao_buf), Res::View(&ao_depth.view), Res::View(&ssao_raw.view)]);
+            for (label, pipe, g, dst) in [("ssao", &fx.p_ssao, &g1, ssao_raw), ("ssao_blur", &fx.p_blur, &g2, ssao_blur)] {
+                let mut pass = begin_pass(&mut enc, label, &[color_attachment(&dst.view, Some([1.0; 4]))], None);
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, g, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+        {
+            let mut pass = begin_pass(
+                &mut enc,
+                "viewport",
+                &[color_attachment(&color.view, Some([0.0, 0.0, 0.0, 1.0]))],
+                Some(depth_att(&depth.view)),
+            );
+            pass.set_bind_group(0, cam_bg, &[]);
+            pass.set_bind_group(1, &fx_bg, &[]);
+            pass.set_pipeline(&self.pipes.vp_background);
+            pass.draw(0..3, 0..1);
+            pass.set_pipeline(&self.pipes.vp_mesh);
+            draw_mesh(&mut pass, mesh);
+            if settings.wireframe && mesh.edge_count > 0 {
+                pass.set_pipeline(&self.pipes.vp_wire);
+                pass.set_index_buffer(mesh.edge_buf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.edge_count, 0, 0..1);
+            }
+        }
+        self.queue.submit([enc.finish()]);
+    }
+}
