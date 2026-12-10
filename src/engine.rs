@@ -1454,11 +1454,14 @@ impl Engine {
                 self.sync_layers(&doc.layers, stash);
             }
             UndoEntry::Group(steps) => {
-                for step in steps.iter_mut() {
+                // Swap the steps last to first, then flip the order, so the next swap (redo
+                // after undo, or undo after redo) replays them in the opposite direction.
+                for step in steps.iter_mut().rev() {
                     if !self.swap_entry(step, doc) {
                         return false;
                     }
                 }
+                steps.reverse();
             }
         }
         true
