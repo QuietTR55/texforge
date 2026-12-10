@@ -16,7 +16,7 @@ struct PaintUniform {
     alpha: vec4<f32>,      // brush alpha enabled, alpha size (texels), orthographic (1/0), _
     dabs: array<vec4<f32>, 128>,  // x, y (pixels), radius (pixels), strength
     dabs2: array<vec4<f32>, 128>, // rotation (radians), _, _, _
-    stencil: array<vec4<f32>, 3>, // [center x, y, size x, y (px)], [cos, sin, enabled, flags (1 tile, 2 invert)], [strength, _, _, _]
+    stencil: array<vec4<f32>, 3>, // [center x, y, size x, y (px)], [cos, sin, enabled, flags (1 tile, 2 invert)], [strength, _, _, _]; in pixels of the panel being painted
 };
 
 @group(0) @binding(0) var<uniform> pu: PaintUniform;
@@ -51,7 +51,8 @@ fn linear_depth(d: f32, n: f32, f: f32) -> f32 {
     return n * f / (f - d * (f - n));
 }
 
-// Screen-space stencil: how much paint passes at a viewport pixel (1 when no stencil is set).
+// Stencil: how much paint passes at a pixel of the panel being painted (1 when no stencil is set).
+// `sp` is a 3D viewport pixel, or a 2D view pixel in UV mode; each view has its own placement.
 fn stencil_at(sp: vec2<f32>) -> f32 {
     if (pu.stencil[1].z < 0.5) {
         return 1.0;
@@ -140,8 +141,7 @@ fn coverage(world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dab: vec4<f32>, 
     if (use_alpha) {
         falloff = shape;
     }
-    // The stencil lives in 3D-viewport screen space, so it does not apply in the 2D view.
-    let stencil = select(stencil_at(sp), 1.0, uv_mode);
+    let stencil = stencil_at(sp);
     return clamp(falloff * dab.w * fade * stencil, 0.0, 1.0);
 }
 

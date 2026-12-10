@@ -1408,7 +1408,7 @@ impl TexForgeApp {
 
         // Pen pressure, and the stencil (S held: it takes over painting and orbiting)
         self.read_pen_pressure(&ctx);
-        let stencil_edit = self.stencil_input(&resp, rect, &ctx);
+        let stencil_edit = self.stencil_input(&resp, rect, &ctx, false);
 
         // Camera
         let (alt, scroll, pointer) = ctx.input(|i| (i.modifiers.alt, i.smooth_scroll_delta.y, i.pointer.clone()));
@@ -1508,7 +1508,7 @@ impl TexForgeApp {
         }
 
         self.fill_overlay(&painter);
-        self.stencil_overlay(&painter, rect);
+        self.stencil_overlay(&painter, rect, false);
         if self.tool == Tool::Clone {
             self.clone_overlay(&painter, rect, ppp, hover_pos);
         }

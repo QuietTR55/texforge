@@ -5,12 +5,15 @@
 // 2. fs_clone: like fs_apply_content, but the paint is not a color: for every texel under
 //    the stroke mask it projects the texel's position to the screen, shifts it by the clone
 //    offset, looks up the UV there and copies the layer's *pre-stroke* pixels from that UV.
+// 3. fs_clone_uv (2D view): the source is a pure UV offset, so the texel's own UV is shifted
+//    by `uv.xy` and the pre-stroke pixels are copied from there. No camera, no uv map.
 
 struct CloneUniform {
     view_proj: mat4x4<f32>,
     viewport: vec4<f32>,   // width, height, offset x, offset y (pixels)
     params: vec4<f32>,     // stroke opacity, _, _, _
     channels: vec4<f32>,   // enabled: color, roughness, metallic, height
+    uv: vec4<f32>,         // 2D view: source offset in UV (x, y), _, _ (z = 1 in UV mode)
 };
 
 @group(0) @binding(0) var<uniform> cu: CloneUniform;
@@ -47,6 +50,33 @@ struct CloneOut {
     @location(2) h: vec4<f32>,
 };
 
+// Blends the sampled source texels SA/SB/SH into the current texels A/B/H under coverage cov.
+fn clone_blend(A: vec4<f32>, B: vec4<f32>, H: vec4<f32>, SA: vec4<f32>, SB: vec4<f32>, SH: vec4<f32>, cov: f32) -> CloneOut {
+    var o: CloneOut;
+    o.a = A;
+    o.b = B;
+    o.h = vec4<f32>(H.rg, 0.0, 1.0);
+    if (cu.channels.x > 0.5) {
+        o.a = over_color(SA.rgb, cov * SA.a, A.rgb, A.a);
+    }
+    if (cu.channels.y > 0.5) {
+        let r = over_scalar(SB.x, cov * SB.z, B.x, B.z);
+        o.b.x = r.x;
+        o.b.z = r.y;
+    }
+    if (cu.channels.z > 0.5) {
+        let r = over_scalar(SB.y, cov * SB.w, B.y, B.w);
+        o.b.y = r.x;
+        o.b.w = r.y;
+    }
+    if (cu.channels.w > 0.5) {
+        let r = over_scalar(SH.x, cov * SH.y, H.x, H.y);
+        o.h.x = r.x;
+        o.h.y = r.y;
+    }
+    return o;
+}
+
 @fragment
 fn fs_clone(@builtin(position) frag: vec4<f32>) -> CloneOut {
     let p = vec2<i32>(frag.xy);
@@ -82,23 +112,34 @@ fn fs_clone(@builtin(position) frag: vec4<f32>) -> CloneOut {
     let SA = textureSampleLevel(base_a, samp, m.xy, 0.0);
     let SB = textureSampleLevel(base_b, samp, m.xy, 0.0);
     let SH = textureSampleLevel(base_h, samp, m.xy, 0.0);
-    if (cu.channels.x > 0.5) {
-        o.a = over_color(SA.rgb, cov * SA.a, A.rgb, A.a);
+    return clone_blend(A, B, H, SA, SB, SH, cov);
+}
+
+// 2D view: the texel's UV is its center in the layer; the source is that UV plus the offset.
+// Sources outside the texture are skipped (the 3D path skips off-screen sources the same way).
+@fragment
+fn fs_clone_uv(@builtin(position) frag: vec4<f32>) -> CloneOut {
+    let p = vec2<i32>(frag.xy);
+    let A = textureLoad(base_a, p, 0);
+    let B = textureLoad(base_b, p, 0);
+    let H = textureLoad(base_h, p, 0);
+    var o: CloneOut;
+    o.a = A;
+    o.b = B;
+    o.h = vec4<f32>(H.rg, 0.0, 1.0);
+
+    let cov = clamp(textureLoad(stroke, p, 0).r * cu.params.x, 0.0, 1.0);
+    if (cov <= 0.0) {
+        return o;
     }
-    if (cu.channels.y > 0.5) {
-        let r = over_scalar(SB.x, cov * SB.z, B.x, B.z);
-        o.b.x = r.x;
-        o.b.z = r.y;
+    let dims = vec2<f32>(textureDimensions(base_a));
+    let uv = (vec2<f32>(p) + vec2<f32>(0.5, 0.5)) / dims;
+    let src = uv + cu.uv.xy;
+    if (any(src < vec2<f32>(0.0, 0.0)) || any(src >= vec2<f32>(1.0, 1.0))) {
+        return o;
     }
-    if (cu.channels.z > 0.5) {
-        let r = over_scalar(SB.y, cov * SB.w, B.y, B.w);
-        o.b.y = r.x;
-        o.b.w = r.y;
-    }
-    if (cu.channels.w > 0.5) {
-        let r = over_scalar(SH.x, cov * SH.y, H.x, H.y);
-        o.h.x = r.x;
-        o.h.y = r.y;
-    }
-    return o;
+    let SA = textureSampleLevel(base_a, samp, src, 0.0);
+    let SB = textureSampleLevel(base_b, samp, src, 0.0);
+    let SH = textureSampleLevel(base_h, samp, src, 0.0);
+    return clone_blend(A, B, H, SA, SB, SH, cov);
 }

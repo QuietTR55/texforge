@@ -131,11 +131,15 @@ struct CloneUniform {
     /// stroke opacity
     params: [f32; 4],
     channels: [f32; 4],
+    /// 2D view only: uv offset x, y (source = uv + offset), 1 = UV mode, _
+    uv: [f32; 4],
 }
 
 struct CloneGpu {
     uvmap_pipe: wgpu::RenderPipeline,
     apply_pipe: wgpu::RenderPipeline,
+    /// The 2D view's apply: the source is a UV offset, so no screen-to-UV map is needed.
+    apply_pipe_uv: wgpu::RenderPipeline,
     uvmap_layout: wgpu::BindGroupLayout,
     apply_layout: wgpu::BindGroupLayout,
     buf: wgpu::Buffer,
@@ -151,6 +155,10 @@ pub struct BrushExt {
     stencil_params: Option<StencilParams>,
     clone_offset: Option<[f32; 2]>,
     clone: Option<CloneGpu>,
+    /// The 2D view's stencil placement, in 2D-view pixels (independent of `stencil_params`).
+    stencil_params_uv: Option<StencilParams>,
+    /// The 2D view's clone source: UV offset from the painted texel to its source.
+    clone_offset_uv: Option<[f32; 2]>,
 }
 
 impl Engine {
@@ -164,22 +172,34 @@ impl Engine {
         });
         if image.is_none() {
             self.ext.stencil_params = None;
+            self.ext.stencil_params_uv = None;
         }
     }
 
-    /// Places the stencil, or switches it off with `None`. Has no effect without an image.
-    /// Takes effect on the next `stroke_dabs`.
+    /// Places the stencil in the 3D viewport, or switches it off there with `None`. Has no
+    /// effect without an image. Takes effect on the next `stroke_dabs`.
     pub fn set_stencil_params(&mut self, params: Option<StencilParams>) {
         self.ext.stencil_params = params;
+    }
+
+    /// Places the stencil in the 2D view, in the view's pixels (the same units as
+    /// `UvView`: a texel's pixel is `UvView::uv_to_px`). Independent of the 3D placement.
+    pub fn set_stencil_params_uv(&mut self, params: Option<StencilParams>) {
+        self.ext.stencil_params_uv = params;
+    }
+
+    /// The placement for the 3D view (`uv = false`) or the 2D view (`uv = true`).
+    pub fn stencil_params(&self, uv: bool) -> Option<StencilParams> {
+        if uv { self.ext.stencil_params_uv } else { self.ext.stencil_params }
     }
 
     pub fn has_stencil(&self) -> bool {
         self.ext.stencil.is_some()
     }
 
-    /// The `stencil` block of `PaintUniform`.
-    pub(super) fn stencil_uniform(&self) -> [[f32; 4]; 3] {
-        let (Some(_), Some(p)) = (&self.ext.stencil, &self.ext.stencil_params) else {
+    /// The `stencil` block of `PaintUniform`, for the 3D view or the 2D view.
+    pub(super) fn stencil_uniform(&self, uv: bool) -> [[f32; 4]; 3] {
+        let (Some(_), Some(p)) = (&self.ext.stencil, self.stencil_params(uv)) else {
             return [[0.0; 4]; 3];
         };
         let size = [p.size[0].max(1.0), p.size[1].max(1.0)];
@@ -210,11 +230,27 @@ impl Engine {
         self.ext.clone_offset
     }
 
-    /// Builds what a clone stroke needs. False if the stroke can't clone (no source offset,
-    /// no stroke, or a mask stroke: clone copies layer content).
-    pub(super) fn prepare_clone(&mut self) -> bool {
+    /// Sets the 2D view's clone source as a UV offset: the source of texel `uv` is
+    /// `uv + offset`. `None` disables cloning in the 2D view. Independent of the 3D source.
+    pub fn set_clone_offset_uv(&mut self, offset: Option<[f32; 2]>) {
+        self.ext.clone_offset_uv = offset;
+    }
+
+    pub fn clone_offset_uv(&self) -> Option<[f32; 2]> {
+        self.ext.clone_offset_uv
+    }
+
+    /// Builds what a clone stroke needs. False if the stroke can't clone (no source offset
+    /// for its view, no stroke, or a mask stroke: clone copies layer content). `uv` selects
+    /// the 2D view's source; that path needs no camera.
+    pub(super) fn prepare_clone(&mut self, uv: bool) -> bool {
         let content = self.stroke.as_ref().is_some_and(|s| s.target == PaintTarget::Content);
-        let (true, true, Some(view)) = (content, self.ext.clone_offset.is_some(), self.paint_view) else { return false };
+        let has_source = if uv { self.ext.clone_offset_uv.is_some() } else { self.ext.clone_offset.is_some() };
+        let (true, true) = (content, has_source) else { return false };
+        let view = self.paint_view;
+        if !uv && view.is_none() {
+            return false;
+        }
         let device = &self.device;
         let gpu = self.ext.clone.get_or_insert_with(|| {
             let module = shader(device, "clone", include_str!("../shaders/clone.wgsl"));
@@ -250,12 +286,23 @@ impl Engine {
                 targets: &[target(FMT_UVMAP)],
                 depth: Some(depth),
             });
+            let apply_pl = layout(device, &apply_layout);
             let apply_pipe = make_pipeline(device, PipeDesc {
                 label: "clone_apply",
-                layout: &layout(device, &apply_layout),
+                layout: &apply_pl,
                 module: &module,
                 vs: "vs_fullscreen",
                 fs: "fs_clone",
+                mesh: false,
+                targets: &[target(FMT_A), target(FMT_B), target(FMT_H)],
+                depth: None,
+            });
+            let apply_pipe_uv = make_pipeline(device, PipeDesc {
+                label: "clone_apply_uv",
+                layout: &apply_pl,
+                module: &module,
+                vs: "vs_fullscreen",
+                fs: "fs_clone_uv",
                 mesh: false,
                 targets: &[target(FMT_A), target(FMT_B), target(FMT_H)],
                 depth: None,
@@ -274,9 +321,10 @@ impl Engine {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             });
-            CloneGpu { uvmap_pipe, apply_pipe, uvmap_layout, apply_layout, buf, sampler, targets: None }
+            CloneGpu { uvmap_pipe, apply_pipe, apply_pipe_uv, uvmap_layout, apply_layout, buf, sampler, targets: None }
         });
-        if gpu.targets.as_ref().is_none_or(|(t, _)| t.width != view.width || t.height != view.height) {
+        if let (false, Some(view)) = (uv, view) {
+            if gpu.targets.as_ref().is_none_or(|(t, _)| t.width != view.width || t.height != view.height) {
             let uvmap = create_tex(
                 device,
                 "clone_uvmap",
@@ -287,25 +335,64 @@ impl Engine {
             );
             let depth = create_tex(device, "clone_depth", view.width, view.height, FMT_DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT);
             gpu.targets = Some((uvmap, depth));
+            }
         }
         true
     }
 
     /// Re-applies the stroke as a clone: records the screen-to-UV pass and the clone apply
     /// pass into `enc`. Reads only the pre-stroke snapshot, so a stroke never samples its
-    /// own paint. Requires `prepare_clone` to have returned true.
+    /// own paint. Requires `prepare_clone` to have returned true for the same view. In the
+    /// 2D view (`stroke_uv`) the source is a UV offset: no screen-to-UV pass.
     pub(super) fn apply_clone(&self, enc: &mut wgpu::CommandEncoder, layer: &LayerGpu, snap: &Snapshot, view: &PaintView, brush: &Brush) {
-        let (Some(gpu), Some(offset)) = (&self.ext.clone, self.ext.clone_offset) else { return };
-        let Some((uvmap, depth)) = &gpu.targets else { return };
+        let uv = self.uv.stroke_uv;
+        let Some(gpu) = &self.ext.clone else { return };
         let m = &brush.material;
         let en = |b: bool| if b { 1.0 } else { 0.0 };
-        let u = CloneUniform {
-            view_proj: view.view_proj.to_cols_array_2d(),
-            viewport: [view.width as f32, view.height as f32, offset[0], offset[1]],
-            params: [brush.opacity, 0.0, 0.0, 0.0],
-            channels: [en(m.enabled[0]), en(m.enabled[1]), en(m.enabled[2]), en(m.enabled[3])],
+        let (offset, mut u) = if uv {
+            let Some(o) = self.ext.clone_offset_uv else { return };
+            (o, CloneUniform::zeroed())
+        } else {
+            let Some(o) = self.ext.clone_offset else { return };
+            (o, CloneUniform {
+                view_proj: view.view_proj.to_cols_array_2d(),
+                viewport: [view.width as f32, view.height as f32, o[0], o[1]],
+                ..CloneUniform::zeroed()
+            })
         };
+        u.params = [brush.opacity, 0.0, 0.0, 0.0];
+        u.channels = [en(m.enabled[0]), en(m.enabled[1]), en(m.enabled[2]), en(m.enabled[3])];
+        u.uv = [offset[0], offset[1], en(uv), 0.0];
         self.queue.write_buffer(&gpu.buf, 0, bytemuck::bytes_of(&u));
+
+        let uvmap = match (&gpu.targets, uv) {
+            (Some((uvmap, depth)), false) => (uvmap, depth),
+            (_, true) => {
+                // The screen-to-UV map is unused by the UV apply: bind the stroke's own mask.
+                let mut pass = begin_pass(
+                    enc,
+                    "clone_apply_uv",
+                    &[color_attachment(&layer.a.view, None), color_attachment(&layer.b.view, None), color_attachment(&layer.h.view, None)],
+                    None,
+                );
+                let bg = bind_group(&self.device, &gpu.apply_layout, &[
+                    Res::Buf(&gpu.buf),
+                    Res::View(&self.stroke_mask.view),
+                    Res::View(&snap.textures[0].view),
+                    Res::View(&snap.textures[1].view),
+                    Res::View(&snap.textures[2].view),
+                    Res::View(&self.bake0.view),
+                    Res::View(&self.stroke_mask.view),
+                    Res::Samp(&gpu.sampler),
+                ]);
+                pass.set_pipeline(&gpu.apply_pipe_uv);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..3, 0..1);
+                return;
+            }
+            _ => return,
+        };
+        let (uvmap, depth) = uvmap;
 
         let bg = bind_group(&self.device, &gpu.uvmap_layout, &[Res::Buf(&gpu.buf)]);
         {
@@ -344,6 +431,17 @@ impl Engine {
         pass.set_pipeline(&gpu.apply_pipe);
         pass.set_bind_group(0, &bg, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+/// The UV offset (source = texel + offset) a 2D clone stroke uses. `press` is the stroke's
+/// first texel, `source` the Ctrl+clicked point. With "Aligned", a stroke continues the
+/// `previous` offset of its run; otherwise (or on the first stroke of a run) it is measured
+/// again from its own press point.
+pub fn clone_offset_uv_for_stroke(source: [f32; 2], press: [f32; 2], previous: Option<[f32; 2]>, aligned: bool) -> [f32; 2] {
+    match previous.filter(|_| aligned) {
+        Some(o) => o,
+        None => [source[0] - press[0], source[1] - press[1]],
     }
 }
 

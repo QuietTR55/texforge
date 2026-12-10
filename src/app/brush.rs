@@ -17,15 +17,20 @@ struct CloneSource {
     offset: Option<Vec2>,
 }
 
-/// The stencil image and its placement. Position and size are in points relative to the
-/// viewport's top-left corner, so they survive window resizing.
+/// The stencil image and its placements. Position and size are in points relative to the
+/// panel's top-left corner, so they survive window resizing. The 3D viewport and the 2D view
+/// each have their own placement (`params` / `params_uv`); the image and the on/off switch
+/// are shared.
 struct StencilUi {
     image: StencilImage,
     preview: egui::TextureHandle,
     enabled: bool,
     params: StencilParams,
-    /// Set once the stencil has been centered in the viewport.
+    /// Set once the 3D stencil has been centered in the viewport.
     placed: bool,
+    params_uv: StencilParams,
+    /// Set once the 2D stencil has been centered in the 2D view.
+    placed_uv: bool,
 }
 
 pub struct BrushUi {
@@ -41,7 +46,7 @@ pub struct BrushUi {
     current_preset: String,
     stencil: Option<StencilUi>,
     clone: Option<CloneSource>,
-    clone_aligned: bool,
+    pub(super) clone_aligned: bool,
 }
 
 impl BrushUi {
@@ -237,7 +242,15 @@ impl TexForgeApp {
                 let gray: Vec<u8> = (0..w * h).map(|i| image.pixels[(i / w * step) * image.width as usize + (i % w) * step]).collect();
                 let preview = ctx.load_texture("stencil", egui::ColorImage::from_gray([w, h], &gray), egui::TextureOptions::LINEAR);
                 self.status = format!("Stencil {}: hold S and drag to move it, right-drag to scale and rotate", image.name);
-                self.bx.stencil = Some(StencilUi { image, preview, enabled: true, params: StencilParams::default(), placed: false });
+                self.bx.stencil = Some(StencilUi {
+                image,
+                preview,
+                enabled: true,
+                params: StencilParams::default(),
+                placed: false,
+                params_uv: StencilParams::default(),
+                placed_uv: false,
+            });
             }
             Err(e) => self.status = format!("Could not load stencil: {e:#}"),
         }
@@ -295,16 +308,18 @@ impl TexForgeApp {
         ui.label(RichText::new("Hold S: left-drag moves, right-drag scales (up/down) and rotates (left/right).").weak());
     }
 
-    /// Moves, scales and rotates the stencil while S is held over the viewport. Returns true
-    /// while S is down, so the caller keeps painting and orbiting off.
-    pub(super) fn stencil_input(&mut self, resp: &egui::Response, rect: egui::Rect, ctx: &egui::Context) -> bool {
+    /// Moves, scales and rotates the stencil while S is held over a view (`uv`: the 2D view,
+    /// else the 3D viewport). Returns true while S is down, so the caller keeps painting and
+    /// orbiting off.
+    pub(super) fn stencil_input(&mut self, resp: &egui::Response, rect: egui::Rect, ctx: &egui::Context, uv: bool) -> bool {
         let Some(st) = &mut self.bx.stencil else { return false };
-        if !st.placed {
+        let (params, placed) = if uv { (&mut st.params_uv, &mut st.placed_uv) } else { (&mut st.params, &mut st.placed) };
+        if !*placed {
             let side = rect.width().min(rect.height()) * 0.5;
             let aspect = st.image.aspect();
-            st.params.size = if aspect >= 1.0 { [side, side / aspect] } else { [side * aspect, side] };
-            st.params.center = [rect.width() / 2.0, rect.height() / 2.0];
-            st.placed = true;
+            params.size = if aspect >= 1.0 { [side, side / aspect] } else { [side * aspect, side] };
+            params.center = [rect.width() / 2.0, rect.height() / 2.0];
+            *placed = true;
         }
         let held = ctx.input(|i| i.key_down(Key::S) && !i.modifiers.command);
         if !held || !st.enabled || !(resp.hovered() || resp.dragged()) {
@@ -312,30 +327,35 @@ impl TexForgeApp {
         }
         let delta = ctx.input(|i| i.pointer.delta());
         if resp.dragged_by(egui::PointerButton::Primary) {
-            st.params.center[0] += delta.x;
-            st.params.center[1] += delta.y;
+            params.center[0] += delta.x;
+            params.center[1] += delta.y;
         } else if resp.dragged_by(egui::PointerButton::Secondary) {
-            st.params.rotation += delta.x * 0.01;
+            params.rotation += delta.x * 0.01;
             let k = (-delta.y * 0.01).exp();
-            st.params.size = [(st.params.size[0] * k).clamp(16.0, 4000.0), (st.params.size[1] * k).clamp(16.0, 4000.0)];
+            params.size = [(params.size[0] * k).clamp(16.0, 4000.0), (params.size[1] * k).clamp(16.0, 4000.0)];
         }
         ctx.set_cursor_icon(egui::CursorIcon::Move);
         true
     }
 
-    /// Hands the stencil placement to the engine, converting points to viewport pixels.
+    /// Hands both stencil placements to the engine, converting points to pixels.
     pub(super) fn sync_stencil(&mut self, ppp: f32) {
-        let params = self.bx.stencil.as_ref().filter(|s| s.enabled && s.placed).map(|s| {
-            let p = &s.params;
-            StencilParams { center: p.center.map(|v| v * ppp), size: p.size.map(|v| v * ppp), ..*p }
-        });
+        let to_px = |p: &StencilParams| StencilParams { center: p.center.map(|v| v * ppp), size: p.size.map(|v| v * ppp), ..*p };
+        let (params, params_uv) = match self.bx.stencil.as_ref().filter(|s| s.enabled) {
+            Some(s) => (s.placed.then(|| to_px(&s.params)), s.placed_uv.then(|| to_px(&s.params_uv))),
+            None => (None, None),
+        };
         self.engine.set_stencil_params(params);
+        self.engine.set_stencil_params_uv(params_uv);
     }
 
-    /// Draws the stencil as a translucent overlay.
-    pub(super) fn stencil_overlay(&self, painter: &egui::Painter, rect: egui::Rect) {
-        let Some(st) = self.bx.stencil.as_ref().filter(|s| s.enabled && s.placed) else { return };
-        let p = &st.params;
+    /// Draws the stencil as a translucent overlay over the 3D viewport or the 2D view.
+    pub(super) fn stencil_overlay(&self, painter: &egui::Painter, rect: egui::Rect, uv: bool) {
+        let Some(st) = self.bx.stencil.as_ref().filter(|s| s.enabled) else { return };
+        let (p, placed) = if uv { (&st.params_uv, st.placed_uv) } else { (&st.params, st.placed) };
+        if !placed {
+            return;
+        }
         let size = Vec2::new(p.size[0], p.size[1]);
         let center = rect.min + Vec2::new(p.center[0], p.center[1]);
         let tint = Color32::from_rgba_unmultiplied(255, 90, 90, 110);
