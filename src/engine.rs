@@ -28,6 +28,8 @@ const MAX_UNDO: usize = 64;
 pub const DEFAULT_UNDO_BUDGET: u64 = 1536 << 20;
 const DILATE_RADIUS: u8 = 12;
 
+mod fill;
+
 const SHADER_COMMON: &str = include_str!("shaders/common.wgsl");
 
 // --------------------------------------------------------------------------------------------
@@ -328,6 +330,8 @@ pub struct Engine {
     /// Bumped by every change to the project's content (strokes, layer changes, undo/redo,
     /// mesh or resolution changes). Compare with a saved value to detect unsaved work.
     pub revision: u64,
+    /// Polygon fill pipelines and the hover highlight.
+    fill: fill::FillState,
 }
 
 // --------------------------------------------------------------------------------------------
@@ -775,6 +779,7 @@ impl Engine {
             composite_dirty: true,
             undo_budget: DEFAULT_UNDO_BUDGET,
             revision: 0,
+            fill: Default::default(),
         };
         engine.prepare_blit_pipelines();
         engine.bake();
@@ -835,6 +840,7 @@ impl Engine {
     pub fn set_mesh(&mut self, mesh: Mesh) {
         self.mesh_gpu = Self::upload_mesh(&self.device, &mesh);
         self.mesh = mesh;
+        self.set_highlight(None);
         self.bake();
         self.revision += 1;
     }
