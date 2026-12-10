@@ -20,6 +20,8 @@ struct Camera {
 @group(2) @binding(1) var id_map: texture_2d<f32>;
 // High-poly baked tangent-space normal (encoded 0..1); flat 1x1 when nothing is baked (hpbake.rs).
 @group(2) @binding(2) var hp_normal: texture_2d<f32>;
+// Texel density map in UV space (engine/uvtools.rs): RGBA8 color per texel, alpha 0 = no face.
+@group(2) @binding(3) var texel_map: texture_2d<f32>;
 
 // Group 1: lighting resources (see ViewportFx in src/engine/viewport.rs; keep in sync with FxUniform).
 struct Fx {
@@ -277,6 +279,11 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
             let dims = vec2<i32>(textureDimensions(id_map, 0));
             let id = textureLoad(id_map, clamp(vec2<i32>(floor(i.uv * vec2<f32>(dims))), vec2<i32>(0), dims - 1), 0);
             return vec4<f32>(srgb_to_linear(select(vec3<f32>(0.05), id.rgb, id.a > 0.5)), 1.0);
+        }
+        case 11u: {
+            let dims = vec2<i32>(textureDimensions(texel_map, 0));
+            let t = textureLoad(texel_map, clamp(vec2<i32>(floor(i.uv * vec2<f32>(dims))), vec2<i32>(0), dims - 1), 0);
+            return vec4<f32>(srgb_to_linear(select(vec3<f32>(0.05), t.rgb, t.a > 0.5)), 1.0);
         }
         case 7u: {
             let cell = floor(i.uv * 32.0);

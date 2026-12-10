@@ -208,3 +208,54 @@ impl Mesh {
         out
     }
 }
+
+impl Mesh {
+    /// The edges where the UV layout is cut, as pairs of vertex indices (into `vertices`),
+    /// each edge once and sorted. An edge is a seam when it is a border (one face), or when
+    /// its faces disagree on the UV of an endpoint. Edges are matched by welded position, so
+    /// a cut between separate vertices still counts. Empty if the mesh has no faces.
+    pub fn seam_edges(&self) -> Vec<[u32; 2]> {
+        struct Edge {
+            verts: [u32; 2],
+            uv: [[i32; 2]; 2],
+            count: u32,
+            differs: bool,
+        }
+        let mut pos_id: HashMap<[i32; 3], u32> = HashMap::new();
+        let ids: Vec<u32> = self
+            .vertices
+            .iter()
+            .map(|v| {
+                let p = [quant(v.pos[0]), quant(v.pos[1]), quant(v.pos[2])];
+                let n = pos_id.len() as u32;
+                *pos_id.entry(p).or_insert(n)
+            })
+            .collect();
+        let uv_q = |v: u32| {
+            let uv = self.vertices[v as usize].uv;
+            [quant(uv[0]), quant(uv[1])]
+        };
+        let mut edges: HashMap<(u32, u32), Edge> = HashMap::new();
+        for t in self.indices.as_chunks::<3>().0 {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let (pa, pb) = (ids[a as usize], ids[b as usize]);
+                if pa == pb {
+                    continue;
+                }
+                // Key and UV signature are both ordered by welded position.
+                let (lo, hi, key) = if pa < pb { (a, b, (pa, pb)) } else { (b, a, (pb, pa)) };
+                let uv = [uv_q(lo), uv_q(hi)];
+                edges
+                    .entry(key)
+                    .and_modify(|e| {
+                        e.count += 1;
+                        e.differs |= e.uv != uv;
+                    })
+                    .or_insert(Edge { verts: [lo, hi], uv, count: 1, differs: false });
+            }
+        }
+        let mut out: Vec<[u32; 2]> = edges.into_values().filter(|e| e.count == 1 || e.differs).map(|e| e.verts).collect();
+        out.sort_unstable();
+        out
+    }
+}

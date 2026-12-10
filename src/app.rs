@@ -14,6 +14,7 @@ use texforge::shortcuts::{Action, Shortcuts};
 use texforge::wgpu;
 
 mod fill;
+mod uvtools;
 mod uvview;
 mod materials;
 mod export;
@@ -131,6 +132,8 @@ pub struct TexForgeApp {
     /// Most recent first.
     recent: Vec<PathBuf>,
     fill: fill::FillUi,
+    /// UV inspection toggles (seams, island hover).
+    uvt: uvtools::UvToolsUi,
     /// The 2D texture view and the view layout.
     uv: uvview::UvPanel,
     /// Material browser window and its state.
@@ -208,6 +211,7 @@ impl TexForgeApp {
             recovery_offer: recovery_dir().filter(|d| is_project_dir(d)),
             recent: cc.storage.and_then(|s| eframe::get_value(s, RECENT_KEY)).unwrap_or_default(),
             fill: Default::default(),
+            uvt: Default::default(),
             uv: Default::default(),
             materials: Default::default(),
             thumb_tex: Default::default(),
@@ -1398,6 +1402,7 @@ impl TexForgeApp {
                 ui.checkbox(&mut self.view.wireframe, "Show mesh edges (W)");
                 ui.end_row();
             });
+            self.uv_display_ui(ui);
             self.viewport_settings_ui(ui);
         });
     }
@@ -1434,6 +1439,7 @@ impl TexForgeApp {
         self.focus_cursor_key(&ctx, hover_pos.map(to_px), px_w as f32, px_h as f32);
         let press_pos = hover_pos.filter(|_| !self.painting && !alt && !stencil_edit && pointer.primary_pressed() && resp.hovered());
         let id_picking = self.id_pick_input(&ctx, &resp, rect, hover_pos, (px_w, px_h));
+        self.uv_island_hover_3d(hover_pos.map(to_px).map(|p| [p.x, p.y]), (px_w, px_h));
         let fill_active = id_picking || self.fill_input(&ctx, &resp, rect, hover_pos, (px_w, px_h));
         let press_pos = press_pos.filter(|_| !fill_active);
         let press_pos = self.clone_source_click(press_pos, ctx.input(|i| i.modifiers.command), rect, ppp);
@@ -1495,6 +1501,7 @@ impl TexForgeApp {
         }
         self.engine.render_viewport(&self.cam, px_w, px_h, &self.view);
         self.fill_draw_highlight();
+        self.uv_tools_draw_3d();
         if self.engine.viewport_generation != self.vp_generation {
             let view = self.engine.viewport_view().unwrap();
             let mut r = self.render_state.renderer.write();

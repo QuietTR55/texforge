@@ -834,10 +834,12 @@ pub enum ViewMode {
     UvCoverage,
     /// The color ID map (see `idmap.rs`).
     Id,
+    /// Texel density relative to the mesh median: blue (half), green (even), red (double).
+    TexelDensity,
 }
 
 impl ViewMode {
-    pub const ALL: [ViewMode; 9] = [
+    pub const ALL: [ViewMode; 10] = [
         ViewMode::Material,
         ViewMode::BaseColor,
         ViewMode::Roughness,
@@ -847,6 +849,7 @@ impl ViewMode {
         ViewMode::Curvature,
         ViewMode::UvCoverage,
         ViewMode::Id,
+        ViewMode::TexelDensity,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -859,10 +862,24 @@ impl ViewMode {
             ViewMode::Curvature => "Curvature",
             ViewMode::UvCoverage => "UV islands",
             ViewMode::Id => "Color ID",
+            ViewMode::TexelDensity => "Texel density",
         }
     }
+    /// The number the viewport shader switches on (`cam.params.x`). Fixed per variant, so
+    /// other modes can be appended without renumbering: 9 and 10 are reserved.
     pub fn index(self) -> u32 {
-        Self::ALL.iter().position(|b| *b == self).unwrap() as u32
+        match self {
+            ViewMode::Material => 0,
+            ViewMode::BaseColor => 1,
+            ViewMode::Roughness => 2,
+            ViewMode::Metallic => 3,
+            ViewMode::Height => 4,
+            ViewMode::Normal => 5,
+            ViewMode::Curvature => 6,
+            ViewMode::UvCoverage => 7,
+            ViewMode::Id => 8,
+            ViewMode::TexelDensity => 11,
+        }
     }
 }
 

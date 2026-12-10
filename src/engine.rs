@@ -48,6 +48,7 @@ pub use materials::ImageEntry;
 mod layers;
 pub use layers::THUMB_SIZE;
 pub mod idmask;
+mod uvtools;
 mod viewport;
 pub use viewport::{BackgroundMode, EnvPreset, ToneMap, ViewportFx};
 
@@ -447,6 +448,8 @@ pub struct Engine {
     bakes: bake::Bakes,
     /// Color ID map: GPU texture, CPU copy and source (`engine/idmask.rs`).
     ids: idmask::IdState,
+    /// UV inspection: density map, seam overlay, UV statistics (`engine/uvtools.rs`).
+    uvt: uvtools::UvToolsState,
     /// High-poly normal bake: the baked normal map and its background job.
     pub hp: hpbake::HpState,
     /// Environment lighting, shadows and SSAO for the viewport (`engine/viewport.rs`).
@@ -689,6 +692,7 @@ impl Engine {
         let hp = hpbake::HpState::new(&device, &queue);
         let bakes = bake::Bakes::new(&device, &queue, res);
         let ids = idmask::IdState::new(&device, res);
+        let uvt = uvtools::UvToolsState::new(&device, res);
         let l_comp = layout2(&device, &layouts.composite, bakes.comp_layout());
         let l_dil = layout(&device, &layouts.dilate);
         let l_mip = layout(&device, &layouts.mip);
@@ -930,11 +934,13 @@ impl Engine {
             lx,
             bakes,
             ids,
+            uvt,
             hp,
             fx,
         };
         engine.prepare_blit_pipelines();
         engine.bake();
+        engine.uvtools_rebuild(true);
         engine
     }
 
@@ -993,11 +999,13 @@ impl Engine {
         self.mesh_gpu = Self::upload_mesh(&self.device, &mesh);
         self.mesh = mesh;
         self.set_highlight(None);
+        self.uvtools_rebuild(true);
         self.fx.mesh_changed();
         self.bake();
         self.hp_invalidate();
         self.bakes_invalidate();
         self.ids_rebuild();
+        self.uvtools_rebuild(false);
         self.revision += 1;
     }
 
