@@ -15,6 +15,7 @@ pub mod export_cli;
 pub mod export_template;
 pub mod fbx;
 pub mod fbx_ascii;
+pub mod gltf_export;
 pub mod idmap;
 pub mod logging;
 pub mod hpbake;
