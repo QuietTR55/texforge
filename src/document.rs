@@ -1,6 +1,7 @@
 //! CPU-side document model: layer stack, brush settings. GPU resources live in `engine`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 pub type LayerId = u64;
 
@@ -210,6 +211,33 @@ impl Default for GeneratorParams {
     }
 }
 
+/// Which material channel a Levels adjustment works on. The color target applies the
+/// levels to each RGB channel; the others to that scalar channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LevelsTarget {
+    #[default]
+    Color,
+    Roughness,
+    Metallic,
+    Height,
+}
+
+impl LevelsTarget {
+    pub const ALL: [LevelsTarget; 4] = [LevelsTarget::Color, LevelsTarget::Roughness, LevelsTarget::Metallic, LevelsTarget::Height];
+    pub fn label(self) -> &'static str {
+        match self {
+            LevelsTarget::Color => "Color",
+            LevelsTarget::Roughness => "Roughness",
+            LevelsTarget::Metallic => "Metallic",
+            LevelsTarget::Height => "Height",
+        }
+    }
+    /// 0 color, 1 roughness, 2 metallic, 3 height (as read by `composite.wgsl`).
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|b| *b == self).unwrap() as u32
+    }
+}
+
 /// Settings of an adjustment layer. Neutral values leave the layers below unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -226,11 +254,30 @@ pub struct Adjustments {
     pub roughness: f32,
     /// Added to metallic.
     pub metallic: f32,
+    /// Levels: input black and white points (0..1). Neutral: [0, 1].
+    pub levels_in: [f32; 2],
+    /// Levels: midtone gamma (values above 1 brighten). Neutral: 1.
+    pub levels_gamma: f32,
+    /// Levels: output black and white points (0..1). Neutral: [0, 1].
+    pub levels_out: [f32; 2],
+    /// Levels: the channel the levels apply to.
+    pub levels_target: LevelsTarget,
 }
 
 impl Default for Adjustments {
     fn default() -> Self {
-        Adjustments { hue: 0.0, saturation: 1.0, brightness: 1.0, contrast: 1.0, roughness: 0.0, metallic: 0.0 }
+        Adjustments {
+            hue: 0.0,
+            saturation: 1.0,
+            brightness: 1.0,
+            contrast: 1.0,
+            roughness: 0.0,
+            metallic: 0.0,
+            levels_in: [0.0, 1.0],
+            levels_gamma: 1.0,
+            levels_out: [0.0, 1.0],
+            levels_target: LevelsTarget::Color,
+        }
     }
 }
 
@@ -396,8 +443,9 @@ pub struct Layer {
     /// Locked layers refuse painting, mask operations and deletion.
     #[serde(default)]
     pub locked: bool,
-    /// The folder this layer belongs to. Ignored unless it names a `Folder` layer; folders
-    /// don't nest. Position in the flat list only orders layers within one group.
+    /// The folder this layer belongs to. Ignored unless it names a `Folder` layer. Folders
+    /// nest to any depth (a folder can be a member of another folder); see
+    /// `Document::folder_of`. Position in the flat list only orders layers within one group.
     #[serde(default)]
     pub parent: Option<LayerId>,
     /// Folders only: hide the members in the layer panel.
@@ -613,27 +661,83 @@ impl Document {
         }
     }
 
-    /// The folder `l` is a member of, if its `parent` names an existing folder.
+    /// The folder `l` is a member of: its `parent` names an existing `Folder` layer, and
+    /// following parents up from that folder never comes back to `l`. A layer on a parent
+    /// cycle has no folder, so the cycle is broken at it and every layer is still listed
+    /// once by `display_order`.
     pub fn folder_of(&self, l: &Layer) -> Option<LayerId> {
         let p = l.parent?;
-        self.layer(p).filter(|f| f.kind == LayerKind::Folder && f.id != l.id).map(|f| f.id)
+        let f = self.layer(p).filter(|f| f.kind == LayerKind::Folder && f.id != l.id)?;
+        let mut seen = HashSet::new();
+        let mut cur = f;
+        loop {
+            if cur.id == l.id {
+                return None;
+            }
+            if !seen.insert(cur.id) {
+                break;
+            }
+            match cur.parent.and_then(|p| self.layer(p)) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        Some(f.id)
     }
 
-    /// Indices into `layers` in the order the layer panel lists them, top first. Members of
-    /// a collapsed folder are left out.
-    pub fn display_order(&self) -> Vec<usize> {
+    /// The folders `id` is inside, nearest first (empty at the top level).
+    pub fn ancestors(&self, id: LayerId) -> Vec<LayerId> {
         let mut out = Vec::new();
-        for i in (0..self.layers.len()).rev() {
-            let l = &self.layers[i];
-            if self.folder_of(l).is_some() {
-                continue;
+        let Some(mut l) = self.layer(id) else { return out };
+        while let Some(p) = self.folder_of(l) {
+            if p == id || out.contains(&p) {
+                break;
             }
-            out.push(i);
-            if l.kind == LayerKind::Folder && !l.collapsed {
-                out.extend((0..self.layers.len()).rev().filter(|&j| self.folder_of(&self.layers[j]) == Some(l.id)));
+            out.push(p);
+            match self.layer(p) {
+                Some(next) => l = next,
+                None => break,
             }
         }
         out
+    }
+
+    /// How many folders `id` is inside (0 at the top level).
+    pub fn depth(&self, id: LayerId) -> usize {
+        self.ancestors(id).len()
+    }
+
+    /// True if `id` is inside folder `of`, at any depth.
+    pub fn is_descendant(&self, id: LayerId, of: LayerId) -> bool {
+        id != of && self.ancestors(id).contains(&of)
+    }
+
+    /// Indices into `layers` in the order the layer panel lists them, top first. Folders
+    /// list their members (recursively) under them, unless collapsed.
+    pub fn display_order(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut seen = vec![false; self.layers.len()];
+        for i in (0..self.layers.len()).rev() {
+            if self.folder_of(&self.layers[i]).is_none() {
+                self.push_display(i, &mut out, &mut seen);
+            }
+        }
+        out
+    }
+
+    fn push_display(&self, i: usize, out: &mut Vec<usize>, seen: &mut [bool]) {
+        if std::mem::replace(&mut seen[i], true) {
+            return;
+        }
+        out.push(i);
+        let l = &self.layers[i];
+        if l.kind == LayerKind::Folder && !l.collapsed {
+            for j in (0..self.layers.len()).rev() {
+                if self.folder_of(&self.layers[j]) == Some(l.id) {
+                    self.push_display(j, out, seen);
+                }
+            }
+        }
     }
 
     pub fn index_of(&self, id: LayerId) -> Option<usize> {

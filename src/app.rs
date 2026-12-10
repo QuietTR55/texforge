@@ -320,7 +320,6 @@ impl TexForgeApp {
         let mut layer = self.doc.new_layer(kind);
         // A new layer goes into the selected folder, or the selected layer's folder.
         layer.parent = match self.doc.selected_layer() {
-            _ if kind == LayerKind::Folder => None,
             Some(l) if l.kind == LayerKind::Folder => Some(l.id),
             Some(l) => self.doc.folder_of(l),
             None => None,
@@ -382,7 +381,8 @@ impl TexForgeApp {
         }
         let (before, sel) = self.layers_before();
         self.doc.layers.remove(idx);
-        // Members of a deleted folder move out to the top level.
+        // Direct members of a deleted folder move out to the top level (nested folders keep
+        // their own members).
         for l in self.doc.layers.iter_mut().filter(|l| l.parent == Some(id)) {
             l.parent = None;
         }
@@ -1090,7 +1090,7 @@ impl TexForgeApp {
                 for i in self.doc.display_order() {
                     let selected = self.doc.selected == Some(self.doc.layers[i].id);
                     let row = ui.horizontal(|ui| {
-                        let member = self.doc.folder_of(&self.doc.layers[i]).is_some();
+                        let depth = self.doc.depth(self.doc.layers[i].id);
                         let thumbs = self.thumb_tex.get(&self.doc.layers[i].id).copied();
                         let l = &mut self.doc.layers[i];
                         let eye = ui.checkbox(&mut l.visible, "").on_hover_text("Visible (Alt+click: solo)");
@@ -1098,7 +1098,7 @@ impl TexForgeApp {
                             l.visible = !l.visible; // undo the plain toggle; solo decides
                             solo = Some(i);
                         }
-                        Self::layer_row_prefix(ui, l, member, thumbs, i, &mut collapse);
+                        Self::layer_row_prefix(ui, l, depth, thumbs, i, &mut collapse);
                         let tag = match l.kind {
                             LayerKind::Paint => "paint",
                             LayerKind::Fill if l.generator.mode != MaskGenerator::None => "fill · gen",
@@ -1167,15 +1167,20 @@ impl TexForgeApp {
             // `to` is an insertion point in the list before removal.
             let to = if to > from { to - 1 } else { to };
             if from < self.doc.layers.len() && to < self.doc.layers.len() {
-                let mut layer = self.doc.layers.remove(from);
-                if layer.kind != LayerKind::Folder {
+                let moved = self.doc.layers[from].id;
+                // A folder can't go into itself or into one of its own folders.
+                let inside_itself = parent.is_some_and(|p| p == moved || self.doc.is_descendant(p, moved));
+                if inside_itself {
+                    self.status = "A folder can't be moved into itself".into();
+                } else {
+                    let mut layer = self.doc.layers.remove(from);
                     layer.parent = parent;
+                    self.doc.layers.insert(to, layer);
                 }
-                self.doc.layers.insert(to, layer);
             }
         }
 
-        let folders = Self::folder_list(&self.doc);
+        let folders = self.doc.selected.map(|id| Self::folder_list(&self.doc, id)).unwrap_or_default();
         let bake_status = self.engine.bake_status();
         if let Some(id) = self.doc.selected {
             if let Some(layer) = self.doc.layer_mut(id) {
@@ -1229,6 +1234,32 @@ impl TexForgeApp {
                         ui.end_row();
                         ui.label("Metallic");
                         ui.add(egui::Slider::new(&mut a.metallic, -1.0..=1.0));
+                        ui.end_row();
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Levels").strong());
+                    egui::Grid::new("levels_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                        ui.label("Target");
+                        egui::ComboBox::from_id_salt("levels_target").selected_text(a.levels_target.label()).show_ui(ui, |ui| {
+                            for t in LevelsTarget::ALL {
+                                ui.selectable_value(&mut a.levels_target, t, t.label());
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Input black");
+                        ui.add(egui::Slider::new(&mut a.levels_in[0], 0.0..=1.0));
+                        ui.end_row();
+                        ui.label("Input white");
+                        ui.add(egui::Slider::new(&mut a.levels_in[1], 0.0..=1.0));
+                        ui.end_row();
+                        ui.label("Gamma");
+                        ui.add(egui::Slider::new(&mut a.levels_gamma, 0.1..=10.0).logarithmic(true));
+                        ui.end_row();
+                        ui.label("Output black");
+                        ui.add(egui::Slider::new(&mut a.levels_out[0], 0.0..=1.0));
+                        ui.end_row();
+                        ui.label("Output white");
+                        ui.add(egui::Slider::new(&mut a.levels_out[1], 0.0..=1.0));
                         ui.end_row();
                     });
                     if ui.button("Reset").clicked() {
