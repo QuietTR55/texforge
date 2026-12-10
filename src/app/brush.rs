@@ -216,6 +216,13 @@ impl TexForgeApp {
             });
             ui.label(RichText::new(format!("Pen pressure now: {:.2} (a mouse always reports 1.00)", self.bx.pressure)).weak());
         });
+        egui::CollapsingHeader::new("Material sources").show(ui, |ui| {
+            ui.label(RichText::new("Images or patterns replace the flat material per channel. Flat = all constant.").small().weak());
+            Self::sources_editor(ui, &mut self.engine, &mut self.status, &mut self.brush.sources, self.brush.material.enabled);
+            if ui.button("Reset to flat").clicked() {
+                self.brush.sources = FillSources::default();
+            }
+        });
         egui::CollapsingHeader::new("Stencil").show(ui, |ui| self.stencil_ui(ui));
         egui::CollapsingHeader::new("Clone").show(ui, |ui| {
             ui.checkbox(&mut self.bx.clone_aligned, "Aligned")

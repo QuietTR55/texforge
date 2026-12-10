@@ -555,6 +555,9 @@ pub struct Brush {
     pub smudge_strength: f32,
     /// Blur tool: kernel radius in texels at 1024 px (scaled with the resolution).
     pub blur_radius: f32,
+    /// Image / procedural sources of the brush material (see `engine::brushmat`). All
+    /// `Constant` (the default) paints the flat `material` above.
+    pub sources: FillSources,
 }
 
 impl Brush {
@@ -587,6 +590,7 @@ impl Default for Brush {
             flow_jitter: 0.0,
             smudge_strength: 0.7,
             blur_radius: 6.0,
+            sources: FillSources::default(),
         }
     }
 }

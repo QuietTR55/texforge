@@ -42,6 +42,8 @@ const SHADER_COMMON: &str = include_str!("shaders/common.wgsl");
 mod uvview;
 pub use uvview::{UvMode, UvView, UvViewOptions};
 mod materials;
+/// Textured brush materials: resolved brush sources read by the apply pass (`brushmat.rs`).
+mod brushmat;
 pub use materials::ImageEntry;
 mod layers;
 pub use layers::THUMB_SIZE;
@@ -421,6 +423,8 @@ pub struct Engine {
     uv: uvview::UvState,
     /// Image registry and resolved image / procedural fills (see `materials.rs`).
     materials: materials::MaterialState,
+    /// Textured brush material (`engine/brushmat.rs`).
+    brushmat: brushmat::BrushMatState,
     /// Folders, filters, locks, thumbnails (`engine/layers.rs`).
     lx: layers::LayerState,
     /// Baked mesh maps (ambient occlusion, thickness) and the bake job; see `bake.rs`.
@@ -628,7 +632,7 @@ impl Engine {
         let layouts = Layouts {
             empty: bgl(&device, "empty", &[]),
             dab: bgl(&device, "dab", &[Bind::Uniform, Bind::TexDepth, Bind::TexFilter, Bind::Sampler, Bind::TexFilter]),
-            apply: bgl(&device, "apply", &[Bind::Uniform, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad]),
+            apply: bgl(&device, "apply", &[Bind::Uniform, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad]),
             composite: bgl(
                 &device,
                 "composite",
@@ -906,6 +910,7 @@ impl Engine {
             smudge: Default::default(),
             uv,
             materials: Default::default(),
+            brushmat: Default::default(),
             lx,
             bakes,
             ids,
@@ -1257,6 +1262,7 @@ impl Engine {
         if tool == Tool::Clone && (self.uv.stroke_uv || !self.prepare_clone()) {
             return;
         }
+        let textured = self.brush_material_prepare(brush);
         let uv_mode = self.uv.stroke_uv;
         let (Some(snap), Some(view)) = (&self.stroke, if uv_mode { self.uv.paint_view } else { self.paint_view }) else { return };
         let Some(layer) = self.layers.get(&snap.layer) else { return };
@@ -1269,11 +1275,12 @@ impl Engine {
 
         let m = &brush.material;
         let en = |b: bool| if b { 1.0 } else { 0.0 };
+        let bm = self.brush_mat_views();
         let bu = BrushUniform {
             color: [m.color[0], m.color[1], m.color[2], brush.opacity],
             values: [m.roughness, m.metallic, m.height, 0.0],
             channels: [en(m.enabled[0]), en(m.enabled[1]), en(m.enabled[2]), en(m.enabled[3])],
-            mode: [en(tool == Tool::Erase), 0.0, 0.0, 0.0],
+            mode: [en(tool == Tool::Erase), en(textured), 0.0, 0.0],
         };
         self.queue.write_buffer(&self.brush_buf, 0, bytemuck::bytes_of(&bu));
 
@@ -1287,6 +1294,9 @@ impl Engine {
                     Res::View(&snap.textures[0].view),
                     Res::View(&snap.textures[1].view),
                     Res::View(&snap.textures[2].view),
+                    Res::View(bm[0]),
+                    Res::View(bm[1]),
+                    Res::View(bm[2]),
                 ]);
                 let mut pass = begin_pass(
                     &mut enc,
@@ -1305,6 +1315,9 @@ impl Engine {
                     Res::View(&snap.textures[0].view),
                     Res::View(&self.dummy[0].view),
                     Res::View(&self.dummy[0].view),
+                    Res::View(bm[0]),
+                    Res::View(bm[1]),
+                    Res::View(bm[2]),
                 ]);
                 let mut pass = begin_pass(&mut enc, "apply_mask", &[color_attachment(&layer.mask.view, None)], None);
                 pass.set_pipeline(&self.pipes.apply_mask);

@@ -114,6 +114,25 @@ impl SmartMaterial {
     /// Inserts the layers above the selected layer (or on top), as one undo step, and selects
     /// the top one. Images are registered with the engine (reusing identical ones). Returns
     /// the new layers' ids, bottom to top. Commit any pending layer edit before calling.
+    /// The material of this smart material's first fill layer (its flat fill and image /
+    /// pattern sources), with images registered with the engine, for the brush to paint with.
+    pub fn brush_material(&self, engine: &mut Engine) -> Result<(crate::document::Material, crate::document::FillSources)> {
+        let src = self.layers.iter().find(|l| l.kind == LayerKind::Fill).with_context(|| format!("'{}' has no fill layer", self.name))?;
+        let mut remap: HashMap<ImageId, ImageId> = HashMap::new();
+        for img in &self.images {
+            let bytes = base64_decode(&img.data).with_context(|| format!("image '{}'", img.name))?;
+            remap.insert(img.id, engine.import_image_bytes(&img.name, bytes)?);
+        }
+        let mut sources = src.sources;
+        for c in sources.channels.iter_mut() {
+            c.image = c.image.and_then(|id| remap.get(&id).copied());
+            if c.kind == SourceKind::Image && c.image.is_none() {
+                c.kind = SourceKind::Constant;
+            }
+        }
+        Ok((src.fill, sources))
+    }
+
     pub fn apply(&self, engine: &mut Engine, doc: &mut Document) -> Result<Vec<LayerId>> {
         if !self.layers.iter().any(|l| l.is_mask_only()) {
             bail!("'{}' has no layers", self.name);
