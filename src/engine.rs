@@ -270,6 +270,12 @@ pub struct ViewSettings {
     /// Occlusion reach in world units (the mesh is normalized to unit radius).
     pub ssao_radius: f32,
     pub ssao_strength: f32,
+    /// A shadow-catching ground plane under the mesh (at its lowest point).
+    pub ground: bool,
+    /// How dark the ground's shadow gets, 0..1.
+    pub ground_shadow_opacity: f32,
+    /// Faint grid lines on the ground plane.
+    pub ground_grid: bool,
 }
 
 impl Default for ViewSettings {
@@ -296,6 +302,9 @@ impl Default for ViewSettings {
             ssao: false,
             ssao_radius: 0.25,
             ssao_strength: 1.0,
+            ground: false,
+            ground_shadow_opacity: 0.6,
+            ground_grid: false,
         }
     }
 }

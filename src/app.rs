@@ -134,6 +134,11 @@ pub struct TexForgeApp {
     /// Layer thumbnails registered with egui.
     thumb_tex: layers::ThumbTextures,
     bake_ui: bake::BakeUi,
+    /// The file behind the custom environment (persisted with the display settings).
+    hdri_path: Option<PathBuf>,
+    /// Turntable: the environment turns at `turntable_speed` degrees per second (not persisted).
+    turntable: bool,
+    turntable_speed: f32,
 }
 
 impl TexForgeApp {
@@ -193,10 +198,14 @@ impl TexForgeApp {
             materials: Default::default(),
             thumb_tex: Default::default(),
             bake_ui: bake::BakeUi::default(),
+            hdri_path: None,
+            turntable: false,
+            turntable_speed: 20.0,
         };
         if let Some(mb) = cc.storage.and_then(|s| eframe::get_value::<u64>(s, UNDO_BUDGET_KEY)) {
             app.engine.undo_budget = mb << 20;
         }
+        app.restore_display_prefs(cc.storage);
         app.default_layers();
         app.mark_saved();
         Ok(app)
@@ -1349,6 +1358,7 @@ impl TexForgeApp {
 
     fn viewport(&mut self, ui: &mut egui::Ui) {
         let rect = ui.available_rect_before_wrap();
+        self.tick_turntable(ui);
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
@@ -1547,6 +1557,9 @@ impl TexForgeApp {
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         let Some(p) = dropped.into_iter().next() else { return };
+        if self.drop_environment(&p) {
+            return;
+        }
         if is_project_dir(&p) {
             self.request(Discarding::OpenPath(p));
         } else if is_mesh_file(&p) {
@@ -1582,6 +1595,7 @@ impl eframe::App for TexForgeApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, RECENT_KEY, &self.recent);
         eframe::set_value(storage, UNDO_BUDGET_KEY, &(self.engine.undo_budget >> 20));
+        self.save_display_prefs(storage);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

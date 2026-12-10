@@ -31,6 +31,8 @@ struct Fx {
     ssao: vec4<f32>,       // x: enabled
     bg: vec4<f32>,         // rgb: background color (linear), w: environment opacity
     bg2: vec4<f32>,        // x: mode (0 gradient, 1 color, 2 environment), y: lod, z: last specular mip
+    ground: vec4<f32>,     // x: ground height, yz: center (world xz), w: half extent (0 = no ground drawn)
+    ground2: vec4<f32>,    // x: shadow opacity on the ground, y: grid on, z: grid spacing
 };
 
 @group(1) @binding(0) var<uniform> fx: Fx;
@@ -328,4 +330,53 @@ fn fs_background(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         base = mix(base, tonemap(e * fx.cam_up.w * cam.params.w), fx.bg.w);
     }
     return vec4<f32>(base, 1.0);
+}
+
+// Ground plane (shadow catcher). Drawn after the background and before the mesh, blended over
+// it, with depth testing but no depth writes: painting reads the viewport depth buffer.
+struct GroundOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+};
+
+@vertex
+fn vs_ground(@builtin(vertex_index) vi: u32) -> GroundOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+    );
+    let c = corners[vi];
+    let e = fx.ground.w;
+    let world = vec3<f32>(fx.ground.y + c.x * e, fx.ground.x, fx.ground.z + c.y * e);
+    var o: GroundOut;
+    o.clip = cam.view_proj * vec4<f32>(world, 1.0);
+    o.world = world;
+    return o;
+}
+
+@fragment
+fn fs_ground(i: GroundOut) -> @location(0) vec4<f32> {
+    // Fades out towards the edge of the plane.
+    let e = fx.ground.w;
+    let fade = 1.0 - smoothstep(0.5 * e, e, distance(i.world.xz, fx.ground.yz));
+    // Shadow catcher: black with the shadow's strength, so the background shows through darkened.
+    var shadow_a = 0.0;
+    if (fx.light_rad.w > 0.5 && fx.ground2.x > 0.0) {
+        shadow_a = (1.0 - shadow_factor(i.world, vec3<f32>(0.0, 1.0, 0.0), i.clip.xy)) * fx.ground2.x;
+    }
+    // Optional grid lines, antialiased with the screen-space derivatives.
+    var grid_a = 0.0;
+    if (fx.ground2.y > 0.5) {
+        let q = i.world.xz / fx.ground2.z;
+        let w = max(fwidth(q), vec2<f32>(1e-4));
+        let f = abs(fract(q - 0.5) - 0.5) / w;
+        grid_a = (1.0 - clamp(min(f.x, f.y), 0.0, 1.0)) * 0.22;
+    }
+    let sa = shadow_a * fade;
+    let ga = grid_a * fade;
+    let alpha = max(sa, ga);
+    if (alpha <= 0.0) {
+        discard;
+    }
+    return vec4<f32>(vec3<f32>(0.8) * (ga / alpha), alpha);
 }
