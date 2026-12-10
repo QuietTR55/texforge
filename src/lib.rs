@@ -8,6 +8,7 @@ pub mod bvh;
 pub mod camera;
 pub mod document;
 pub mod engine;
+pub mod environment;
 pub mod export;
 pub mod export_cli;
 pub mod export_template;

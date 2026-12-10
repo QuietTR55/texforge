@@ -7,36 +7,82 @@ pub struct OrbitCamera {
     pub distance: f32,
     pub target: Vec3,
     pub fov_y: f32,
+    /// Orthographic projection. The zoom `distance` still sets the scale: the view is as
+    /// tall as a perspective view of the target plane would be, so toggling keeps the size.
+    pub ortho: bool,
 }
+
+/// An orthographic camera sits this far from its target along the view axis. Only the
+/// depth range depends on it (nothing in the image changes), so it is a constant.
+const ORTHO_EYE_DISTANCE: f32 = 20.0;
 
 impl Default for OrbitCamera {
     fn default() -> Self {
-        OrbitCamera { yaw: 0.65, pitch: 0.42, distance: 3.6, target: Vec3::ZERO, fov_y: 40f32.to_radians() }
+        OrbitCamera { yaw: 0.65, pitch: 0.42, distance: 3.6, target: Vec3::ZERO, fov_y: 40f32.to_radians(), ortho: false }
     }
 }
 
 impl OrbitCamera {
-    pub fn eye(&self) -> Vec3 {
-        let dir = Vec3::new(
+    /// Unit vector from the target towards the camera.
+    pub fn view_dir(&self) -> Vec3 {
+        Vec3::new(
             self.pitch.cos() * self.yaw.sin(),
             self.pitch.sin(),
             self.pitch.cos() * self.yaw.cos(),
-        );
-        self.target + dir * self.distance
+        )
+    }
+
+    /// Where the camera is. For an orthographic camera this is a fixed distance back along
+    /// the view axis; the zoom is the size of the view, not the distance.
+    pub fn eye(&self) -> Vec3 {
+        let d = if self.ortho { ORTHO_EYE_DISTANCE } else { self.distance };
+        self.target + self.view_dir() * d
     }
 
     pub fn near(&self) -> f32 {
-        (self.distance * 0.02).max(0.001)
+        if self.ortho {
+            0.1
+        } else {
+            (self.distance * 0.02).max(0.001)
+        }
     }
 
     pub fn far(&self) -> f32 {
-        self.distance * 4.0 + 10.0
+        if self.ortho {
+            ORTHO_EYE_DISTANCE * 3.0
+        } else {
+            self.distance * 4.0 + 10.0
+        }
+    }
+
+    /// Half the height of the view at the target, in world units.
+    pub fn half_height(&self) -> f32 {
+        self.distance * (self.fov_y * 0.5).tan()
+    }
+
+    pub fn proj(&self, aspect: f32) -> Mat4 {
+        let aspect = aspect.max(1e-3);
+        if self.ortho {
+            let h = self.half_height();
+            glam::camera::rh::proj::directx::orthographic(-h * aspect, h * aspect, -h, h, self.near(), self.far())
+        } else {
+            glam::camera::rh::proj::directx::perspective(self.fov_y, aspect, self.near(), self.far())
+        }
+    }
+
+    pub fn view(&self) -> Mat4 {
+        glam::camera::rh::view::look_at_mat4(self.eye(), self.target, Vec3::Y)
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let view = glam::camera::rh::view::look_at_mat4(self.eye(), self.target, Vec3::Y);
-        let proj = glam::camera::rh::proj::directx::perspective(self.fov_y, aspect.max(1e-3), self.near(), self.far());
-        proj * view
+        self.proj(aspect) * self.view()
+    }
+
+    /// Unit vectors (right, up, forward) of the camera.
+    pub fn basis(&self) -> (Vec3, Vec3, Vec3) {
+        let fwd = -self.view_dir();
+        let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
+        (right, right.cross(fwd), fwd)
     }
 
     /// World-space ray (origin, unit direction) through a viewport pixel.
@@ -56,11 +102,8 @@ impl OrbitCamera {
 
     /// Pans by a screen-space delta in pixels.
     pub fn pan(&mut self, dx: f32, dy: f32, viewport_height: f32) {
-        let eye = self.eye();
-        let fwd = (self.target - eye).normalize();
-        let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
-        let up = right.cross(fwd);
-        let world_per_px = 2.0 * self.distance * (self.fov_y * 0.5).tan() / viewport_height.max(1.0);
+        let (right, up, _) = self.basis();
+        let world_per_px = 2.0 * self.half_height() / viewport_height.max(1.0);
         self.target += (-right * dx + up * dy) * world_per_px;
     }
 
@@ -83,5 +126,26 @@ impl OrbitCamera {
         let d = OrbitCamera::default();
         self.target = d.target;
         self.distance = d.distance;
+    }
+
+    /// Fits a bounding sphere in the view with a little margin: centers on it and sets the
+    /// zoom so that it fits both the width and the height of the viewport.
+    pub fn frame_sphere(&mut self, center: Vec3, radius: f32, aspect: f32) {
+        let radius = radius.max(1e-3) * 1.08;
+        let narrow = aspect.clamp(1e-3, 1.0);
+        let half_tan = (self.fov_y * 0.5).tan();
+        self.target = center;
+        self.distance = if self.ortho {
+            radius / (half_tan * narrow)
+        } else {
+            // The sphere must fit the narrower of the two half-angles.
+            radius / (half_tan * narrow).atan().sin()
+        }
+        .clamp(0.05, 100.0);
+    }
+
+    /// Makes `p` the orbit target (the view re-centers on it), keeping orientation and zoom.
+    pub fn focus_point(&mut self, p: Vec3) {
+        self.target = p;
     }
 }

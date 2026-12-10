@@ -295,6 +295,9 @@ impl Engine {
             height: view.height,
             near: 0.1,
             far: 10.0,
+            // Must stay false: a perspective view keeps `cam_pos.w` = 1, so `eye` reaches the shader as is.
+            ortho: false,
+            view_dir: glam::Vec3::Z,
         });
         self.uv.stroke_uv = true;
         let ok = self.begin_stroke(id, target);

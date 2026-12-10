@@ -1,5 +1,6 @@
-// PBR viewport: GGX-style image-based lighting from an analytic studio
-// environment, height-derived normals, and channel debug views.
+// PBR viewport: image-based lighting from an equirectangular environment (prefiltered
+// specular, irradiance and a split-sum BRDF table, all built by env.wgsl), shadows from the
+// environment's key light, SSAO, tone mapping, height-derived normals, and channel debug views.
 
 struct Camera {
     view_proj: mat4x4<f32>,
@@ -14,7 +15,33 @@ struct Camera {
 @group(0) @binding(3) var mat1: texture_2d<f32>;
 @group(0) @binding(4) var bake1: texture_2d<f32>;
 // Baked mesh maps (bake.rs): r = ambient occlusion, b = AO has been baked.
-@group(1) @binding(0) var bake_maps: texture_2d<f32>;
+@group(2) @binding(0) var bake_maps: texture_2d<f32>;
+
+// Group 1: lighting resources (see ViewportFx in src/engine/viewport.rs; keep in sync with FxUniform).
+struct Fx {
+    light_vp: mat4x4<f32>,
+    view_dir: vec4<f32>,   // xyz: unit vector towards the camera, w: 1 for an orthographic camera
+    cam_right: vec4<f32>,  // xyz: right * tan(fov/2) * aspect
+    cam_up: vec4<f32>,     // xyz: up * tan(fov/2), w: environment intensity
+    cam_fwd: vec4<f32>,    // xyz: forward, w: tone map (0 ACES, 1 filmic/AgX, 2 linear)
+    light_dir: vec4<f32>,  // xyz: towards the shadow-casting light (world), w: shadow strength
+    light_rad: vec4<f32>,  // rgb: key-light radiance x solid angle (intensity applied), w: shadows on
+    env_light: vec4<f32>,  // xyz: direction of the environment's own key light (world)
+    shadow: vec4<f32>,     // x: map size, y: softness (texels), z: depth range, w: world units per texel
+    ssao: vec4<f32>,       // x: enabled
+    bg: vec4<f32>,         // rgb: background color (linear), w: environment opacity
+    bg2: vec4<f32>,        // x: mode (0 gradient, 1 color, 2 environment), y: lod, z: last specular mip
+};
+
+@group(1) @binding(0) var<uniform> fx: Fx;
+@group(1) @binding(1) var env_samp: sampler;
+@group(1) @binding(2) var env_spec: texture_2d<f32>;
+@group(1) @binding(3) var env_irr: texture_2d<f32>;
+@group(1) @binding(4) var env_bg: texture_2d<f32>;
+@group(1) @binding(5) var brdf_lut: texture_2d<f32>;
+@group(1) @binding(6) var shadow_map: texture_depth_2d;
+@group(1) @binding(7) var shadow_cmp: sampler_comparison;
+@group(1) @binding(8) var ssao_tex: texture_2d<f32>;
 
 const PI: f32 = 3.14159265;
 
@@ -59,57 +86,85 @@ fn rotate_y(d: vec3<f32>, a: f32) -> vec3<f32> {
     return vec3<f32>(c * d.x + s * d.z, d.y, -s * d.x + c * d.z);
 }
 
-// Light sources of the studio environment (direction, color*power).
-fn key_dir() -> vec3<f32> { return normalize(vec3<f32>(0.6, 0.75, 0.55)); }
-fn rim_dir() -> vec3<f32> { return normalize(vec3<f32>(-0.7, 0.35, -0.6)); }
-fn fill_dir() -> vec3<f32> { return normalize(vec3<f32>(-0.8, 0.2, 0.7)); }
+// ---------------------------------------------------------------------------
+// Environment lighting
 
-fn sky_gradient(d: vec3<f32>) -> vec3<f32> {
-    let horizon = vec3<f32>(0.4, 0.4, 0.43);
-    let zenith = vec3<f32>(0.16, 0.19, 0.25);
-    let ground = vec3<f32>(0.05, 0.045, 0.04);
-    let up = mix(horizon, zenith, sqrt(clamp(d.y, 0.0, 1.0)));
-    let down = mix(horizon, ground, smoothstep(0.0, 0.45, -d.y));
-    return select(down, up, d.y >= 0.0);
+fn env_uv(d: vec3<f32>) -> vec2<f32> {
+    return vec2<f32>(0.5 + atan2(d.x, -d.z) / (2.0 * PI), acos(clamp(d.y, -1.0, 1.0)) / PI);
 }
 
-// Normalized Phong lobe: sharp for smooth surfaces, wide for rough ones.
-fn lobe(d: vec3<f32>, l: vec3<f32>, rough: f32, power: f32) -> f32 {
-    let r2 = rough * rough;
-    let n = mix(3000.0, 2.0, sqrt(r2));
-    return power * (n + 2.0) / (2.0 * PI) * pow(max(dot(d, l), 0.0), n);
-}
-
+// Prefiltered radiance for a world-space direction; mip level k holds roughness k / last.
 fn env_specular(d_world: vec3<f32>, rough: f32) -> vec3<f32> {
-    let d = rotate_y(d_world, cam.cam_pos.w);
-    let base = mix(sky_gradient(d), env_diffuse_rot(d), clamp(rough * 1.2, 0.0, 1.0));
-    return base
-        + vec3<f32>(1.0, 0.96, 0.9) * lobe(d, key_dir(), rough, 1.2)
-        + vec3<f32>(0.75, 0.85, 1.0) * lobe(d, rim_dir(), rough, 0.6)
-        + vec3<f32>(1.0, 1.0, 1.0) * lobe(d, fill_dir(), rough, 0.25);
+    let uv = env_uv(rotate_y(d_world, cam.cam_pos.w));
+    return textureSampleLevel(env_spec, env_samp, uv, rough * fx.bg2.z).rgb * fx.cam_up.w;
 }
 
-fn env_diffuse_rot(n: vec3<f32>) -> vec3<f32> {
-    let hemi = mix(vec3<f32>(0.12, 0.11, 0.1), vec3<f32>(0.3, 0.31, 0.34), n.y * 0.5 + 0.5);
-    return hemi
-        + vec3<f32>(1.0, 0.96, 0.9) * 1.2 * max(dot(n, key_dir()), 0.0) / PI
-        + vec3<f32>(0.75, 0.85, 1.0) * 0.6 * max(dot(n, rim_dir()), 0.0) / PI
-        + vec3<f32>(1.0, 1.0, 1.0) * 0.25 * max(dot(n, fill_dir()), 0.0) / PI;
-}
-
+// Cosine-convolved radiance (irradiance / pi) for a world-space normal.
 fn env_diffuse(n_world: vec3<f32>) -> vec3<f32> {
-    return env_diffuse_rot(rotate_y(n_world, cam.cam_pos.w));
+    let uv = env_uv(rotate_y(n_world, cam.cam_pos.w));
+    return textureSampleLevel(env_irr, env_samp, uv, 0.0).rgb * fx.cam_up.w;
 }
 
-// Karis' analytic approximation of the split-sum environment BRDF.
+// Split-sum environment BRDF from the lookup table.
 fn env_brdf(f0: vec3<f32>, rough: f32, nv: f32) -> vec3<f32> {
-    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
-    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
-    let r = rough * c0 + c1;
-    let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
-    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    let uv = clamp(vec2<f32>(nv, rough), vec2<f32>(0.01), vec2<f32>(0.99));
+    let ab = textureSampleLevel(brdf_lut, env_samp, uv, 0.0).rg;
     return f0 * ab.x + ab.y;
 }
+
+fn view_vec(world: vec3<f32>) -> vec3<f32> {
+    if (fx.view_dir.w > 0.5) {
+        return fx.view_dir.xyz;
+    }
+    return normalize(cam.cam_pos.xyz - world);
+}
+
+fn ign(p: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+// Fraction of the key light that reaches a point (1 = lit), PCF-filtered.
+fn shadow_factor(world: vec3<f32>, n_geo: vec3<f32>, frag: vec2<f32>) -> f32 {
+    let l = fx.light_dir.xyz;
+    let texel = fx.shadow.w;
+    let ndl = clamp(dot(n_geo, l), 0.0, 1.0);
+    let sin_t = sqrt(max(1.0 - ndl * ndl, 0.0));
+    // Normal offset and a small constant bias fight shadow acne.
+    let p = world + n_geo * texel * (1.0 + 0.5 * fx.shadow.y) * (0.5 + sin_t);
+    let lp = fx.light_vp * vec4<f32>(p, 1.0);
+    let uv = vec2<f32>(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || lp.z > 1.0) {
+        return 1.0;
+    }
+    let ref_depth = lp.z - texel * 1.5 / fx.shadow.z;
+    let radius = fx.shadow.y / fx.shadow.x;
+    let rot = ign(frag) * 2.0 * PI;
+    var sum = 0.0;
+    for (var i = 0; i < 12; i = i + 1) {
+        let r = sqrt((f32(i) + 0.5) / 12.0);
+        let a = f32(i) * 2.39996323 + rot;
+        sum = sum + textureSampleCompareLevel(shadow_map, shadow_cmp, uv + vec2<f32>(cos(a), sin(a)) * r * radius, ref_depth);
+    }
+    return sum / 12.0;
+}
+
+// Ambient occlusion baked into the model. One place to multiply in a baked AO map: the
+// value returned here dims the diffuse and (through spec_occlusion) the specular lighting.
+// For now it is derived from the curvature map.
+fn baked_occlusion(curv: f32, uv: vec2<f32>) -> f32 {
+    let stand_in = 1.0 - 0.45 * clamp((0.5 - curv) * 2.5, 0.0, 1.0);
+    // Baked AO (`engine/bake.rs`, when there is one) replaces the curvature-based stand-in.
+    let baked = textureSampleLevel(bake_maps, samp, uv, 0.0);
+    return mix(stand_in, baked.x, baked.z);
+}
+
+// Specular occlusion from the diffuse one (Lagarde & de Rousiers).
+fn spec_occlusion(nv: f32, ao: f32, rough: f32) -> f32 {
+    return clamp(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Tone mapping
 
 fn aces(x: vec3<f32>) -> vec3<f32> {
     let a = 2.51;
@@ -118,6 +173,46 @@ fn aces(x: vec3<f32>) -> vec3<f32> {
     let d = 0.59;
     let e = 0.14;
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// AgX (minimal polynomial version): a filmic curve that desaturates bright colors
+// gracefully instead of clipping them. Returns linear light.
+fn agx_contrast(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+fn agx(color: vec3<f32>) -> vec3<f32> {
+    let m = mat3x3<f32>(
+        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
+        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104),
+    );
+    let m_inv = mat3x3<f32>(
+        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116),
+    );
+    let min_ev = -12.47393;
+    let max_ev = 4.026069;
+    var v = m * max(color, vec3<f32>(1e-10));
+    v = clamp(log2(v), vec3<f32>(min_ev), vec3<f32>(max_ev));
+    v = (v - min_ev) / (max_ev - min_ev);
+    v = agx_contrast(v);
+    v = m_inv * v;
+    return pow(clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+}
+
+fn tonemap(c: vec3<f32>) -> vec3<f32> {
+    let kind = u32(fx.cam_fwd.w + 0.5);
+    if (kind == 1u) {
+        return agx(c);
+    }
+    if (kind == 2u) {
+        return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return aces(c);
 }
 
 fn gray(v: f32) -> vec4<f32> {
@@ -179,19 +274,36 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
     let base = srgb_to_linear(s0.rgb);
     let rough = clamp(s1.x, 0.03, 1.0);
     let metal = clamp(s1.y, 0.0, 1.0);
-    let v = normalize(cam.cam_pos.xyz - i.world);
+    let v = view_vec(i.world);
     let nv = clamp(dot(n, v), 0.001, 1.0);
     let r = reflect(-v, n);
     let f0 = mix(vec3<f32>(0.04), base, metal);
-    var ao = 1.0 - 0.45 * clamp((0.5 - curv_tex) * 2.5, 0.0, 1.0);
-    // Baked AO (when there is one) replaces the curvature-based stand-in above.
-    let baked = textureSample(bake_maps, samp, i.uv);
-    ao = mix(ao, baked.x, baked.z);
 
-    let diffuse = base * (1.0 - metal) * env_diffuse(n);
-    let specular = env_specular(r, rough) * env_brdf(f0, rough, nv);
-    let color = (diffuse + specular) * ao * cam.params.w;
-    return vec4<f32>(aces(color), 1.0);
+    var ao = baked_occlusion(curv_tex, i.uv);
+    if (fx.ssao.x > 0.5) {
+        ao = ao * textureLoad(ssao_tex, vec2<i32>(i.clip.xy), 0).r;
+    }
+
+    var irr = env_diffuse(n);
+    var spec_vis = 1.0;
+    if (fx.light_rad.w > 0.5) {
+        // Shadows: split the key light out of the environment lighting, shadow only that
+        // part and keep the rest as ambient light. `removed` never exceeds most of the
+        // irradiance, so an environment without a clear light just shadows weakly.
+        let key_env = fx.light_rad.xyz * max(dot(n, fx.env_light.xyz), 0.0) / PI;
+        let removed = min(key_env, irr * 0.85);
+        let keep = removed / max(key_env, vec3<f32>(1e-6));
+        let lit = shadow_factor(i.world, n_geo, i.clip.xy);
+        let s = mix(1.0, lit, fx.light_dir.w);
+        let key_new = fx.light_rad.xyz * max(dot(n, fx.light_dir.xyz), 0.0) / PI * keep * s;
+        irr = irr - removed + key_new;
+        spec_vis = 1.0 - fx.light_dir.w * (1.0 - lit) * 0.8 * pow(max(dot(r, fx.light_dir.xyz), 0.0), 12.0);
+    }
+
+    let diffuse = base * (1.0 - metal) * irr * ao;
+    let specular = env_specular(r, rough) * env_brdf(f0, rough, nv) * spec_occlusion(nv, ao, rough) * spec_vis;
+    let color = (diffuse + specular) * cam.params.w;
+    return vec4<f32>(tonemap(color), 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -202,6 +314,18 @@ fn fs_background(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let d = distance(uv, vec2<f32>(0.5, 0.45));
     let top = vec3<f32>(0.075, 0.078, 0.085);
     let bottom = vec3<f32>(0.03, 0.03, 0.034);
-    let c = mix(top, bottom, uv.y) * (1.15 - d * 0.6);
-    return vec4<f32>(c, 1.0);
+    var base = mix(top, bottom, uv.y) * (1.15 - d * 0.6);
+    let mode = u32(fx.bg2.x + 0.5);
+    if (mode != 0u) {
+        base = fx.bg.rgb;
+    }
+    if (mode == 2u && fx.bg.w > 0.0) {
+        // A view ray per pixel; orthographic cameras use the same fan of rays so the
+        // environment still shows something other than one flat color.
+        let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        let dir = normalize(fx.cam_fwd.xyz + fx.cam_right.xyz * ndc.x + fx.cam_up.xyz * ndc.y);
+        let e = textureSampleLevel(env_bg, env_samp, env_uv(rotate_y(dir, cam.cam_pos.w)), fx.bg2.y).rgb;
+        base = mix(base, tonemap(e * fx.cam_up.w * cam.params.w), fx.bg.w);
+    }
+    return vec4<f32>(base, 1.0);
 }
