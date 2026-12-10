@@ -3,6 +3,8 @@
 
 use super::*;
 use texforge::smart_material::{self, LibraryEntry, Scope, SmartMaterial};
+use texforge::thumbs::{material_key, preset_material};
+use self::thumbs::ThumbCache;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScopeChoice {
@@ -19,6 +21,8 @@ pub struct MaterialsUi {
     save_name: String,
     scope: ScopeChoice,
     below: usize,
+    /// Sphere previews of presets, built-ins, library files and the save preview.
+    thumbs: ThumbCache,
 }
 
 impl Default for MaterialsUi {
@@ -31,7 +35,16 @@ impl Default for MaterialsUi {
             save_name: String::new(),
             scope: ScopeChoice::Selected,
             below: 2,
+            thumbs: ThumbCache::default(),
         }
+    }
+}
+
+fn scope_of(choice: ScopeChoice, below: usize) -> Scope {
+    match choice {
+        ScopeChoice::Selected => Scope::Selected,
+        ScopeChoice::Below => Scope::SelectedAndBelow(below),
+        ScopeChoice::AllEffects => Scope::AllEffects,
     }
 }
 
@@ -51,11 +64,19 @@ fn color32(c: [f32; 3]) -> Color32 {
     Color32::from_rgb((c[0].clamp(0.0, 1.0) * 255.0) as u8, (c[1].clamp(0.0, 1.0) * 255.0) as u8, (c[2].clamp(0.0, 1.0) * 255.0) as u8)
 }
 
-/// A button with a color swatch in front of its label.
-fn swatch_button(ui: &mut egui::Ui, color: [f32; 3], label: &str) -> egui::Response {
+/// A button with a rendered thumbnail in front of its label, or the color swatch while the
+/// thumbnail is not ready yet.
+fn thumb_button(ui: &mut egui::Ui, thumb: Option<egui::TextureId>, color: [f32; 3], label: &str) -> egui::Response {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-        ui.painter().rect_filled(rect, 3.0, color32(color));
+        match thumb {
+            Some(t) => {
+                ui.add(egui::Image::new(egui::load::SizedTexture::new(t, Vec2::splat(28.0))));
+            }
+            None => {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                ui.painter().rect_filled(rect, 3.0, color32(color));
+            }
+        }
         ui.button(label)
     })
     .inner
@@ -102,11 +123,7 @@ impl TexForgeApp {
 
     fn save_smart_material(&mut self) {
         self.commit_layer_edit();
-        let scope = match self.materials.scope {
-            ScopeChoice::Selected => Scope::Selected,
-            ScopeChoice::Below => Scope::SelectedAndBelow(self.materials.below),
-            ScopeChoice::AllEffects => Scope::AllEffects,
-        };
+        let scope = scope_of(self.materials.scope, self.materials.below);
         let layers = smart_material::pick_layers(&self.doc, scope);
         let name = if self.materials.save_name.trim().is_empty() { "My material".to_string() } else { self.materials.save_name.clone() };
         let result = SmartMaterial::from_layers(&self.engine, &name, &layers).and_then(|sm| {
@@ -129,13 +146,37 @@ impl TexForgeApp {
     }
 
     pub(super) fn materials_window(&mut self, ctx: &egui::Context) {
+        self.materials.thumbs.begin_frame();
         if !self.materials.open {
             return;
         }
         if !self.materials.library_loaded {
             self.materials.library = smart_material::list_library();
             self.materials.library_loaded = true;
+            self.materials.thumbs.forget_keys();
         }
+        // Thumbnails: rendered a few per frame, `None` while pending (swatch shown instead).
+        let rs = self.render_state.clone();
+        let thumbs = &mut self.materials.thumbs;
+        let preset_thumbs: Vec<Option<egui::TextureId>> =
+            PRESETS.iter().map(|p| thumbs.by_id(ctx, &rs, &format!("preset:{}", p.name), || Some(preset_material(p)))).collect();
+        let builtin_thumbs: Vec<Option<egui::TextureId>> =
+            self.materials.builtin.iter().map(|sm| thumbs.by_id(ctx, &rs, &format!("builtin:{}", sm.name), || Some(sm.clone()))).collect();
+        let library_thumbs: Vec<Option<egui::TextureId>> = self
+            .materials
+            .library
+            .iter()
+            .map(|e| thumbs.by_id(ctx, &rs, &format!("file:{}", e.path.display()), || SmartMaterial::load(&e.path).ok()))
+            .collect();
+        // What "Save to library" would write right now, previewed in the save section.
+        let draft = {
+            let scope = scope_of(self.materials.scope, self.materials.below);
+            let layers = smart_material::pick_layers(&self.doc, scope);
+            let name = if self.materials.save_name.trim().is_empty() { "My material".to_string() } else { self.materials.save_name.clone() };
+            SmartMaterial::from_layers(&self.engine, &name, &layers).ok()
+        };
+        let draft_thumb = draft.as_ref().and_then(|sm| thumbs.by_key(ctx, &rs, material_key(sm), &|| Some(sm.clone())));
+
         let mut open = true;
         let mut action = None;
         egui::Window::new("Materials").open(&mut open).default_width(340.0).show(ctx, |ui| {
@@ -144,7 +185,7 @@ impl TexForgeApp {
                 ui.label(RichText::new("Click to add a fill layer.").small().weak());
                 ui.horizontal_wrapped(|ui| {
                     for (i, p) in PRESETS.iter().enumerate() {
-                        if swatch_button(ui, p.color, p.name).clicked() {
+                        if thumb_button(ui, preset_thumbs[i], p.color, p.name).clicked() {
                             action = Some(Action::Preset(i));
                         }
                     }
@@ -154,7 +195,7 @@ impl TexForgeApp {
                 ui.label(RichText::new("Click to add their layers above the selected layer (one undo step).").small().weak());
                 for (i, sm) in self.materials.builtin.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        if swatch_button(ui, sm.swatch, &sm.name).on_hover_text(&sm.description).clicked() {
+                        if thumb_button(ui, builtin_thumbs[i], sm.swatch, &sm.name).on_hover_text(&sm.description).clicked() {
                             action = Some(Action::Builtin(i));
                         }
                         if ui.small_button("Paint with").on_hover_text("Load its first fill layer into the brush").clicked() {
@@ -178,9 +219,9 @@ impl TexForgeApp {
                 if self.materials.library.is_empty() {
                     ui.label(RichText::new("None saved yet.").weak());
                 }
-                for e in &self.materials.library {
+                for (i, e) in self.materials.library.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        if swatch_button(ui, e.swatch, &e.name).on_hover_text(e.path.display().to_string()).clicked() {
+                        if thumb_button(ui, library_thumbs[i], e.swatch, &e.name).on_hover_text(e.path.display().to_string()).clicked() {
                             action = Some(Action::File(e.path.clone()));
                         }
                         if ui.small_button("Paint with").on_hover_text("Load its first fill layer into the brush").clicked() {
@@ -208,6 +249,20 @@ impl TexForgeApp {
                     ui.add(egui::DragValue::new(&mut self.materials.below).range(1..=32));
                 });
                 ui.radio_value(&mut self.materials.scope, ScopeChoice::AllEffects, "All fill and adjustment layers");
+                match (draft_thumb, &draft) {
+                    (Some(t), Some(_)) => {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Image::new(egui::load::SizedTexture::new(t, Vec2::splat(64.0))));
+                            ui.label(RichText::new("Preview of the saved material").small().weak());
+                        });
+                    }
+                    (None, Some(_)) => {
+                        ui.label(RichText::new("Preview rendering…").small().weak());
+                    }
+                    (_, None) => {
+                        ui.label(RichText::new("Nothing to save: select a fill or adjustment layer.").small().weak());
+                    }
+                }
                 if ui.button("Save to library").clicked() {
                     action = Some(Action::Save);
                 }

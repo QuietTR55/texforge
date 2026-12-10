@@ -17,6 +17,7 @@ mod fill;
 mod uvtools;
 mod uvview;
 mod materials;
+mod thumbs;
 mod export;
 mod layers;
 mod layerops;
