@@ -36,6 +36,7 @@ pub const DEFAULT_UNDO_BUDGET: u64 = 1536 << 20;
 const DILATE_RADIUS: u8 = 12;
 
 mod fill;
+mod memguard;
 
 const SHADER_COMMON: &str = include_str!("shaders/common.wgsl");
 

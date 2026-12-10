@@ -25,6 +25,8 @@ mod masks;
 mod viewport;
 mod preferences;
 mod new_project;
+mod robust;
+use robust::RobustState;
 
 /// An action that throws away the current project, held back while the user decides what
 /// to do with unsaved changes.
@@ -128,6 +130,7 @@ pub struct TexForgeApp {
     autosaved: (u64, std::time::Instant),
     /// An autosave from a session that didn't close cleanly, waiting for the user's choice.
     recovery_offer: Option<PathBuf>,
+    robust: RobustState,
     /// Most recent first.
     recent: Vec<PathBuf>,
     fill: fill::FillUi,
@@ -162,6 +165,9 @@ impl TexForgeApp {
         let prefs: AppPrefs = cc.storage.and_then(|s| eframe::get_value::<AppPrefs>(s, PREFS_KEY)).unwrap_or_default().sanitized();
         let keymap: Shortcuts = cc.storage.and_then(|s| eframe::get_value(s, SHORTCUTS_KEY)).unwrap_or_default();
         let engine = Engine::new(rs.device.clone(), rs.queue.clone(), mesh, prefs.default_resolution);
+        let robust = RobustState::install(&rs.device);
+        // Last session's markers: an unclean exit or a panic makes the autosave worth offering.
+        let prev = eframe::storage_dir("TexForge").map(|d| texforge::robust::begin_session(&d)).unwrap_or_default();
         let mut style = (*cc.egui_ctx.global_style()).clone();
         style.spacing.slider_width = 150.0;
         cc.egui_ctx.set_global_style(style);
@@ -205,7 +211,10 @@ impl TexForgeApp {
             allow_close: false,
             window_title: String::new(),
             autosaved: (0, std::time::Instant::now()),
-            recovery_offer: recovery_dir().filter(|d| is_project_dir(d)),
+            recovery_offer: recovery_dir()
+                .filter(|d| is_project_dir(d))
+                .filter(|_| texforge::robust::should_offer_recovery(true, prev.unclean_exit, prev.panic_message.is_some())),
+            robust,
             recent: cc.storage.and_then(|s| eframe::get_value(s, RECENT_KEY)).unwrap_or_default(),
             fill: Default::default(),
             uv: Default::default(),
@@ -442,6 +451,7 @@ impl TexForgeApp {
     fn new_project(&mut self, source: MeshSource) -> bool {
         match source.load() {
             Ok(mesh) => {
+                self.autosave_before_risky();
                 self.status = format!("New project on '{}' ({} triangles)", mesh.name, mesh.triangle_count());
                 self.layer_edit = None;
                 self.engine.clear_all_layers();
@@ -529,7 +539,12 @@ impl TexForgeApp {
         if rev == self.autosaved.0 || self.autosaved.1.elapsed() < std::time::Duration::from_secs(60 * minutes as u64) {
             return;
         }
-        self.autosaved = (rev, std::time::Instant::now());
+        self.write_autosave();
+    }
+
+    /// Writes the autosave now (see `autosave` for when it runs).
+    fn write_autosave(&mut self) {
+        self.autosaved = (self.engine.revision, std::time::Instant::now());
         let Some(dir) = recovery_dir() else { return };
         if !self.is_dirty() {
             return;
@@ -643,6 +658,20 @@ impl TexForgeApp {
 
     fn set_resolution(&mut self, r: u32) {
         self.commit_layer_edit();
+        // A larger texture that exceeds the GPU memory budget needs confirmation first.
+        if r > self.engine.res {
+            let est = self.engine.gpu_memory_estimate_at(r);
+            if est > texforge::robust::DEFAULT_GPU_BUDGET {
+                self.robust.mem_confirm = Some((r, est));
+                return;
+            }
+        }
+        self.apply_resolution(r);
+    }
+
+    fn apply_resolution(&mut self, r: u32) {
+        self.commit_layer_edit();
+        self.autosave_before_risky();
         self.engine.set_resolution(r);
         self.status = format!("Texture resolution {r}×{r}");
     }
@@ -926,6 +955,8 @@ impl TexForgeApp {
             }
             self.view_menu(ui);
             ui.menu_button("Help", |ui| {
+                self.help_robust_items(ui);
+                ui.separator();
                 if ui.button(format!("Controls   {}", self.keymap.label(Action::Help))).clicked() {
                     self.show_help = true;
                     ui.close();
@@ -1632,6 +1663,9 @@ impl eframe::App for TexForgeApp {
     fn on_exit(&mut self) {
         // Closing normally: either everything was saved or the user chose to discard it.
         Self::clear_recovery();
+        if let Some(d) = eframe::storage_dir("TexForge") {
+            texforge::robust::end_session(&d);
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1668,6 +1702,12 @@ impl eframe::App for TexForgeApp {
             self.window_title = title;
         }
         self.apply_look(&ctx);
+        self.poll_gpu_errors();
+        if self.robust.lost_reason().is_some() {
+            // The GPU is gone: no more rendering or painting, only the notice.
+            self.device_lost_window(&ctx);
+            return;
+        }
         if self.confirm.is_none() && self.recovery_offer.is_none() && self.new_dialog.is_none() {
             self.shortcuts(&ctx);
         }
@@ -1688,7 +1728,8 @@ impl eframe::App for TexForgeApp {
                         ))
                         .small()
                         .weak(),
-                    );
+                    )
+                    .on_hover_text(format!("Estimated GPU memory: {}", robust::fmt_bytes(self.engine.gpu_memory_estimate())));
                 });
             });
         });
@@ -1708,6 +1749,7 @@ impl eframe::App for TexForgeApp {
         self.bake_tick(&ctx);
         self.confirm_window(&ctx);
         self.recovery_window(&ctx);
+        self.memory_window(&ctx);
         self.autosave();
         self.drop_overlay(&ctx);
         // A property edit ends when the mouse is up and no text field has focus, so one

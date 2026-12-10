@@ -114,14 +114,75 @@ impl Mesh {
     /// Loads OBJ, glTF, GLB or binary FBX. All sub-meshes are merged into one texture set.
     pub fn load(path: &Path) -> Result<Mesh> {
         let mut mesh = Self::load_raw(path)?;
+        mesh.validate()?;
         mesh.finalize();
         Ok(mesh)
+    }
+
+    /// Checks a freshly loaded mesh before the engine sees it. Non-finite positions are an
+    /// error. Triangles that reference a missing vertex, or are degenerate in their indices,
+    /// are dropped (with their material entries). A mesh left without triangles is an error.
+    pub(crate) fn validate(&mut self) -> Result<()> {
+        if self.vertices.len() > u32::MAX as usize {
+            bail!("mesh has too many vertices ({})", self.vertices.len());
+        }
+        if let Some(i) = self.vertices.iter().position(|v| v.pos.iter().any(|c| !c.is_finite())) {
+            bail!("mesh vertex {i} has a NaN or infinite position");
+        }
+        for v in &mut self.vertices {
+            if v.normal.iter().any(|c| !c.is_finite()) {
+                v.normal = [0.0, 1.0, 0.0];
+            }
+            if v.uv.iter().any(|c| !c.is_finite()) {
+                v.uv = [0.0, 0.0];
+            }
+            if v.tangent.iter().any(|c| !c.is_finite()) {
+                v.tangent = [1.0, 0.0, 0.0, 1.0];
+            }
+            if !v.curvature.is_finite() {
+                v.curvature = 0.5;
+            }
+        }
+        let n = self.vertices.len() as u32;
+        let tris = self.indices.len() / 3;
+        self.indices.truncate(tris * 3);
+        let keep: Vec<bool> = (0..tris)
+            .map(|t| {
+                let f = &self.indices[t * 3..t * 3 + 3];
+                f.iter().all(|&i| i < n) && f[0] != f[1] && f[1] != f[2] && f[0] != f[2]
+            })
+            .collect();
+        if keep.iter().any(|k| !k) {
+            let same_len = self.face_material.len() == tris;
+            let mut indices = Vec::with_capacity(self.indices.len());
+            let mut materials = Vec::new();
+            for (t, k) in keep.iter().enumerate() {
+                if *k {
+                    indices.extend_from_slice(&self.indices[t * 3..t * 3 + 3]);
+                    if same_len {
+                        materials.push(self.face_material[t]);
+                    }
+                }
+            }
+            self.indices = indices;
+            if same_len {
+                self.face_material = materials;
+            }
+        }
+        if self.indices.is_empty() {
+            bail!("mesh has no valid triangles");
+        }
+        if self.indices.len() / 3 > crate::robust::MAX_TRIANGLES {
+            bail!("mesh has too many triangles ({})", self.indices.len() / 3);
+        }
+        Ok(())
     }
 
     /// Loads like `load`, but normalizes with the given (center, scale) instead of the mesh's
     /// own bounds. Used for a high-poly mesh that must share the low-poly mesh's space.
     pub fn load_with_transform(path: &Path, center: Vec3, scale: f32) -> Result<Mesh> {
         let mut mesh = Self::load_raw(path)?;
+        mesh.validate()?;
         let scale = scale.max(1e-9);
         for v in &mut mesh.vertices {
             v.pos = ((Vec3::from(v.pos) - center) / scale).into();

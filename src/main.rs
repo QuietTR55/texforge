@@ -5,7 +5,8 @@ mod app;
 use eframe::egui;
 
 fn main() -> eframe::Result {
-    env_logger::init();
+    texforge::logging::init();
+    texforge::logging::install_panic_hook();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("TexForge")
