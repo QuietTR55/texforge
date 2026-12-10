@@ -18,6 +18,7 @@ pub mod fbx_ascii;
 pub mod idmap;
 pub mod hpbake;
 pub mod mesh;
+pub mod mesh_maps;
 pub mod mesh_topology;
 pub mod presets;
 pub mod project;

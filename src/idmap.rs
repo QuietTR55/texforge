@@ -24,10 +24,12 @@ pub enum IdSource {
     Materials,
     /// A user-loaded ID image (for example baked in Blender or Marmoset).
     Image,
+    /// The high-poly bake: the color of the high-poly material under each texel.
+    HighPoly,
 }
 
 impl IdSource {
-    pub const ALL: [IdSource; 5] = [IdSource::None, IdSource::MeshParts, IdSource::UvIslands, IdSource::Materials, IdSource::Image];
+    pub const ALL: [IdSource; 6] = [IdSource::None, IdSource::MeshParts, IdSource::UvIslands, IdSource::Materials, IdSource::Image, IdSource::HighPoly];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -36,6 +38,7 @@ impl IdSource {
             IdSource::UvIslands => "UV islands",
             IdSource::Materials => "Materials (from file)",
             IdSource::Image => "Image (loaded)",
+            IdSource::HighPoly => "High poly (baked)",
         }
     }
 }
@@ -71,7 +74,7 @@ pub fn id_color(i: u32) -> [u8; 3] {
 pub fn face_ids(mesh: &Mesh, src: IdSource) -> Option<Vec<u32>> {
     let faces = mesh.triangle_count();
     match src {
-        IdSource::None | IdSource::Image => None,
+        IdSource::None | IdSource::Image | IdSource::HighPoly => None,
         IdSource::MeshParts => Some(mesh.element_ids().to_vec()).filter(|v| v.len() == faces),
         IdSource::UvIslands => Some(mesh.uv_island_ids().to_vec()).filter(|v| v.len() == faces),
         IdSource::Materials => Some(

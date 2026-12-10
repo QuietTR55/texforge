@@ -452,7 +452,13 @@ impl Engine {
 
     /// Starts a bake that `step_bake` advances. Replaces a running one.
     pub fn start_bake(&mut self, settings: BakeSettings, auto: bool) {
-        let settings = settings.sanitized();
+        let mut settings = settings.sanitized();
+        // AO from the high poly is kept by automatic bakes; a manual bake replaces it.
+        if auto && self.hp.ao_from_hp {
+            settings.ao = false;
+        } else if settings.ao {
+            self.hp.ao_from_hp = false;
+        }
         if !settings.ao && !settings.thickness {
             return;
         }

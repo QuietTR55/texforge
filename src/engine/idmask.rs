@@ -15,7 +15,7 @@ const FMT_ID: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub struct IdState {
     pub source: IdSource,
     /// The loaded ID image (width, height, RGBA8), kept for `IdSource::Image`.
-    image: Option<(u32, u32, Vec<u8>)>,
+    pub(super) image: Option<(u32, u32, Vec<u8>)>,
     /// CPU copy of the map at the current resolution.
     cpu: Vec<[u8; 4]>,
     /// The GPU map, `res`×`res`. Alpha 0 = no id.
@@ -85,7 +85,7 @@ impl Engine {
         let n = self.res;
         let blank = || vec![[0u8; 4]; (n * n) as usize];
         let px = match self.ids.source {
-            IdSource::Image => match &self.ids.image {
+            IdSource::Image | IdSource::HighPoly => match &self.ids.image {
                 Some((w, h, raw)) => idmap::resample_nearest(raw, *w, *h, n),
                 None => blank(),
             },
@@ -123,7 +123,7 @@ const ID_IMAGE_FILE: &str = "bake_id.png";
 pub fn save_id_map(dir: &Path, engine: &Engine) -> Result<()> {
     std::fs::write(dir.join(ID_FILE), serde_json::to_string_pretty(&engine.id_source())?)?;
     match engine.id_image() {
-        Some((w, h, px)) if engine.id_source() == IdSource::Image => {
+        Some((w, h, px)) if matches!(engine.id_source(), IdSource::Image | IdSource::HighPoly) => {
             image::RgbaImage::from_raw(w, h, px.to_vec()).context("ID image size")?.save(dir.join(ID_IMAGE_FILE))?
         }
         _ => {
@@ -140,7 +140,7 @@ pub fn load_id_map(dir: &Path) -> IdData {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    let image = (source == IdSource::Image)
+    let image = matches!(source, IdSource::Image | IdSource::HighPoly)
         .then(|| image::open(dir.join(ID_IMAGE_FILE)).ok())
         .flatten()
         .map(|img| {

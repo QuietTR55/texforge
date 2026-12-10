@@ -64,7 +64,7 @@ fn decode(c: [f32; 3]) -> Vec3 {
 
 fn dome_settings() -> HpBakeSettings {
     // The dome is 0.3 high, so the ray needs room in front of and behind the flat low surface.
-    HpBakeSettings { front: 0.5, rear: 0.5, smooth_low_normals: true }
+    HpBakeSettings { front: 0.5, rear: 0.5, smooth_low_normals: true, ..Default::default() }
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn baked_normal_changes_the_exported_normal_map() {
 #[test]
 fn project_round_trip_keeps_the_baked_normal() {
     let Some(mut engine) = flat_engine(128) else { return };
-    engine.hp.settings = HpBakeSettings { front: 0.3, rear: 0.2, smooth_low_normals: false };
+    engine.hp.settings = HpBakeSettings { front: 0.3, rear: 0.2, smooth_low_normals: false, ..Default::default() };
     assert!(engine.hp_bake_blocking(&grid(64, dome)));
     let saved = engine.read_baked_normal().unwrap();
 
