@@ -34,6 +34,9 @@ mod fill;
 
 const SHADER_COMMON: &str = include_str!("shaders/common.wgsl");
 
+mod uvview;
+pub use uvview::{UvMode, UvView, UvViewOptions};
+
 // --------------------------------------------------------------------------------------------
 // Uniforms
 
@@ -338,6 +341,8 @@ pub struct Engine {
     fill: fill::FillState,
     /// Stencil and clone state (`engine/brush.rs`).
     ext: brush::BrushExt,
+    /// The 2D texture view and painting in UV space (`engine/uvview.rs`).
+    uv: uvview::UvState,
 }
 
 // --------------------------------------------------------------------------------------------
@@ -748,6 +753,7 @@ impl Engine {
         let rt = Self::create_res_targets(&device, res);
         let mat_mips = [mip_views(&rt.4), mip_views(&rt.5)];
 
+        let uv = uvview::UvState::new(&device);
         let mut engine = Engine {
             device,
             queue,
@@ -787,6 +793,7 @@ impl Engine {
             revision: 0,
             fill: Default::default(),
             ext: Default::default(),
+            uv,
         };
         engine.prepare_blit_pipelines();
         engine.bake();
@@ -1064,7 +1071,7 @@ impl Engine {
 
     pub fn begin_stroke(&mut self, id: LayerId, target: PaintTarget) -> bool {
         let Some(layer) = self.layers.get(&id) else { return false };
-        if self.paint_view.is_none() {
+        if self.paint_view.is_none() && !self.uv.stroke_uv {
             return false;
         }
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -1118,19 +1125,24 @@ impl Engine {
 
     /// Stamps dabs into the stroke mask and re-applies the stroke onto the layer.
     pub fn stroke_dabs(&mut self, dabs: &[Dab], brush: &Brush, tool: Tool) {
-        if tool == Tool::Clone && !self.prepare_clone() {
+        // Clone maps through the 3D camera, so it is a no-op in the 2D view.
+        if tool == Tool::Clone && (self.uv.stroke_uv || !self.prepare_clone()) {
             return;
         }
-        let (Some(snap), Some(view)) = (&self.stroke, self.paint_view) else { return };
+        let uv_mode = self.uv.stroke_uv;
+        let (Some(snap), Some(view)) = (&self.stroke, if uv_mode { self.uv.paint_view } else { self.paint_view }) else { return };
         let Some(layer) = self.layers.get(&snap.layer) else { return };
-        let Some(vp_depth) = &self.vp_depth else { return };
+        // The 2D view paints without depth testing; the shader never reads this.
+        let Some(vp_depth) = (if uv_mode { Some(&self.uv.dummy_depth) } else { self.vp_depth.as_ref() }) else { return };
 
         for chunk in dabs.chunks(MAX_DABS) {
             let mut u = PaintUniform::zeroed();
             u.view_proj = view.view_proj.to_cols_array_2d();
             u.cam_pos = [view.eye.x, view.eye.y, view.eye.z, 1.0];
             u.viewport = [view.width as f32, view.height as f32, view.near, view.far];
-            u.params = [brush.hardness, brush.angle_fade, brush.symmetry_bits() as f32, 0.0];
+            // The 2D view has no symmetry (the planes are in object space).
+            let sym = if uv_mode { 0.0 } else { brush.symmetry_bits() as f32 };
+            u.params = [brush.hardness, brush.angle_fade, sym, uv_mode as u32 as f32];
             u.alpha = [self.has_brush_alpha as u32 as f32, self.brush_alpha.width as f32, 0.0, 0.0];
             u.stencil = self.stencil_uniform();
             for (i, d) in chunk.iter().enumerate() {
@@ -1207,6 +1219,7 @@ impl Engine {
     }
 
     pub fn end_stroke(&mut self) {
+        self.uv.stroke_uv = false;
         if let Some(s) = self.stroke.take() {
             self.push_undo(UndoEntry::Pixels(s));
         }

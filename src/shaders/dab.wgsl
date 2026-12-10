@@ -12,7 +12,7 @@ struct PaintUniform {
     view_proj: mat4x4<f32>,
     cam_pos: vec4<f32>,
     viewport: vec4<f32>,   // width, height, near, far
-    params: vec4<f32>,     // hardness, angle_fade, symmetry axes (bits), _
+    params: vec4<f32>,     // hardness, angle_fade, symmetry axes (bits), uv mode (1 = 2D view)
     alpha: vec4<f32>,      // brush alpha enabled, alpha size (texels), _, _
     dabs: array<vec4<f32>, 128>,  // x, y (pixels), radius (pixels), strength
     dabs2: array<vec4<f32>, 128>, // rotation (radians), _, _, _
@@ -30,6 +30,7 @@ struct DabOut {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) @interpolate(flat) dab: u32,
+    @location(3) uv: vec2<f32>,
 };
 
 @vertex
@@ -39,6 +40,7 @@ fn vs_dab(v: MeshIn, @builtin(instance_index) inst: u32) -> DabOut {
     o.world = v.pos;
     o.normal = v.normal;
     o.dab = min(inst, MAX_DABS - 1u);
+    o.uv = v.uv;
     return o;
 }
 
@@ -69,16 +71,23 @@ fn stencil_at(sp: vec2<f32>) -> f32 {
 }
 
 // Brush coverage of one surface point (0 when outside the brush, hidden or back-facing).
-fn coverage(world: vec3<f32>, normal: vec3<f32>, dab: vec4<f32>, angle: f32) -> f32 {
-    let clip = pu.view_proj * vec4<f32>(world, 1.0);
-    if (clip.w <= 0.0) {
-        return 0.0;
+fn coverage(world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dab: vec4<f32>, angle: f32) -> f32 {
+    // 2D view: the texel's "screen" position is its UV mapped through the 2D view
+    // (cam_pos = offset x, offset y, pixels per UV unit); no depth test, no facing.
+    let uv_mode = pu.params.w > 0.5;
+    var sp = uv * pu.cam_pos.z + pu.cam_pos.xy;
+    var ndc = vec3<f32>(0.0);
+    if (!uv_mode) {
+        let clip = pu.view_proj * vec4<f32>(world, 1.0);
+        if (clip.w <= 0.0) {
+            return 0.0;
+        }
+        ndc = clip.xyz / clip.w;
+        if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0) {
+            return 0.0;
+        }
+        sp = vec2<f32>((ndc.x * 0.5 + 0.5) * pu.viewport.x, (0.5 - ndc.y * 0.5) * pu.viewport.y);
     }
-    let ndc = clip.xyz / clip.w;
-    if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0) {
-        return 0.0;
-    }
-    let sp = vec2<f32>((ndc.x * 0.5 + 0.5) * pu.viewport.x, (0.5 - ndc.y * 0.5) * pu.viewport.y);
     let radius = max(dab.z, 0.5);
     let dist = distance(sp, dab.xy) / radius;
     let use_alpha = pu.alpha.x > 0.5;
@@ -102,6 +111,8 @@ fn coverage(world: vec3<f32>, normal: vec3<f32>, dab: vec4<f32>, angle: f32) -> 
     } else if (dist >= 1.0) {
         return 0.0;
     }
+    var fade = 1.0;
+    if (!uv_mode) {
     // Visibility: compare with what the camera actually sees.
     let max_px = vec2<i32>(pu.viewport.xy) - vec2<i32>(1, 1);
     let px = clamp(vec2<i32>(sp), vec2<i32>(0, 0), max_px);
@@ -116,13 +127,16 @@ fn coverage(world: vec3<f32>, normal: vec3<f32>, dab: vec4<f32>, angle: f32) -> 
     if (facing <= 0.0) {
         return 0.0;
     }
-    let fade = smoothstep(0.0, max(pu.params.y, 0.001), facing);
+    fade = smoothstep(0.0, max(pu.params.y, 0.001), facing);
+    }
     let h = clamp(pu.params.x, 0.0, 0.999);
     var falloff = 1.0 - smoothstep(h, 1.0, dist);
     if (use_alpha) {
         falloff = shape;
     }
-    return clamp(falloff * dab.w * fade * stencil_at(sp), 0.0, 1.0);
+    // The stencil lives in 3D-viewport screen space, so it does not apply in the 2D view.
+    let stencil = select(stencil_at(sp), 1.0, uv_mode);
+    return clamp(falloff * dab.w * fade * stencil, 0.0, 1.0);
 }
 
 @fragment
@@ -143,7 +157,7 @@ fn fs_dab(i: DabOut) -> @location(0) vec4<f32> {
             select(1.0, -1.0, (m & 2u) != 0u),
             select(1.0, -1.0, (m & 4u) != 0u),
         );
-        a = max(a, coverage(i.world * s, i.normal * s, dab, angle));
+        a = max(a, coverage(i.world * s, i.normal * s, i.uv, dab, angle));
     }
     if (a <= 0.0) {
         discard;
