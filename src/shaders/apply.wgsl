@@ -13,23 +13,6 @@ struct BrushUniform {
 @group(0) @binding(3) var base_b: texture_2d<f32>;
 @group(0) @binding(4) var base_h: texture_2d<f32>;
 
-// Straight-alpha "over": returns (value, alpha).
-fn over_scalar(v: f32, s: f32, bv: f32, ba: f32) -> vec2<f32> {
-    let oa = s + ba * (1.0 - s);
-    if (oa <= 1e-5) {
-        return vec2<f32>(v, 0.0);
-    }
-    return vec2<f32>((v * s + bv * ba * (1.0 - s)) / oa, oa);
-}
-
-fn over_color(c: vec3<f32>, s: f32, bc: vec3<f32>, ba: f32) -> vec4<f32> {
-    let oa = s + ba * (1.0 - s);
-    if (oa <= 1e-5) {
-        return vec4<f32>(c, 0.0);
-    }
-    return vec4<f32>((c * s + bc * ba * (1.0 - s)) / oa, oa);
-}
-
 struct ContentOut {
     @location(0) a: vec4<f32>,
     @location(1) b: vec4<f32>,

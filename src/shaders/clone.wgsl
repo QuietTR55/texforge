@@ -1,0 +1,104 @@
+// Clone tool (screen-space source offset).
+//
+// 1. vs_uvmap/fs_uvmap: renders the visible surface into a viewport-sized map holding the
+//    UV coordinate of whatever the camera sees at each screen pixel (z = 1 where covered).
+// 2. fs_clone: like fs_apply_content, but the paint is not a color: for every texel under
+//    the stroke mask it projects the texel's position to the screen, shifts it by the clone
+//    offset, looks up the UV there and copies the layer's *pre-stroke* pixels from that UV.
+
+struct CloneUniform {
+    view_proj: mat4x4<f32>,
+    viewport: vec4<f32>,   // width, height, offset x, offset y (pixels)
+    params: vec4<f32>,     // stroke opacity, _, _, _
+    channels: vec4<f32>,   // enabled: color, roughness, metallic, height
+};
+
+@group(0) @binding(0) var<uniform> cu: CloneUniform;
+
+struct UvOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_uvmap(v: MeshIn) -> UvOut {
+    var o: UvOut;
+    o.clip = cu.view_proj * vec4<f32>(v.pos, 1.0);
+    o.uv = v.uv;
+    return o;
+}
+
+@fragment
+fn fs_uvmap(i: UvOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(i.uv, 1.0, 1.0);
+}
+
+@group(0) @binding(1) var stroke: texture_2d<f32>;
+@group(0) @binding(2) var base_a: texture_2d<f32>;
+@group(0) @binding(3) var base_b: texture_2d<f32>;
+@group(0) @binding(4) var base_h: texture_2d<f32>;
+@group(0) @binding(5) var bake_pos: texture_2d<f32>;
+@group(0) @binding(6) var uvmap: texture_2d<f32>;
+@group(0) @binding(7) var samp: sampler;
+
+struct CloneOut {
+    @location(0) a: vec4<f32>,
+    @location(1) b: vec4<f32>,
+    @location(2) h: vec4<f32>,
+};
+
+@fragment
+fn fs_clone(@builtin(position) frag: vec4<f32>) -> CloneOut {
+    let p = vec2<i32>(frag.xy);
+    let A = textureLoad(base_a, p, 0);
+    let B = textureLoad(base_b, p, 0);
+    let H = textureLoad(base_h, p, 0);
+    var o: CloneOut;
+    o.a = A;
+    o.b = B;
+    o.h = vec4<f32>(H.rg, 0.0, 1.0);
+
+    let cov = clamp(textureLoad(stroke, p, 0).r * cu.params.x, 0.0, 1.0);
+    if (cov <= 0.0) {
+        return o;
+    }
+    let bp = textureLoad(bake_pos, p, 0);
+    if (bp.w < 0.5) {
+        return o;
+    }
+    let clip = cu.view_proj * vec4<f32>(bp.xyz, 1.0);
+    if (clip.w <= 0.0) {
+        return o;
+    }
+    let ndc = clip.xyz / clip.w;
+    let sp = vec2<f32>((ndc.x * 0.5 + 0.5) * cu.viewport.x, (0.5 - ndc.y * 0.5) * cu.viewport.y) + cu.viewport.zw;
+    if (sp.x < 0.0 || sp.y < 0.0 || sp.x >= cu.viewport.x || sp.y >= cu.viewport.y) {
+        return o;
+    }
+    let m = textureLoad(uvmap, vec2<i32>(sp), 0);
+    if (m.z < 0.5) {
+        return o;
+    }
+    let SA = textureSampleLevel(base_a, samp, m.xy, 0.0);
+    let SB = textureSampleLevel(base_b, samp, m.xy, 0.0);
+    let SH = textureSampleLevel(base_h, samp, m.xy, 0.0);
+    if (cu.channels.x > 0.5) {
+        o.a = over_color(SA.rgb, cov * SA.a, A.rgb, A.a);
+    }
+    if (cu.channels.y > 0.5) {
+        let r = over_scalar(SB.x, cov * SB.z, B.x, B.z);
+        o.b.x = r.x;
+        o.b.z = r.y;
+    }
+    if (cu.channels.z > 0.5) {
+        let r = over_scalar(SB.y, cov * SB.w, B.y, B.w);
+        o.b.y = r.x;
+        o.b.w = r.y;
+    }
+    if (cu.channels.w > 0.5) {
+        let r = over_scalar(SH.x, cov * SH.y, H.x, H.y);
+        o.h.x = r.x;
+        o.h.y = r.y;
+    }
+    return o;
+}
