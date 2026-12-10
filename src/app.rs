@@ -13,6 +13,7 @@ use texforge::wgpu;
 
 mod fill;
 mod uvview;
+mod materials;
 
 const RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
 
@@ -122,6 +123,8 @@ pub struct TexForgeApp {
     fill: fill::FillUi,
     /// The 2D texture view and the view layout.
     uv: uvview::UvPanel,
+    /// Material browser window and its state.
+    materials: materials::MaterialsUi,
 }
 
 impl TexForgeApp {
@@ -177,6 +180,7 @@ impl TexForgeApp {
             recent: cc.storage.and_then(|s| eframe::get_value(s, RECENT_KEY)).unwrap_or_default(),
             fill: Default::default(),
             uv: Default::default(),
+            materials: Default::default(),
         };
         if let Some(mb) = cc.storage.and_then(|s| eframe::get_value::<u64>(s, UNDO_BUDGET_KEY)) {
             app.engine.undo_budget = mb << 20;
@@ -535,6 +539,9 @@ impl TexForgeApp {
             Ok(p) => {
                 self.layer_edit = None;
                 self.engine.clear_all_layers();
+                for e in p.install_images(&mut self.engine) {
+                    log::warn!("project image: {e}");
+                }
                 self.engine.set_resolution(p.resolution);
                 self.engine.set_mesh(p.mesh);
                 for l in &p.doc.layers {
@@ -845,6 +852,9 @@ impl TexForgeApp {
                     }
                 }
             });
+            if ui.button("Materials").on_hover_text("Material presets and smart materials").clicked() {
+                self.materials.open = !self.materials.open;
+            }
             ui.menu_button("Help", |ui| {
                 if ui.button("Controls   F1").clicked() {
                     self.show_help = true;
@@ -1174,6 +1184,7 @@ impl TexForgeApp {
                         ui.separator();
                         ui.label("Fill");
                         Self::material_editor(ui, &mut layer.fill, "fill_mat");
+                        Self::fill_sources_editor(ui, &mut self.engine, &mut self.status, layer);
                     }
                     ui.separator();
                     ui.label("Mask generator");
@@ -1616,6 +1627,7 @@ impl eframe::App for TexForgeApp {
         self.view_panels(ui);
         self.help_window(&ctx);
         self.export_window(&ctx);
+        self.materials_window(&ctx);
         self.confirm_window(&ctx);
         self.recovery_window(&ctx);
         self.autosave();

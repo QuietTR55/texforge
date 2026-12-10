@@ -1,6 +1,6 @@
 //! Project files: a folder with `project.json`, the mesh and one PNG per layer texture.
 
-use crate::document::{Document, Layer, LayerId};
+use crate::document::{Document, ImageId, Layer, LayerId};
 use crate::engine::{Engine, LayerPixels};
 use crate::mesh::Mesh;
 use anyhow::{bail, Context, Result};
@@ -44,6 +44,24 @@ struct ProjectFile {
     mesh: MeshSource,
     layers: Vec<Layer>,
     next_id: LayerId,
+    /// Images used by fill layers, copied into the project folder. Older files have none.
+    #[serde(default)]
+    images: Vec<ProjectImage>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProjectImage {
+    id: ImageId,
+    name: String,
+    /// Path relative to the project folder.
+    file: String,
+}
+
+/// An image file read from a project, to register with `LoadedProject::install_images`.
+pub struct LoadedImage {
+    pub id: ImageId,
+    pub name: String,
+    pub bytes: Vec<u8>,
 }
 
 pub struct LoadedProject {
@@ -52,6 +70,22 @@ pub struct LoadedProject {
     pub resolution: u32,
     pub doc: Document,
     pub pixels: HashMap<LayerId, LayerPixels>,
+    pub images: Vec<LoadedImage>,
+}
+
+impl LoadedProject {
+    /// Registers the project's images with the engine. Call after `Engine::clear_all_layers`
+    /// and before the first composite. Images that fail to decode are skipped (their fills
+    /// fall back to the constant material) and reported in the returned list.
+    pub fn install_images(&self, engine: &mut Engine) -> Vec<String> {
+        let mut errors = Vec::new();
+        for img in &self.images {
+            if let Err(e) = engine.register_image(img.id, &img.name, img.bytes.clone()) {
+                errors.push(format!("{e:#}"));
+            }
+        }
+        errors
+    }
 }
 
 pub fn save_project(dir: &Path, engine: &Engine, doc: &Document, mesh: &MeshSource) -> Result<()> {
@@ -87,7 +121,32 @@ pub fn save_project(dir: &Path, engine: &Engine, doc: &Document, mesh: &MeshSour
         }
         GrayImage::from_raw(n, n, px.mask).context("mask")?.save(base.with_extension("mask.png"))?;
     }
-    let pf = ProjectFile { version: PROJECT_VERSION, resolution: n, mesh, layers: doc.layers.clone(), next_id: doc.next_id };
+    // Images used by fill layers are copied in, so the project is self-contained.
+    let mut used: Vec<ImageId> = doc.layers.iter().flat_map(|l| l.sources.image_ids()).collect();
+    used.sort_unstable();
+    used.dedup();
+    let mut images = Vec::new();
+    for id in used {
+        let Some(img) = engine.image(id) else { continue };
+        let ext = Path::new(&img.name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "tga"))
+            .unwrap_or_else(|| "png".into());
+        let file = format!("images/image_{id}.{ext}");
+        std::fs::create_dir_all(dir.join("images"))?;
+        std::fs::write(dir.join(&file), &img.bytes).with_context(|| format!("writing {file}"))?;
+        images.push(ProjectImage { id, name: img.name.clone(), file });
+    }
+    let pf = ProjectFile {
+        version: PROJECT_VERSION,
+        resolution: n,
+        mesh,
+        layers: doc.layers.clone(),
+        next_id: doc.next_id,
+        images,
+    };
     std::fs::write(dir.join("project.json"), serde_json::to_string_pretty(&pf)?)?;
     Ok(())
 }
@@ -128,12 +187,24 @@ pub fn load_project(dir: &Path) -> Result<LoadedProject> {
         }
         pixels.insert(layer.id, px);
     }
+    let mut images = Vec::new();
+    for img in &pf.images {
+        let rel = Path::new(&img.file);
+        if !rel.is_relative() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            log::warn!("ignoring project image with unsafe path {}", img.file);
+            continue;
+        }
+        match std::fs::read(dir.join(&img.file)) {
+            Ok(bytes) => images.push(LoadedImage { id: img.id, name: img.name.clone(), bytes }),
+            Err(e) => log::warn!("project image {} is missing: {e}", img.file),
+        }
+    }
     let doc = Document {
         selected: pf.layers.last().map(|l| l.id),
         layers: pf.layers,
         next_id: pf.next_id,
     };
-    Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels })
+    Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels, images })
 }
 
 /// Which channel an imported image fills.

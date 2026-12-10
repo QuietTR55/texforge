@@ -1,0 +1,342 @@
+//! Material browser (presets, smart materials) and the image / procedural source editor of
+//! fill layers.
+
+use super::*;
+use texforge::smart_material::{self, LibraryEntry, Scope, SmartMaterial};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeChoice {
+    Selected,
+    Below,
+    AllEffects,
+}
+
+pub struct MaterialsUi {
+    pub open: bool,
+    builtin: Vec<SmartMaterial>,
+    library: Vec<LibraryEntry>,
+    library_loaded: bool,
+    save_name: String,
+    scope: ScopeChoice,
+    below: usize,
+}
+
+impl Default for MaterialsUi {
+    fn default() -> Self {
+        MaterialsUi {
+            open: false,
+            builtin: smart_material::builtin(),
+            library: Vec::new(),
+            library_loaded: false,
+            save_name: String::new(),
+            scope: ScopeChoice::Selected,
+            below: 2,
+        }
+    }
+}
+
+enum Action {
+    Preset(usize),
+    Builtin(usize),
+    File(PathBuf),
+    Delete(PathBuf),
+    Import,
+    Save,
+    Refresh,
+}
+
+fn color32(c: [f32; 3]) -> Color32 {
+    Color32::from_rgb((c[0].clamp(0.0, 1.0) * 255.0) as u8, (c[1].clamp(0.0, 1.0) * 255.0) as u8, (c[2].clamp(0.0, 1.0) * 255.0) as u8)
+}
+
+/// A button with a color swatch in front of its label.
+fn swatch_button(ui: &mut egui::Ui, color: [f32; 3], label: &str) -> egui::Response {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+        ui.painter().rect_filled(rect, 3.0, color32(color));
+        ui.button(label)
+    })
+    .inner
+}
+
+impl TexForgeApp {
+    /// Applies a smart material as one undo step.
+    fn apply_smart_material(&mut self, sm: &SmartMaterial) {
+        self.commit_layer_edit();
+        match sm.apply(&mut self.engine, &mut self.doc) {
+            Ok(ids) => self.status = format!("Applied '{}' ({} layers)", sm.name, ids.len()),
+            Err(e) => self.status = format!("Could not apply '{}': {e:#}", sm.name),
+        }
+    }
+
+    /// Adds a fill layer with a material preset's values.
+    fn add_preset_layer(&mut self, preset: &MaterialPreset) {
+        let (before, sel) = self.layers_before();
+        let mut layer = self.doc.new_layer(LayerKind::Fill);
+        layer.name = preset.name.to_string();
+        layer.fill =
+            Material { color: preset.color, roughness: preset.roughness, metallic: preset.metallic, height: 0.5, enabled: [true, true, true, false] };
+        self.engine.add_layer(&layer);
+        let idx = self.doc.selected.and_then(|id| self.doc.index_of(id)).map(|i| i + 1).unwrap_or(self.doc.layers.len());
+        self.doc.selected = Some(layer.id);
+        self.doc.layers.insert(idx, layer);
+        self.engine.record_layers(&self.doc, before, sel);
+        self.status = format!("Added fill layer '{}'", preset.name);
+    }
+
+    fn save_smart_material(&mut self) {
+        self.commit_layer_edit();
+        let scope = match self.materials.scope {
+            ScopeChoice::Selected => Scope::Selected,
+            ScopeChoice::Below => Scope::SelectedAndBelow(self.materials.below),
+            ScopeChoice::AllEffects => Scope::AllEffects,
+        };
+        let layers = smart_material::pick_layers(&self.doc, scope);
+        let name = if self.materials.save_name.trim().is_empty() { "My material".to_string() } else { self.materials.save_name.clone() };
+        let result = SmartMaterial::from_layers(&self.engine, &name, &layers).and_then(|sm| {
+            let skipped = layers.len() - sm.layers.len();
+            smart_material::save_to_library(&sm).map(|p| (sm, p, skipped))
+        });
+        match result {
+            Ok((sm, path, skipped)) => {
+                self.status = format!(
+                    "Saved '{}' ({} layers{}) to {}",
+                    sm.name,
+                    sm.layers.len(),
+                    if skipped > 0 { format!(", {skipped} paint layer(s) left out") } else { String::new() },
+                    path.display()
+                );
+                self.materials.library_loaded = false;
+            }
+            Err(e) => self.status = format!("Could not save smart material: {e:#}"),
+        }
+    }
+
+    pub(super) fn materials_window(&mut self, ctx: &egui::Context) {
+        if !self.materials.open {
+            return;
+        }
+        if !self.materials.library_loaded {
+            self.materials.library = smart_material::list_library();
+            self.materials.library_loaded = true;
+        }
+        let mut open = true;
+        let mut action = None;
+        egui::Window::new("Materials").open(&mut open).default_width(340.0).show(ctx, |ui| {
+            egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                ui.strong("Material presets");
+                ui.label(RichText::new("Click to add a fill layer.").small().weak());
+                ui.horizontal_wrapped(|ui| {
+                    for (i, p) in PRESETS.iter().enumerate() {
+                        if swatch_button(ui, p.color, p.name).clicked() {
+                            action = Some(Action::Preset(i));
+                        }
+                    }
+                });
+                ui.separator();
+                ui.strong("Smart materials");
+                ui.label(RichText::new("Click to add their layers above the selected layer (one undo step).").small().weak());
+                for (i, sm) in self.materials.builtin.iter().enumerate() {
+                    if swatch_button(ui, sm.swatch, &sm.name).on_hover_text(&sm.description).clicked() {
+                        action = Some(Action::Builtin(i));
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.strong("My smart materials");
+                    if ui.small_button("Refresh").clicked() {
+                        action = Some(Action::Refresh);
+                    }
+                    if ui.small_button("Open file…").on_hover_text("Apply a .tfmat file from anywhere").clicked() {
+                        action = Some(Action::Import);
+                    }
+                });
+                if let Some(dir) = smart_material::library_dir() {
+                    ui.label(RichText::new(dir.display().to_string()).small().weak());
+                }
+                if self.materials.library.is_empty() {
+                    ui.label(RichText::new("None saved yet.").weak());
+                }
+                for e in &self.materials.library {
+                    ui.horizontal(|ui| {
+                        if swatch_button(ui, e.swatch, &e.name).on_hover_text(e.path.display().to_string()).clicked() {
+                            action = Some(Action::File(e.path.clone()));
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            action = Some(Action::Delete(e.path.clone()));
+                        }
+                    });
+                }
+                ui.separator();
+                ui.strong("Save as smart material");
+                ui.label(
+                    RichText::new("Keeps fill and adjustment layers with their generators and images. Paint layers and hand-painted masks are not saved.")
+                        .small()
+                        .weak(),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.text_edit_singleline(&mut self.materials.save_name);
+                });
+                ui.radio_value(&mut self.materials.scope, ScopeChoice::Selected, "Selected layer");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.materials.scope, ScopeChoice::Below, "Selected + layers below:");
+                    ui.add(egui::DragValue::new(&mut self.materials.below).range(1..=32));
+                });
+                ui.radio_value(&mut self.materials.scope, ScopeChoice::AllEffects, "All fill and adjustment layers");
+                if ui.button("Save to library").clicked() {
+                    action = Some(Action::Save);
+                }
+            });
+        });
+        self.materials.open = open;
+        match action {
+            Some(Action::Preset(i)) => self.add_preset_layer(&PRESETS[i]),
+            Some(Action::Builtin(i)) => {
+                let sm = self.materials.builtin[i].clone();
+                self.apply_smart_material(&sm);
+            }
+            Some(Action::File(p)) => match SmartMaterial::load(&p) {
+                Ok(sm) => self.apply_smart_material(&sm),
+                Err(e) => self.status = format!("{e:#}"),
+            },
+            Some(Action::Delete(p)) => {
+                if let Err(e) = std::fs::remove_file(&p) {
+                    self.status = format!("Could not delete {}: {e}", p.display());
+                }
+                self.materials.library_loaded = false;
+            }
+            Some(Action::Import) => {
+                if let Some(p) = rfd::FileDialog::new().add_filter("Smart material", &[smart_material::EXTENSION]).pick_file() {
+                    match SmartMaterial::load(&p) {
+                        Ok(sm) => self.apply_smart_material(&sm),
+                        Err(e) => self.status = format!("{e:#}"),
+                    }
+                }
+            }
+            Some(Action::Save) => self.save_smart_material(),
+            Some(Action::Refresh) => self.materials.library_loaded = false,
+            None => {}
+        }
+    }
+
+    /// Editor for where a fill layer's channels come from (constants, images, patterns) and
+    /// how images are projected.
+    pub(super) fn fill_sources_editor(ui: &mut egui::Ui, engine: &mut Engine, status: &mut String, layer: &mut Layer) {
+        let images = engine.images();
+        let enabled = layer.fill.enabled;
+        let s = &mut layer.sources;
+        ui.collapsing("Images & patterns", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Projection");
+                egui::ComboBox::from_id_salt("src_proj").selected_text(s.projection.label()).show_ui(ui, |ui| {
+                    for p in Projection::ALL {
+                        ui.selectable_value(&mut s.projection, p, p.label());
+                    }
+                });
+            });
+            egui::Grid::new("src_proj_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                if s.projection == Projection::Uv {
+                    ui.label("Tiling");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut s.tiling[0]).speed(0.05).range(0.01..=64.0));
+                        ui.add(egui::DragValue::new(&mut s.tiling[1]).speed(0.05).range(0.01..=64.0));
+                    });
+                    ui.end_row();
+                } else {
+                    ui.label("Scale");
+                    ui.add(egui::Slider::new(&mut s.triplanar_scale, 0.1..=16.0).logarithmic(true));
+                    ui.end_row();
+                    ui.label("Blend sharpness");
+                    ui.add(egui::Slider::new(&mut s.sharpness, 1.0..=16.0));
+                    ui.end_row();
+                }
+                ui.label("Offset");
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut s.offset[0]).speed(0.01));
+                    ui.add(egui::DragValue::new(&mut s.offset[1]).speed(0.01));
+                });
+                ui.end_row();
+                ui.label("Rotation");
+                ui.add(egui::Slider::new(&mut s.rotation, -180.0..=180.0).suffix("°"));
+                ui.end_row();
+            });
+            for (c, name) in ["Color", "Roughness", "Metallic", "Height"].into_iter().enumerate() {
+                ui.separator();
+                let ch = &mut s.channels[c];
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).strong());
+                    egui::ComboBox::from_id_salt(("src_kind", c)).selected_text(ch.kind.label()).show_ui(ui, |ui| {
+                        for k in SourceKind::ALL {
+                            ui.selectable_value(&mut ch.kind, k, k.label());
+                        }
+                    });
+                    if ch.kind != SourceKind::Constant && !enabled[c] {
+                        ui.label(RichText::new("(channel is off)").small().weak());
+                    }
+                });
+                match ch.kind {
+                    SourceKind::Constant => {}
+                    SourceKind::Image => {
+                        ui.horizontal(|ui| {
+                            let current = ch
+                                .image
+                                .and_then(|id| images.iter().find(|i| i.0 == id))
+                                .map(|i| i.1.clone())
+                                .unwrap_or_else(|| "None".into());
+                            egui::ComboBox::from_id_salt(("src_img", c)).selected_text(current).width(150.0).show_ui(ui, |ui| {
+                                for (id, name, w, h) in &images {
+                                    ui.selectable_value(&mut ch.image, Some(*id), format!("{name} ({w}×{h})"));
+                                }
+                            });
+                            if ui.button("Load…").clicked() {
+                                if let Some(p) = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg", "tga"]).pick_file() {
+                                    match engine.import_image_file(&p) {
+                                        Ok(id) => ch.image = Some(id),
+                                        Err(e) => *status = format!("Could not load image: {e:#}"),
+                                    }
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut ch.invert, "Invert");
+                            if c > 0 {
+                                ui.label("Contrast");
+                                ui.add(egui::Slider::new(&mut ch.contrast, 0.1..=4.0).logarithmic(true));
+                            }
+                        });
+                        if c == 0 {
+                            ui.label(RichText::new("Colors are used as stored (sRGB).").small().weak());
+                        }
+                    }
+                    SourceKind::Procedural => {
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt(("src_pat", c)).selected_text(ch.procedural.label()).show_ui(ui, |ui| {
+                                for k in ProceduralKind::ALL {
+                                    ui.selectable_value(&mut ch.procedural, k, k.label());
+                                }
+                            });
+                            ui.checkbox(&mut ch.invert, "Invert");
+                        });
+                        egui::Grid::new(("src_pat_grid", c)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                            ui.label("Scale");
+                            ui.add(egui::Slider::new(&mut ch.scale, 0.5..=200.0).logarithmic(true));
+                            ui.end_row();
+                            if c > 0 {
+                                ui.label("Contrast");
+                                ui.add(egui::Slider::new(&mut ch.contrast, 0.1..=4.0).logarithmic(true));
+                                ui.end_row();
+                            }
+                        });
+                        if c == 0 {
+                            ui.label(RichText::new("The pattern darkens the fill color.").small().weak());
+                        }
+                        if s.projection == Projection::Uv {
+                            ui.label(RichText::new("Patterns in UV mode show seams; Triplanar is seamless.").small().weak());
+                        }
+                    }
+                }
+            }
+        });
+    }
+}

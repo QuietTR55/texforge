@@ -1,0 +1,387 @@
+//! Smart materials: a reusable stack of fill and adjustment layers (with their generators,
+//! adjustments and images), stored as a `.tfmat` file and applied to any project.
+//!
+//! A `.tfmat` file is JSON. It holds mask-only layers (fill and adjustment); **paint layers
+//! are left out** because their pixels belong to one mesh's UV layout, and **layer masks are
+//! not saved** (applied layers start with white masks and shape themselves through their
+//! generators). Images used by fill layers are embedded (base64 of the original file) so the
+//! file is self-contained.
+
+use crate::document::{
+    ChannelSource, Document, GeneratorParams, ImageId, Layer, LayerId, LayerKind, MaskGenerator, Material, ProceduralKind,
+    SourceKind,
+};
+use crate::engine::Engine;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+pub const EXTENSION: &str = "tfmat";
+pub const SMART_MATERIAL_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SmartImage {
+    /// Id the layers' sources refer to (only meaningful inside this file).
+    pub id: ImageId,
+    pub name: String,
+    /// The image file, base64 encoded.
+    pub data: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SmartMaterial {
+    pub version: u32,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// sRGB color shown in the browser.
+    #[serde(default)]
+    pub swatch: [f32; 3],
+    /// Bottom to top. Only fill and adjustment layers.
+    pub layers: Vec<Layer>,
+    #[serde(default)]
+    pub images: Vec<SmartImage>,
+}
+
+/// Which layers of the document a new smart material is built from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Only the selected layer.
+    Selected,
+    /// The selected layer and this many layers below it.
+    SelectedAndBelow(usize),
+    /// Every fill and adjustment layer in the document.
+    AllEffects,
+}
+
+/// The layers of `doc` a smart material would be built from (paint layers included; `from_layers`
+/// leaves them out).
+pub fn pick_layers(doc: &Document, scope: Scope) -> Vec<Layer> {
+    let sel = doc.selected.and_then(|id| doc.index_of(id));
+    match scope {
+        Scope::Selected => sel.map(|i| vec![doc.layers[i].clone()]).unwrap_or_default(),
+        Scope::SelectedAndBelow(n) => sel.map(|i| doc.layers[i.saturating_sub(n)..=i].to_vec()).unwrap_or_default(),
+        Scope::AllEffects => doc.layers.iter().filter(|l| l.is_mask_only()).cloned().collect(),
+    }
+}
+
+impl SmartMaterial {
+    /// Builds a smart material from layers, dropping paint layers and embedding the images the
+    /// fill layers use. Fails if no fill or adjustment layer is left.
+    pub fn from_layers(engine: &Engine, name: &str, layers: &[Layer]) -> Result<SmartMaterial> {
+        let layers: Vec<Layer> = layers.iter().filter(|l| l.is_mask_only()).cloned().collect();
+        if layers.is_empty() {
+            bail!("nothing to save: smart materials hold fill and adjustment layers, not paint layers");
+        }
+        let mut ids: Vec<ImageId> = layers.iter().flat_map(|l| l.sources.image_ids()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let images = ids
+            .into_iter()
+            .filter_map(|id| engine.image(id).map(|e| SmartImage { id, name: e.name.clone(), data: base64_encode(&e.bytes) }))
+            .collect();
+        let swatch = default_swatch(&layers);
+        Ok(SmartMaterial {
+            version: SMART_MATERIAL_VERSION,
+            name: name.trim().to_string(),
+            description: String::new(),
+            swatch,
+            layers,
+            images,
+        })
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, serde_json::to_string_pretty(self)?).with_context(|| format!("writing {}", path.display()))
+    }
+
+    pub fn load(path: &Path) -> Result<SmartMaterial> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let sm: SmartMaterial = serde_json::from_str(&text).with_context(|| format!("{} is not a smart material", path.display()))?;
+        if sm.version > SMART_MATERIAL_VERSION {
+            bail!(
+                "this smart material was saved by a newer TexForge (format {}, this build reads up to {SMART_MATERIAL_VERSION})",
+                sm.version
+            );
+        }
+        Ok(sm)
+    }
+
+    /// Inserts the layers above the selected layer (or on top), as one undo step, and selects
+    /// the top one. Images are registered with the engine (reusing identical ones). Returns
+    /// the new layers' ids, bottom to top. Commit any pending layer edit before calling.
+    pub fn apply(&self, engine: &mut Engine, doc: &mut Document) -> Result<Vec<LayerId>> {
+        if !self.layers.iter().any(|l| l.is_mask_only()) {
+            bail!("'{}' has no layers", self.name);
+        }
+        // Do everything that can fail before touching the document.
+        let mut remap: HashMap<ImageId, ImageId> = HashMap::new();
+        for img in &self.images {
+            let bytes = base64_decode(&img.data).with_context(|| format!("image '{}'", img.name))?;
+            let id = engine.import_image_bytes(&img.name, bytes)?;
+            remap.insert(img.id, id);
+        }
+        let before = doc.layers.clone();
+        let selected = doc.selected;
+        let first = doc.selected.and_then(|id| doc.index_of(id)).map(|i| i + 1).unwrap_or(doc.layers.len());
+        let mut ids = Vec::new();
+        for (at, src) in (first..).zip(self.layers.iter().filter(|l| l.is_mask_only())) {
+            let mut layer = doc.new_layer(src.kind);
+            layer.name = src.name.clone();
+            layer.visible = src.visible;
+            layer.opacity = src.opacity;
+            layer.blend = src.blend;
+            layer.height_add = src.height_add;
+            layer.fill = src.fill;
+            layer.generator = src.generator;
+            layer.adjust = src.adjust;
+            layer.sources = src.sources;
+            for c in layer.sources.channels.iter_mut() {
+                c.image = c.image.and_then(|id| remap.get(&id).copied());
+                if c.kind == SourceKind::Image && c.image.is_none() {
+                    c.kind = SourceKind::Constant;
+                }
+            }
+            engine.add_layer(&layer);
+            ids.push(layer.id);
+            doc.layers.insert(at, layer);
+        }
+        doc.selected = ids.last().copied();
+        engine.record_layers(doc, before, selected);
+        Ok(ids)
+    }
+}
+
+/// The color a smart material is shown with: the topmost fill layer that covers everything,
+/// or failing that the lowest fill layer.
+fn default_swatch(layers: &[Layer]) -> [f32; 3] {
+    let fills = || layers.iter().filter(|l| l.kind == LayerKind::Fill);
+    fills()
+        .rfind(|l| l.generator.mode == MaskGenerator::None && l.fill.enabled[0] && l.sources.channels[0].kind == SourceKind::Constant)
+        .or_else(|| fills().next())
+        .map(|l| l.fill.color)
+        .unwrap_or([0.5, 0.5, 0.5])
+}
+
+// --------------------------------------------------------------------------------------------
+// User library
+
+/// Folder holding the user's smart materials. `TEXFORGE_MATERIALS` overrides it.
+pub fn library_dir() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TEXFORGE_MATERIALS") {
+        return Some(PathBuf::from(p));
+    }
+    let var = |k: &str| std::env::var_os(k).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
+    if cfg!(target_os = "windows") {
+        var("APPDATA").map(|p| p.join("TexForge").join("materials"))
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|p| p.join("Library").join("Application Support").join("TexForge").join("materials"))
+    } else {
+        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local").join("share"))).map(|p| p.join("texforge").join("materials"))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LibraryEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub swatch: [f32; 3],
+}
+
+/// The `.tfmat` files in the library folder, by name. Files that can't be read are skipped.
+pub fn list_library() -> Vec<LibraryEntry> {
+    let Some(dir) = library_dir() else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<LibraryEntry> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION)))
+        .filter_map(|p| SmartMaterial::load(&p).ok().map(|sm| LibraryEntry { path: p, name: sm.name, swatch: sm.swatch }))
+        .collect();
+    out.sort_by_key(|e| e.name.to_lowercase());
+    out
+}
+
+/// Saves into the library folder as `<name>.tfmat` (replacing a file of the same name).
+pub fn save_to_library(sm: &SmartMaterial) -> Result<PathBuf> {
+    let dir = library_dir().context("no home folder to keep the library in")?;
+    let stem: String = sm
+        .name
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let stem = if stem.is_empty() { "smart material".to_string() } else { stem };
+    let path = dir.join(format!("{stem}.{EXTENSION}"));
+    sm.save(&path)?;
+    Ok(path)
+}
+
+// --------------------------------------------------------------------------------------------
+// Base64 (standard alphabet, padded)
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+pub fn base64_decode(text: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => bail!("invalid base64 data"),
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
+// --------------------------------------------------------------------------------------------
+// Built-in smart materials
+
+fn fill(d: &mut Document, name: &str, color: [f32; 3], roughness: f32, metallic: f32) -> Layer {
+    let mut l = d.new_layer(LayerKind::Fill);
+    l.name = name.into();
+    l.fill = Material { color, roughness, metallic, height: 0.5, enabled: [true, true, true, false] };
+    l
+}
+
+fn gen(mut l: Layer, mode: MaskGenerator, level: f32, contrast: f32, noise_scale: f32, noise_amount: f32) -> Layer {
+    l.generator = GeneratorParams { mode, level, contrast, noise_scale, noise_amount, invert: false };
+    l
+}
+
+fn opacity(mut l: Layer, o: f32) -> Layer {
+    l.opacity = o;
+    l
+}
+
+fn pattern(kind: ProceduralKind, scale: f32, contrast: f32) -> ChannelSource {
+    ChannelSource { kind: SourceKind::Procedural, procedural: kind, scale, contrast, ..Default::default() }
+}
+
+/// Only the roughness varies, following a pattern.
+fn rough_pattern(d: &mut Document, name: &str, base: f32, p: ChannelSource, o: f32) -> Layer {
+    let mut l = fill(d, name, [0.5; 3], base, 0.0);
+    l.fill.enabled = [false, true, false, false];
+    l.sources.channels[1] = p;
+    opacity(l, o)
+}
+
+/// Height bumps from a pattern, added to the layers below.
+fn bump_pattern(d: &mut Document, name: &str, p: ChannelSource, o: f32) -> Layer {
+    let mut l = fill(d, name, [0.5; 3], 0.5, 0.0);
+    l.fill.enabled = [false, false, false, true];
+    l.sources.channels[3] = p;
+    l.height_add = true;
+    opacity(l, o)
+}
+
+fn smart(name: &str, description: &str, swatch: [f32; 3], layers: Vec<Layer>) -> SmartMaterial {
+    SmartMaterial {
+        version: SMART_MATERIAL_VERSION,
+        name: name.into(),
+        description: description.into(),
+        swatch,
+        layers,
+        images: Vec::new(),
+    }
+}
+
+/// The smart materials that ship with TexForge, built from the existing generators and
+/// procedural fills.
+pub fn builtin() -> Vec<SmartMaterial> {
+    use MaskGenerator::*;
+    let mut d = Document::default();
+    let d = &mut d;
+    let mut out = Vec::new();
+
+    let layers = vec![
+        fill(d, "Bare metal", [0.56, 0.57, 0.58], 0.4, 1.0),
+        fill(d, "Paint", [0.6, 0.06, 0.05], 0.38, 0.0),
+        rough_pattern(d, "Paint grain", 0.4, pattern(ProceduralKind::Fbm, 60.0, 1.2), 0.3),
+        gen(fill(d, "Edge wear", [0.77, 0.78, 0.78], 0.3, 1.0), Edges, 0.55, 0.65, 14.0, 0.4),
+        opacity(gen(fill(d, "Cavity grime", [0.06, 0.05, 0.04], 0.85, 0.0), Cavity, 0.5, 0.5, 10.0, 0.3), 0.7),
+    ];
+    out.push(smart("Painted metal (edge wear)", "Red paint over bare metal, chipped on the edges, grime in the cavities.", [0.6, 0.06, 0.05], layers));
+
+    let rust_mask = |l: Layer| gen(l, Noise, 0.5, 0.75, 7.0, 0.0);
+    let mut rust_tint = fill(d, "Rust variation", [0.9, 0.45, 0.2], 0.85, 0.0);
+    rust_tint.fill.enabled = [true, false, false, false];
+    rust_tint.sources.channels[0] = pattern(ProceduralKind::Fbm, 22.0, 1.0);
+    let layers = vec![
+        fill(d, "Iron", [0.45, 0.45, 0.46], 0.5, 1.0),
+        rust_mask(fill(d, "Rust", [0.42, 0.18, 0.08], 0.85, 0.0)),
+        opacity(rust_mask(rust_tint), 0.6),
+        rust_mask(opacity(bump_pattern(d, "Rust pitting", pattern(ProceduralKind::Cells, 60.0, 1.6), 1.0), 0.35)),
+        opacity(gen(fill(d, "Cavity dirt", [0.09, 0.065, 0.045], 0.9, 0.0), Cavity, 0.55, 0.55, 10.0, 0.3), 0.8),
+    ];
+    out.push(smart("Rusty iron (cavity dirt)", "Iron with noisy rust patches, pitting, and dirt in the crevices.", [0.42, 0.18, 0.08], layers));
+
+    let layers = vec![
+        fill(d, "Plastic", [0.1, 0.32, 0.65], 0.45, 0.0),
+        rough_pattern(d, "Micro roughness", 0.45, pattern(ProceduralKind::Fbm, 40.0, 1.3), 0.35),
+        gen(fill(d, "Edge scuffs", [0.75, 0.77, 0.8], 0.65, 0.0), Edges, 0.5, 0.5, 20.0, 0.5),
+        opacity(gen(fill(d, "Grime", [0.05, 0.05, 0.045], 0.8, 0.0), Cavity, 0.5, 0.5, 10.0, 0.3), 0.5),
+    ];
+    out.push(smart("Worn plastic", "Blue plastic with scuffed edges and a slightly uneven finish.", [0.1, 0.32, 0.65], layers));
+
+    let layers = vec![
+        opacity(gen(fill(d, "Dust", [0.56, 0.51, 0.43], 0.95, 0.0), Top, 0.5, 0.5, 9.0, 0.45), 0.9),
+        opacity(gen(fill(d, "Dust in cavities", [0.42, 0.38, 0.31], 0.95, 0.0), Cavity, 0.45, 0.5, 10.0, 0.3), 0.55),
+        {
+            let mut a = d.new_layer(LayerKind::Adjustment);
+            a.name = "Fade".into();
+            a.adjust.saturation = 0.85;
+            a.adjust.brightness = 0.95;
+            opacity(gen(a, Noise, 0.5, 0.4, 5.0, 0.0), 0.6)
+        },
+    ];
+    out.push(smart("Dusty surface", "A layer of dust on up-facing surfaces, settling in cavities.", [0.56, 0.51, 0.43], layers));
+
+    let layers = vec![
+        fill(d, "Gold", [1.0, 0.77, 0.34], 0.22, 1.0),
+        rough_pattern(d, "Micro scratches", 0.22, pattern(ProceduralKind::Fbm, 50.0, 1.5), 0.3),
+        opacity(gen(fill(d, "Cavity patina", [0.3, 0.19, 0.07], 0.55, 1.0), Cavity, 0.5, 0.55, 10.0, 0.3), 0.6),
+        opacity(gen(fill(d, "Edge shine", [1.0, 0.85, 0.5], 0.12, 1.0), Edges, 0.5, 0.6, 14.0, 0.2), 0.7),
+    ];
+    out.push(smart("Gold", "Polished gold with fine scratches, dark patina in recesses and bright edges.", [1.0, 0.77, 0.34], layers));
+
+    let layers = vec![
+        fill(d, "Rubber", [0.07, 0.07, 0.07], 0.9, 0.0),
+        bump_pattern(d, "Rubber grain", pattern(ProceduralKind::Cells, 90.0, 1.2), 0.15),
+        rough_pattern(d, "Roughness variation", 0.9, pattern(ProceduralKind::Fbm, 30.0, 1.0), 0.25),
+        opacity(gen(fill(d, "Edge wear", [0.2, 0.2, 0.2], 0.75, 0.0), Edges, 0.5, 0.5, 20.0, 0.4), 0.5),
+    ];
+    out.push(smart("Rubber", "Matte black rubber with fine grain and lightly worn edges.", [0.07, 0.07, 0.07], layers));
+
+    out
+}

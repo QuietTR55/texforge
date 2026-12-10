@@ -1,0 +1,386 @@
+//! Image-based and procedural fill layers.
+//!
+//! The engine keeps a registry of images (`ImageId` → GPU texture with mips, plus the original
+//! file bytes so a project can be saved self-contained). A fill layer whose channels come from
+//! images or patterns is *resolved* before compositing: one render pass evaluates the
+//! projection (UV or triplanar) and writes the layer's color, roughness, metallic and height
+//! into textures laid out like a paint layer's. `composite` then binds those instead of the
+//! 1×1 placeholders, and the composite shader reads them like painted pixels.
+
+use super::*;
+use crate::document::{ImageId, Projection, SourceKind};
+use anyhow::{anyhow, Context, Result};
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+
+/// Largest image side kept on the GPU (bigger images are scaled down).
+const MAX_IMAGE_SIZE: u32 = 8192;
+const FMT_IMAGE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// A registered image.
+pub struct ImageEntry {
+    pub name: String,
+    /// The original encoded file, kept to save with the project or a smart material.
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    hash: u64,
+    tex: Tex,
+}
+
+/// A fill layer's resolved channels, with a fingerprint of what they were made from.
+struct FillGpu {
+    a: Tex,
+    b: Tex,
+    h: Tex,
+    stamp: u64,
+}
+
+struct ResolveGpu {
+    pipe: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    mip_pipe: wgpu::RenderPipeline,
+    mip_layout: wgpu::BindGroupLayout,
+    mip_sampler: wgpu::Sampler,
+    dummy: Tex,
+}
+
+#[derive(Default)]
+pub struct MaterialState {
+    images: BTreeMap<ImageId, ImageEntry>,
+    next_image: ImageId,
+    fills: HashMap<LayerId, FillGpu>,
+    /// Bumped whenever the bake is redone (mesh or resolution change); triplanar fills depend on it.
+    pub(super) bake_gen: u64,
+    gpu: Option<ResolveGpu>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FillUniform {
+    color: [f32; 4],
+    vals: [f32; 4],
+    en: [f32; 4],
+    xform: [f32; 4],
+    xform2: [f32; 4],
+    kinds: [f32; 4],
+    chan: [[f32; 4]; 4],
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// Decodes an image file held in memory. TGA has no magic number, so it is tried last.
+fn decode_image(bytes: &[u8]) -> Result<image::RgbaImage> {
+    let img = match image::load_from_memory(bytes) {
+        Ok(i) => i,
+        Err(e) => image::load_from_memory_with_format(bytes, image::ImageFormat::Tga).map_err(|_| e)?,
+    };
+    Ok(img.to_rgba8())
+}
+
+impl Engine {
+    // ----------------------------------------------------------------------------------------
+    // Image registry
+
+    /// Loads an image file into the registry (an image with the same content is reused).
+    pub fn import_image_file(&mut self, path: &Path) -> Result<ImageId> {
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
+        self.import_image_bytes(&name, bytes)
+    }
+
+    /// Adds an encoded image (PNG, JPEG or TGA) to the registry. An image with the same
+    /// content is reused, so the same file loaded twice is one texture.
+    pub fn import_image_bytes(&mut self, name: &str, bytes: Vec<u8>) -> Result<ImageId> {
+        let hash = hash_bytes(&bytes);
+        if let Some((id, _)) = self.materials.images.iter().find(|(_, e)| e.hash == hash && e.bytes.len() == bytes.len()) {
+            return Ok(*id);
+        }
+        let id = self.materials.next_image.max(1);
+        self.register_image(id, name, bytes)?;
+        Ok(id)
+    }
+
+    /// Registers an image under a given id (used when opening a project). Replaces any image
+    /// already registered under that id.
+    pub fn register_image(&mut self, id: ImageId, name: &str, bytes: Vec<u8>) -> Result<()> {
+        let mut rgba = decode_image(&bytes).with_context(|| format!("decoding image '{name}'"))?;
+        let (mut w, mut h) = rgba.dimensions();
+        if w == 0 || h == 0 {
+            return Err(anyhow!("image '{name}' is empty"));
+        }
+        if w.max(h) > MAX_IMAGE_SIZE {
+            let k = MAX_IMAGE_SIZE as f32 / w.max(h) as f32;
+            (w, h) = (((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
+            rgba = image::imageops::resize(&rgba, w, h, image::imageops::FilterType::Triangle);
+        }
+        self.ensure_resolve_gpu();
+        let tex = self.upload_image(&rgba);
+        let hash = hash_bytes(&bytes);
+        self.materials.images.insert(id, ImageEntry { name: name.to_string(), bytes, width: w, height: h, hash, tex });
+        self.materials.next_image = self.materials.next_image.max(id + 1);
+        self.composite_dirty = true;
+        Ok(())
+    }
+
+    /// Registered images as (id, name, width, height).
+    pub fn images(&self) -> Vec<(ImageId, String, u32, u32)> {
+        self.materials.images.iter().map(|(id, e)| (*id, e.name.clone(), e.width, e.height)).collect()
+    }
+
+    pub fn image(&self, id: ImageId) -> Option<&ImageEntry> {
+        self.materials.images.get(&id)
+    }
+
+    /// Forgets every image and resolved fill (a new or opened project starts clean).
+    pub fn clear_images(&mut self) {
+        self.materials.images.clear();
+        self.materials.fills.clear();
+        self.materials.next_image = 0;
+        self.composite_dirty = true;
+    }
+
+    fn upload_image(&self, rgba: &image::RgbaImage) -> Tex {
+        let (w, h) = rgba.dimensions();
+        let levels = w.max(h).ilog2() + 1;
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fill_image"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FMT_IMAGE,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            texture.as_image_copy(),
+            rgba.as_raw(),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let tex = Tex { texture, view, format: FMT_IMAGE, width: w, height: h };
+        let gpu = self.materials.gpu.as_ref().expect("resolve pipelines exist");
+        let views = mip_views(&tex);
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for pair in views.windows(2) {
+            let bg = bind_group(&self.device, &gpu.mip_layout, &[Res::View(&pair[0]), Res::Samp(&gpu.mip_sampler)]);
+            let mut pass = begin_pass(&mut enc, "image_mip", &[color_attachment(&pair[1], None)], None);
+            pass.set_pipeline(&gpu.mip_pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([enc.finish()]);
+        tex
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Resolving fill layers
+
+    fn ensure_resolve_gpu(&mut self) {
+        if self.materials.gpu.is_some() {
+            return;
+        }
+        let d = &self.device;
+        let layout_bgl = bgl(
+            d,
+            "fill_resolve",
+            &[
+                Bind::Uniform,
+                Bind::TexLoad,
+                Bind::TexLoad,
+                Bind::TexFilter,
+                Bind::TexFilter,
+                Bind::TexFilter,
+                Bind::TexFilter,
+                Bind::Sampler,
+            ],
+        );
+        let mip_layout = bgl(d, "image_mip", &[Bind::TexFilter, Bind::Sampler]);
+        let m_res = shader(d, "fill_resolve", include_str!("../shaders/fill_resolve.wgsl"));
+        let m_mip = shader(d, "image_mip", include_str!("../shaders/image_mip.wgsl"));
+        let pipe = make_pipeline(d, PipeDesc {
+            label: "fill_resolve",
+            layout: &layout(d, &layout_bgl),
+            module: &m_res,
+            vs: "vs_fullscreen",
+            fs: "fs_resolve",
+            mesh: false,
+            targets: &[target(FMT_A), target(FMT_B), target(FMT_H)],
+            depth: None,
+        });
+        let mip_pipe = make_pipeline(d, PipeDesc {
+            label: "image_mip",
+            layout: &layout(d, &mip_layout),
+            module: &m_mip,
+            vs: "vs_fullscreen",
+            fs: "fs_image_mip",
+            mesh: false,
+            targets: &[target(FMT_IMAGE)],
+            depth: None,
+        });
+        let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("fill_image"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
+        let mip_sampler = d.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("image_mip"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let dummy = create_tex(d, "fill_dummy", 1, 1, FMT_IMAGE, LAYER_USAGE);
+        self.clear_tex(&dummy, 0.5);
+        self.materials.gpu = Some(ResolveGpu { pipe, layout: layout_bgl, sampler, mip_pipe, mip_layout, mip_sampler, dummy });
+    }
+
+    /// Fingerprint of everything a resolved fill depends on.
+    fn fill_stamp(&self, layer: &Layer) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}|{:?}", layer.fill, layer.sources).hash(&mut h);
+        self.res.hash(&mut h);
+        self.materials.bake_gen.hash(&mut h);
+        for id in layer.sources.image_ids() {
+            self.materials.images.get(&id).map(|e| e.hash).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Re-evaluates the image / procedural fill layers whose settings, images, mesh or
+    /// resolution changed since they were last resolved. Called at the start of `composite`.
+    pub(super) fn resolve_fills(&mut self, doc: &Document) {
+        let textured = |l: &&Layer| l.kind == LayerKind::Fill && l.sources.is_textured();
+        let live: HashSet<LayerId> = doc.layers.iter().filter(textured).map(|l| l.id).collect();
+        self.materials.fills.retain(|id, _| live.contains(id));
+        let mut todo = Vec::new();
+        for layer in doc.layers.iter().filter(textured).filter(|l| l.visible && l.opacity > 0.0) {
+            let stamp = self.fill_stamp(layer);
+            if self.materials.fills.get(&layer.id).is_none_or(|f| f.stamp != stamp) {
+                todo.push((layer, stamp));
+            }
+        }
+        if todo.is_empty() {
+            return;
+        }
+        self.ensure_resolve_gpu();
+        let res = self.res;
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for (layer, stamp) in todo {
+            let reuse = self.materials.fills.remove(&layer.id).filter(|f| f.a.width == res);
+            let (a, b, h) = match reuse {
+                Some(f) => (f.a, f.b, f.h),
+                None => (
+                    create_tex(&self.device, "fill_a", res, res, FMT_A, LAYER_USAGE),
+                    create_tex(&self.device, "fill_b", res, res, FMT_B, LAYER_USAGE),
+                    create_tex(&self.device, "fill_h", res, res, FMT_H, LAYER_USAGE),
+                ),
+            };
+            let gpu = self.materials.gpu.as_ref().expect("created above");
+            let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("fill_uniform"),
+                contents: bytemuck::bytes_of(&fill_uniform(layer, &self.materials.images)),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let src = &layer.sources;
+            let img_view = |c: usize| -> &wgpu::TextureView {
+                let ch = &src.channels[c];
+                match ch.image.and_then(|id| self.materials.images.get(&id)) {
+                    Some(e) if ch.kind == SourceKind::Image => &e.tex.view,
+                    _ => &gpu.dummy.view,
+                }
+            };
+            let bg = bind_group(&self.device, &gpu.layout, &[
+                Res::Buf(&uniform),
+                Res::View(&self.bake0.view),
+                Res::View(&self.bake1.view),
+                Res::View(img_view(0)),
+                Res::View(img_view(1)),
+                Res::View(img_view(2)),
+                Res::View(img_view(3)),
+                Res::Samp(&gpu.sampler),
+            ]);
+            {
+                let mut pass = begin_pass(
+                    &mut enc,
+                    "fill_resolve",
+                    &[color_attachment(&a.view, None), color_attachment(&b.view, None), color_attachment(&h.view, None)],
+                    None,
+                );
+                pass.set_pipeline(&gpu.pipe);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            self.materials.fills.insert(layer.id, FillGpu { a, b, h, stamp });
+            // The bind group and uniform buffer only need to live until the pass is recorded
+            // (wgpu keeps what a recorded pass uses alive).
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
+    /// The textures `composite` should read as a layer's a / b / h channels: the resolved
+    /// fill for image / procedural fills, the layer's own textures otherwise.
+    pub(super) fn content_views<'a>(&'a self, id: LayerId, gpu: &'a LayerGpu) -> [&'a wgpu::TextureView; 3] {
+        match self.materials.fills.get(&id) {
+            Some(f) => [&f.a.view, &f.b.view, &f.h.view],
+            None => [&gpu.a.view, &gpu.b.view, &gpu.h.view],
+        }
+    }
+
+    /// GPU memory of resolved fills and registered images, for diagnostics.
+    pub fn material_bytes(&self) -> u64 {
+        let fills: u64 = self.materials.fills.values().map(|f| f.a.bytes() + f.b.bytes() + f.h.bytes()).sum();
+        let images: u64 = self.materials.images.values().map(|e| e.tex.bytes() * 4 / 3).sum();
+        fills + images
+    }
+}
+
+fn fill_uniform(layer: &Layer, images: &BTreeMap<ImageId, ImageEntry>) -> FillUniform {
+    let f = &layer.fill;
+    let s = &layer.sources;
+    let en = |b: bool| if b { 1.0 } else { 0.0 };
+    let rot = s.rotation.to_radians();
+    let mut kinds = [0.0; 4];
+    let mut chan = [[0.0; 4]; 4];
+    for (i, c) in s.channels.iter().enumerate() {
+        // An image channel without a usable image falls back to the constant.
+        let usable = match c.kind {
+            SourceKind::Constant => false,
+            SourceKind::Image => c.image.is_some_and(|id| images.contains_key(&id)),
+            SourceKind::Procedural => true,
+        };
+        kinds[i] = if !usable {
+            0.0
+        } else if c.kind == SourceKind::Image {
+            1.0
+        } else {
+            2.0
+        };
+        chan[i] = [c.procedural.index() as f32, c.scale, c.contrast, en(c.invert)];
+    }
+    FillUniform {
+        color: [f.color[0], f.color[1], f.color[2], en(f.enabled[0])],
+        vals: [f.roughness, f.metallic, f.height, if s.projection == Projection::Triplanar { 1.0 } else { 0.0 }],
+        en: [en(f.enabled[1]), en(f.enabled[2]), en(f.enabled[3]), s.sharpness.max(0.1)],
+        xform: [s.tiling[0], s.tiling[1], s.offset[0], s.offset[1]],
+        xform2: [rot.cos(), rot.sin(), s.triplanar_scale, 0.0],
+        kinds,
+        chan,
+    }
+}
