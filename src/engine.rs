@@ -49,6 +49,7 @@ mod layers;
 pub use layers::THUMB_SIZE;
 pub mod idmask;
 mod viewport;
+mod symmetry;
 pub use viewport::{BackgroundMode, EnvPreset, ToneMap, ViewportFx};
 
 // --------------------------------------------------------------------------------------------
@@ -69,6 +70,9 @@ struct PaintUniform {
     /// Stencil in the pixels of the panel being painted (3D viewport or 2D view), see
     /// `brush::StencilParams`.
     stencil: [[f32; 4]; 3],
+    /// [symmetry center xyz, radial copies (1 = off)], [radial axis (0 X, 1 Y, 2 Z), UV mirror U,
+    /// UV mirror V, UV wrap] (the last three only in the 2D view). See `engine::symmetry`.
+    sym: [[f32; 4]; 2],
 }
 
 #[repr(C)]
@@ -1368,9 +1372,8 @@ impl Engine {
             [view.eye.x, view.eye.y, view.eye.z, 1.0]
         };
         u.viewport = [view.width as f32, view.height as f32, view.near, view.far];
-        // The 2D view has no symmetry (the planes are in object space).
-        let sym = if uv_mode { 0.0 } else { brush.symmetry_bits() as f32 };
-        u.params = [brush.hardness, brush.angle_fade, sym, uv_mode as u32 as f32];
+        u.params = [brush.hardness, brush.angle_fade, symmetry::mirror_bits(brush, uv_mode), uv_mode as u32 as f32];
+        u.sym = symmetry::sym_uniform(brush, uv_mode);
         // alpha.z: orthographic camera (depth is linear); see `linear_depth` in dab.wgsl.
         u.alpha = [self.has_brush_alpha as u32 as f32, self.brush_alpha.width as f32, view.ortho as u32 as f32, 0.0];
         u.stencil = self.stencil_uniform(uv_mode);

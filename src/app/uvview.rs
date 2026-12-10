@@ -173,7 +173,7 @@ impl TexForgeApp {
             if ui.button("Fit").on_hover_text("Show the whole texture (Home)").clicked() {
                 self.uv.fitted = false;
             }
-            ui.weak("brush size in texels · no symmetry");
+            ui.weak("brush size in texels · UV mirror and wrap in the brush panel");
         });
         let rect = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());

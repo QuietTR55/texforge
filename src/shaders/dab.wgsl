@@ -17,6 +17,7 @@ struct PaintUniform {
     dabs: array<vec4<f32>, 128>,  // x, y (pixels), radius (pixels), strength
     dabs2: array<vec4<f32>, 128>, // rotation (radians), _, _, _
     stencil: array<vec4<f32>, 3>, // [center x, y, size x, y (px)], [cos, sin, enabled, flags (1 tile, 2 invert)], [strength, _, _, _]; in pixels of the panel being painted
+    sym: array<vec4<f32>, 2>,     // [center xyz, radial copies (1 = off)], [radial axis (0 X, 1 Y, 2 Z), UV mirror U, UV mirror V, UV wrap]
 };
 
 @group(0) @binding(0) var<uniform> pu: PaintUniform;
@@ -145,25 +146,73 @@ fn coverage(world: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, dab: vec4<f32>, 
     return clamp(falloff * dab.w * fade * stencil, 0.0, 1.0);
 }
 
+// Rotation by `ang` about the axis 0 = X, 1 = Y, 2 = Z (through the origin).
+fn rot_axis(v: vec3<f32>, ang: f32, ax: u32) -> vec3<f32> {
+    let c = cos(ang);
+    let s = sin(ang);
+    if (ax == 0u) {
+        return vec3<f32>(v.x, c * v.y - s * v.z, s * v.y + c * v.z);
+    }
+    if (ax == 1u) {
+        return vec3<f32>(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
+    }
+    return vec3<f32>(c * v.x - s * v.y, s * v.x + c * v.y, v.z);
+}
+
 @fragment
 fn fs_dab(i: DabOut) -> @location(0) vec4<f32> {
     let dab = pu.dabs[i.dab];
     let angle = pu.dabs2[i.dab].x;
-    // Symmetry: params.z holds a bit per mirrored axis (1 = X, 2 = Y, 4 = Z). A texel is
-    // painted when any of its mirror images is under the brush, so the stroke appears on
-    // every side of the object's symmetry planes.
-    let axes = u32(pu.params.z + 0.5);
     var a = 0.0;
-    for (var m = 0u; m < 8u; m = m + 1u) {
-        if ((m & axes) != m) {
-            continue;
+    if (pu.params.w > 0.5) {
+        // 2D view: a texel is painted when one of its images under the UV mirror (U and/or V
+        // about 0.5) and the UV wrap (copies one tile away) is under the brush.
+        let mirror = u32(pu.sym[1].y + 0.5) | (u32(pu.sym[1].z + 0.5) << 1u);
+        let wrap = pu.sym[1].w > 0.5;
+        var r = 0;
+        if (wrap) {
+            r = 1;
         }
-        let s = vec3<f32>(
-            select(1.0, -1.0, (m & 1u) != 0u),
-            select(1.0, -1.0, (m & 2u) != 0u),
-            select(1.0, -1.0, (m & 4u) != 0u),
-        );
-        a = max(a, coverage(i.world * s, i.normal * s, i.uv, dab, angle));
+        for (var m = 0u; m < 4u; m = m + 1u) {
+            if ((m & mirror) != m) {
+                continue;
+            }
+            var uv = i.uv;
+            if ((m & 1u) != 0u) { uv.x = 1.0 - uv.x; }
+            if ((m & 2u) != 0u) { uv.y = 1.0 - uv.y; }
+            for (var dy = -r; dy <= r; dy = dy + 1) {
+                for (var dx = -r; dx <= r; dx = dx + 1) {
+                    let shifted = uv + vec2<f32>(f32(dx), f32(dy));
+                    a = max(a, coverage(i.world, i.normal, shifted, dab, angle));
+                }
+            }
+        }
+    } else {
+        // 3D: params.z holds a bit per mirrored axis (1 = X, 2 = Y, 4 = Z), mirrored through
+        // `sym[0].xyz`; each mirror is then turned `copies` times about the radial axis. A
+        // texel is painted when any of its images is under the brush.
+        let axes = u32(pu.params.z + 0.5);
+        let c = pu.sym[0].xyz;
+        let copies = max(u32(pu.sym[0].w + 0.5), 1u);
+        let ax = u32(pu.sym[1].x + 0.5);
+        for (var m = 0u; m < 8u; m = m + 1u) {
+            if ((m & axes) != m) {
+                continue;
+            }
+            let s = vec3<f32>(
+                select(1.0, -1.0, (m & 1u) != 0u),
+                select(1.0, -1.0, (m & 2u) != 0u),
+                select(1.0, -1.0, (m & 4u) != 0u),
+            );
+            let mw = (i.world - c) * s;
+            let mn = i.normal * s;
+            for (var k = 0u; k < copies; k = k + 1u) {
+                let ang = f32(k) * 6.2831853 / f32(copies);
+                let w = c + rot_axis(mw, ang, ax);
+                let n = rot_axis(mn, ang, ax);
+                a = max(a, coverage(w, n, i.uv, dab, angle));
+            }
+        }
     }
     if (a <= 0.0) {
         discard;

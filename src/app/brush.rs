@@ -199,6 +199,66 @@ impl TexForgeApp {
     // ------------------------------------------------------------------------------------
     // Extra brush settings (pressure, flow jitter, stencil, clone)
 
+    /// Symmetry beyond the X/Y/Z toggles: plane center, radial copies, UV mirror and wrap.
+    pub(super) fn symmetry_ui(&mut self, ui: &mut egui::Ui) {
+        egui::Grid::new("symmetry_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+            ui.label("Center");
+            ui.horizontal(|ui| {
+                for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                    ui.add(egui::DragValue::new(&mut self.brush.symmetry_center[i]).speed(0.01).prefix(format!("{axis} ")));
+                }
+                if ui.button("Set from cursor").on_hover_text("Then click the mesh in the 3D view").clicked() {
+                    self.pick_sym_center = true;
+                    self.picking = false;
+                }
+            });
+            ui.end_row();
+            ui.label("Radial copies");
+            ui.add(egui::Slider::new(&mut self.brush.radial, 0..=32))
+                .on_hover_text("0 or 1 = off. Copies are spaced evenly around the radial axis, through the center");
+            ui.end_row();
+            ui.label("Radial axis");
+            ui.horizontal(|ui| {
+                for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                    ui.radio_value(&mut self.brush.radial_axis, i as u8, *axis);
+                }
+            });
+            ui.end_row();
+            ui.label("UV mirror");
+            ui.horizontal(|ui| {
+                ui.toggle_value(&mut self.brush.uv_mirror[0], "U").on_hover_text("2D view: mirror across U = 0.5");
+                ui.toggle_value(&mut self.brush.uv_mirror[1], "V").on_hover_text("2D view: mirror across V = 0.5");
+            });
+            ui.end_row();
+            ui.label("UV wrap");
+            ui.checkbox(&mut self.brush.uv_wrap, "Tile").on_hover_text("2D view: strokes at a UV border also paint the opposite border");
+            ui.end_row();
+        });
+        let mirrors = self.brush.symmetry_bits().count_ones();
+        ui.label(
+            RichText::new(format!(
+                "3D: {} radial copies x {} mirror images (at most {} images per texel)",
+                self.brush.radial_copies(),
+                1u32 << mirrors,
+                MAX_SYMMETRY_IMAGES
+            ))
+            .weak(),
+        );
+    }
+
+    /// Set-from-cursor: the mesh point under a viewport pixel becomes the symmetry center.
+    pub(super) fn pick_symmetry_center(&mut self, p: Pos2, width: f32, height: f32) {
+        self.pick_sym_center = false;
+        let (origin, dir) = self.cam.ray(p.x, p.y, width, height);
+        match self.engine.mesh.raycast(origin, dir) {
+            Some(hit) => {
+                self.brush.symmetry_center = hit.pos;
+                self.status = "Symmetry center set".into();
+            }
+            None => self.status = "Nothing to set the symmetry center on there".into(),
+        }
+    }
+
     pub(super) fn brush_extras_ui(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Pressure & flow").show(ui, |ui| {
             egui::Grid::new("pressure_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
@@ -228,6 +288,7 @@ impl TexForgeApp {
                 self.brush.sources = FillSources::default();
             }
         });
+        egui::CollapsingHeader::new("Symmetry & tiling").show(ui, |ui| self.symmetry_ui(ui));
         egui::CollapsingHeader::new("Stencil").show(ui, |ui| self.stencil_ui(ui));
         egui::CollapsingHeader::new("Clone").show(ui, |ui| {
             ui.checkbox(&mut self.bx.clone_aligned, "Aligned")
