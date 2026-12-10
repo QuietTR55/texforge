@@ -138,6 +138,147 @@ impl Default for Adjustments {
     }
 }
 
+/// Key of an image held by the engine's image registry (saved with the project).
+pub type ImageId = u64;
+
+/// Where one material channel of a fill layer gets its values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SourceKind {
+    /// The constant value from the layer's `fill` material.
+    #[default]
+    Constant,
+    /// An image: color for the color channel, luminance for the others.
+    Image,
+    /// A procedural pattern.
+    Procedural,
+}
+
+impl SourceKind {
+    pub const ALL: [SourceKind; 3] = [SourceKind::Constant, SourceKind::Image, SourceKind::Procedural];
+    pub fn label(self) -> &'static str {
+        match self {
+            SourceKind::Constant => "Constant",
+            SourceKind::Image => "Image",
+            SourceKind::Procedural => "Procedural",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProceduralKind {
+    /// Smooth value noise.
+    #[default]
+    Noise,
+    /// Cellular (Worley) pattern.
+    Cells,
+    /// Layered noise (clouds, grain).
+    Fbm,
+}
+
+impl ProceduralKind {
+    pub const ALL: [ProceduralKind; 3] = [ProceduralKind::Noise, ProceduralKind::Cells, ProceduralKind::Fbm];
+    pub fn label(self) -> &'static str {
+        match self {
+            ProceduralKind::Noise => "Noise",
+            ProceduralKind::Cells => "Cells",
+            ProceduralKind::Fbm => "Fractal noise",
+        }
+    }
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|b| *b == self).unwrap() as u32
+    }
+}
+
+/// How an image or pattern is mapped onto the mesh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Projection {
+    /// Through the mesh's UV coordinates (tiling, offset, rotation).
+    #[default]
+    Uv,
+    /// In object space along the three axes, blended by the surface normal. Seamless across
+    /// UV islands.
+    Triplanar,
+}
+
+impl Projection {
+    pub const ALL: [Projection; 2] = [Projection::Uv, Projection::Triplanar];
+    pub fn label(self) -> &'static str {
+        match self {
+            Projection::Uv => "UV",
+            Projection::Triplanar => "Triplanar",
+        }
+    }
+}
+
+/// Source of one channel (color, roughness, metallic or height) of a fill layer.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelSource {
+    pub kind: SourceKind,
+    pub image: Option<ImageId>,
+    pub procedural: ProceduralKind,
+    /// Pattern frequency (procedural only).
+    pub scale: f32,
+    /// Gain around mid-gray for roughness, metallic and height (1 = unchanged).
+    pub contrast: f32,
+    /// Inverts the image or pattern.
+    pub invert: bool,
+}
+
+impl Default for ChannelSource {
+    fn default() -> Self {
+        ChannelSource { kind: SourceKind::Constant, image: None, procedural: ProceduralKind::Noise, scale: 8.0, contrast: 1.0, invert: false }
+    }
+}
+
+/// Image and procedural sources of a fill layer's four channels. With every channel
+/// `Constant` the fill is the plain uniform material.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FillSources {
+    /// color, roughness, metallic, height
+    pub channels: [ChannelSource; 4],
+    pub projection: Projection,
+    /// UV projection: repeats across the UV square.
+    pub tiling: [f32; 2],
+    /// UV offset (in tiles).
+    pub offset: [f32; 2],
+    /// In degrees.
+    pub rotation: f32,
+    /// Triplanar projection: repeats per object-space unit (the mesh has unit radius).
+    pub triplanar_scale: f32,
+    /// Triplanar projection: how sharply the three projections blend (higher = sharper).
+    pub sharpness: f32,
+}
+
+impl Default for FillSources {
+    fn default() -> Self {
+        FillSources {
+            channels: [ChannelSource::default(); 4],
+            projection: Projection::Uv,
+            tiling: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            rotation: 0.0,
+            triplanar_scale: 1.0,
+            sharpness: 4.0,
+        }
+    }
+}
+
+impl FillSources {
+    /// True if any channel comes from an image or a pattern.
+    pub fn is_textured(&self) -> bool {
+        self.channels.iter().any(|c| c.kind != SourceKind::Constant)
+    }
+    /// Images referenced by the channels that use them.
+    pub fn image_ids(&self) -> Vec<ImageId> {
+        let mut v: Vec<ImageId> = self.channels.iter().filter(|c| c.kind == SourceKind::Image).filter_map(|c| c.image).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
     pub id: LayerId,
@@ -153,6 +294,9 @@ pub struct Layer {
     /// Used by adjustment layers. Older project files don't have it.
     #[serde(default)]
     pub adjust: Adjustments,
+    /// Image / procedural sources of a fill layer. Older project files don't have it.
+    #[serde(default)]
+    pub sources: FillSources,
 }
 
 impl Layer {
@@ -323,6 +467,7 @@ impl Document {
             fill: Material::default(),
             generator: GeneratorParams::default(),
             adjust: Adjustments::default(),
+            sources: FillSources::default(),
         }
     }
 

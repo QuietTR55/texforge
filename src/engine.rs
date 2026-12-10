@@ -30,6 +30,9 @@ const DILATE_RADIUS: u8 = 12;
 
 const SHADER_COMMON: &str = include_str!("shaders/common.wgsl");
 
+mod materials;
+pub use materials::ImageEntry;
+
 // --------------------------------------------------------------------------------------------
 // Uniforms
 
@@ -328,6 +331,8 @@ pub struct Engine {
     /// Bumped by every change to the project's content (strokes, layer changes, undo/redo,
     /// mesh or resolution changes). Compare with a saved value to detect unsaved work.
     pub revision: u64,
+    /// Image registry and resolved image / procedural fills (see `materials.rs`).
+    materials: materials::MaterialState,
 }
 
 // --------------------------------------------------------------------------------------------
@@ -775,6 +780,7 @@ impl Engine {
             composite_dirty: true,
             undo_budget: DEFAULT_UNDO_BUDGET,
             revision: 0,
+            materials: Default::default(),
         };
         engine.prepare_blit_pipelines();
         engine.bake();
@@ -842,6 +848,7 @@ impl Engine {
     /// Bakes object-space position/normal/curvature into UV space and rebuilds the
     /// dilation lookup.
     fn bake(&mut self) {
+        self.materials.bake_gen += 1;
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = begin_pass(
@@ -956,6 +963,7 @@ impl Engine {
     }
 
     pub fn clear_all_layers(&mut self) {
+        self.clear_images();
         self.layers.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -1257,6 +1265,7 @@ impl Engine {
     // Compositing
 
     pub fn composite(&mut self, doc: &Document) {
+        self.resolve_fills(doc);
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let _p = begin_pass(
@@ -1272,15 +1281,16 @@ impl Engine {
         let mut cur = 0usize;
         for layer in doc.layers.iter().filter(|l| l.visible && l.opacity > 0.0) {
             let Some(gpu) = self.layers.get(&layer.id) else { continue };
+            let [view_a, view_b, view_h] = self.content_views(layer.id, gpu);
             let lu = layer_uniform(layer);
             self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&lu));
             let bg = bind_group(&self.device, &self.layouts.composite, &[
                 Res::Buf(&gpu.uniform),
                 Res::View(&self.accum[cur][0].view),
                 Res::View(&self.accum[cur][1].view),
-                Res::View(&gpu.a.view),
-                Res::View(&gpu.b.view),
-                Res::View(&gpu.h.view),
+                Res::View(view_a),
+                Res::View(view_b),
+                Res::View(view_h),
                 Res::View(&gpu.mask.view),
                 Res::View(&self.bake0.view),
                 Res::View(&self.bake1.view),
@@ -1669,7 +1679,8 @@ fn layer_uniform(layer: &Layer) -> LayerUniform {
     let g = &layer.generator;
     LayerUniform {
         fill_color: [f.color[0], f.color[1], f.color[2], en(f.enabled[0])],
-        fill_vals: [f.roughness, f.metallic, f.height, 0.0],
+        // w: the layer's channels come from images / patterns and are resolved into textures.
+        fill_vals: [f.roughness, f.metallic, f.height, en(layer.kind == LayerKind::Fill && layer.sources.is_textured())],
         fill_en: [en(f.enabled[1]), en(f.enabled[2]), en(f.enabled[3]), 0.0],
         params: [
             match layer.kind {

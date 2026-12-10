@@ -133,6 +133,20 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> CompOut {
         height_a = H.y;
     } else {
         mask = mask * generator(p);
+        if (lu.fill_vals.w > 0.5) {
+            // Image / procedural fill: its channels were resolved into layer_a/b/h (fill_resolve.wgsl).
+            let A = textureLoad(layer_a, p, 0);
+            let B = textureLoad(layer_b, p, 0);
+            let H = textureLoad(layer_h, p, 0);
+            col = A.rgb;
+            col_a = A.a;
+            rough = B.x;
+            metal = B.y;
+            rough_a = B.z;
+            metal_a = B.w;
+            height = H.x;
+            height_a = H.y;
+        }
     }
 
     var o: CompOut;
