@@ -28,6 +28,7 @@ pub mod uv_stats;
 pub mod project;
 pub mod shortcuts;
 pub mod smart_material;
+pub mod thumbs;
 pub mod turntable;
 
 /// Creates a headless device (used by tests and the CLI).
