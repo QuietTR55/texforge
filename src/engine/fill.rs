@@ -102,11 +102,11 @@ impl Engine {
     /// Fills `faces` of the mesh on layer `id` with the brush material, as one undo step.
     /// `target` picks the layer content or its mask; `erase` clears instead of fills (black
     /// on a mask). Honors the brush opacity and enabled channels. Returns false when nothing
-    /// was done (unknown layer, no faces, or a stroke in progress).
+    /// was done (unknown or locked layer, no faces, or a stroke in progress).
     pub fn fill_faces(&mut self, id: LayerId, target: PaintTarget, faces: &[u32], brush: &Brush, erase: bool) -> bool {
         // Fill and adjustment layers have only a mask (their content textures are 1x1).
         let content_ok = self.layers.get(&id).is_some_and(|l| target == PaintTarget::Mask || l.a.width == self.res);
-        if self.stroke.is_some() || faces.is_empty() || !content_ok {
+        if self.stroke.is_some() || faces.is_empty() || !content_ok || self.is_locked(id) {
             return false;
         }
         self.ensure_fill_pipes();

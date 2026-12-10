@@ -26,7 +26,7 @@ pub enum Channel {
     NormalX,
     NormalY,
     NormalZ,
-    /// Ambient occlusion. There is no baked AO yet, so this is white (1).
+    /// Baked ambient occlusion (Texture → Bake mesh maps); white (1) until AO is baked.
     Ao,
     Zero,
     One,
@@ -61,7 +61,7 @@ impl Channel {
             Channel::NormalX => "Normal X",
             Channel::NormalY => "Normal Y",
             Channel::NormalZ => "Normal Z",
-            Channel::Ao => "Ambient occlusion (white)",
+            Channel::Ao => "Ambient occlusion (baked)",
             Channel::Zero => "Constant 0",
             Channel::One => "Constant 1",
         }
@@ -228,6 +228,11 @@ impl ExportTemplate {
 
     pub fn uses_normal(&self) -> bool {
         self.files.iter().any(|f| f.sources().iter().any(|s| s.channel.uses_normal()))
+    }
+
+    /// Whether any file reads the baked ambient occlusion.
+    pub fn uses_ao(&self) -> bool {
+        self.files.iter().any(|f| f.sources().iter().any(|s| s.channel == Channel::Ao))
     }
 }
 

@@ -216,11 +216,13 @@ struct Material {
     m1: Vec<f16>,
     /// Tangent-space normal, remapped to [0, 1]; only built when a file needs it.
     normal: Option<Vec<[f32; 3]>>,
+    /// Baked ambient occlusion per texel, when a file needs it and AO has been baked.
+    ao: Option<Vec<f32>>,
 }
 
 impl Material {
     fn new(n: usize, m0: Vec<f16>, m1: Vec<f16>, directx: bool, strength: f32, need_normal: bool) -> Self {
-        let mut m = Material { n, m0, m1, normal: None };
+        let mut m = Material { n, m0, m1, normal: None, ao: None };
         if need_normal {
             let h = |x: i64, y: i64| -> f32 {
                 let x = x.clamp(0, n as i64 - 1) as usize;
@@ -261,7 +263,8 @@ impl Material {
             Channel::NormalX => nrm(0),
             Channel::NormalY => nrm(1),
             Channel::NormalZ => nrm(2),
-            Channel::Ao | Channel::One => 1.0,
+            Channel::Ao => self.ao.as_ref().map_or(1.0, |v| v[i]),
+            Channel::One => 1.0,
             Channel::Zero => 0.0,
         };
         if s.invert {
@@ -364,7 +367,14 @@ pub fn export_template(engine: &Engine, dir: &Path, name: &str, t: &ExportTempla
     let nu = n as u32;
     let out_size = s.size.unwrap_or(nu);
     let (m0, m1) = engine.read_material_padded(s.padding);
-    let mat = Material::new(n, m0, m1, t.directx_normal, s.normal_strength, t.uses_normal());
+    let mut mat = Material::new(n, m0, m1, t.directx_normal, s.normal_strength, t.uses_normal());
+    // The bake resolve already pads AO past the islands, so it needs no extra dilation.
+    if t.uses_ao() && engine.bake_status().ao {
+        let ao = engine.read_bake_images().ao;
+        if ao.len() == n * n {
+            mat.ao = Some(ao);
+        }
+    }
     let mesh = engine.mesh.name.replace(' ', "_");
 
     let mut out = Vec::new();

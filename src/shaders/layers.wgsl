@@ -191,7 +191,8 @@ fn fs_merge_ab(@builtin(position) frag: vec4<f32>) -> MergeABOut {
     var rough_a = lu.fill_en.x;
     var metal = lu.fill_vals.y;
     var metal_a = lu.fill_en.y;
-    if (lu.params.x < 0.5) {
+    // Paint layers and image / procedural fills (fill_vals.w, resolved into layer_a/b/h).
+    if (lu.params.x < 0.5 || lu.fill_vals.w > 0.5) {
         let sa = textureLoad(layer_a, p, 0);
         let sb = textureLoad(layer_b, p, 0);
         col = sa.rgb;
@@ -227,7 +228,7 @@ fn fs_merge_h(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     }
     var height = lu.fill_vals.z;
     var height_a = lu.fill_en.z;
-    if (lu.params.x < 0.5) {
+    if (lu.params.x < 0.5 || lu.fill_vals.w > 0.5) {
         let sh = textureLoad(layer_a, p, 0);
         height = sh.x;
         height_a = sh.y;
@@ -283,7 +284,7 @@ fn checker(frag: vec2<f32>) -> vec3<f32> {
 @fragment
 fn fs_thumb_color(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let bg = checker(frag.xy);
-    if (lu.params.x > 0.5) {
+    if (lu.params.x > 0.5 && lu.fill_vals.w < 0.5) {
         let c = select(vec3<f32>(0.5), lu.fill_color.rgb, lu.fill_color.a > 0.5);
         return vec4<f32>(c, 1.0);
     }
