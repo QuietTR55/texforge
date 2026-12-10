@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use wgpu::util::DeviceExt;
 
 pub mod brush;
+mod smudge;
 mod io;
 pub use io::Padding;
 pub mod bake;
@@ -312,7 +313,7 @@ impl Default for ViewSettings {
 
 /// Camera state captured at the last viewport render; painting projects through it.
 #[derive(Clone, Copy)]
-struct PaintView {
+pub(super) struct PaintView {
     view_proj: Mat4,
     eye: glam::Vec3,
     width: u32,
@@ -427,6 +428,8 @@ pub struct Engine {
     ids: idmask::IdState,
     /// Environment lighting, shadows and SSAO for the viewport (`engine/viewport.rs`).
     fx: ViewportFx,
+    /// Smudge and blur brushes: pipelines, scratch textures (`engine/smudge.rs`).
+    smudge: smudge::SmudgeState,
 }
 
 // --------------------------------------------------------------------------------------------
@@ -896,6 +899,7 @@ impl Engine {
             revision: 0,
             fill: Default::default(),
             ext: Default::default(),
+            smudge: Default::default(),
             uv,
             materials: Default::default(),
             lx,
@@ -1195,6 +1199,7 @@ impl Engine {
         }
         self.queue.submit([enc.finish()]);
         self.stroke = Some(Snapshot { layer: id, target, textures });
+        self.smudge.reset();
         true
     }
 
@@ -1239,6 +1244,9 @@ impl Engine {
 
     /// Stamps dabs into the stroke mask and re-applies the stroke onto the layer.
     pub fn stroke_dabs(&mut self, dabs: &[Dab], brush: &Brush, tool: Tool) {
+        if matches!(tool, Tool::Smudge | Tool::Blur) {
+            return self.smudge_dabs(dabs, brush, tool);
+        }
         // Clone maps through the 3D camera, so it is a no-op in the 2D view.
         if tool == Tool::Clone && (self.uv.stroke_uv || !self.prepare_clone()) {
             return;
@@ -1250,45 +1258,7 @@ impl Engine {
         let Some(vp_depth) = (if uv_mode { Some(&self.uv.dummy_depth) } else { self.vp_depth.as_ref() }) else { return };
 
         for chunk in dabs.chunks(MAX_DABS) {
-            let mut u = PaintUniform::zeroed();
-            u.view_proj = view.view_proj.to_cols_array_2d();
-            // A perspective camera is a point (w = 1); an orthographic one is a direction
-            // towards the camera (w = 0), and alpha.z tells the shader how depth is encoded.
-            // In the 2D view (params.w = 1) cam_pos holds the UV-to-pixel mapping instead.
-            u.cam_pos = if view.ortho {
-                [view.view_dir.x, view.view_dir.y, view.view_dir.z, 0.0]
-            } else {
-                [view.eye.x, view.eye.y, view.eye.z, 1.0]
-            };
-            u.viewport = [view.width as f32, view.height as f32, view.near, view.far];
-            // The 2D view has no symmetry (the planes are in object space).
-            let sym = if uv_mode { 0.0 } else { brush.symmetry_bits() as f32 };
-            u.params = [brush.hardness, brush.angle_fade, sym, uv_mode as u32 as f32];
-            // alpha.z: orthographic camera (depth is linear); see `linear_depth` in dab.wgsl.
-            u.alpha = [self.has_brush_alpha as u32 as f32, self.brush_alpha.width as f32, view.ortho as u32 as f32, 0.0];
-            u.stencil = self.stencil_uniform();
-            for (i, d) in chunk.iter().enumerate() {
-                u.dabs[i] = [d.x, d.y, d.radius, d.strength];
-                u.dabs2[i] = [d.angle, 0.0, 0.0, 0.0];
-            }
-            self.queue.write_buffer(&self.paint_buf, 0, bytemuck::bytes_of(&u));
-            let bg = bind_group(&self.device, &self.layouts.dab, &[
-                Res::Buf(&self.paint_buf),
-                Res::View(&vp_depth.view),
-                Res::View(&self.brush_alpha.view),
-                Res::Samp(&self.mip_sampler),
-                Res::View(self.stencil_view()),
-            ]);
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            {
-                let mut pass = begin_pass(&mut enc, "dabs", &[color_attachment(&self.stroke_mask.view, None)], None);
-                pass.set_pipeline(&self.pipes.dab);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.set_vertex_buffer(0, self.mesh_gpu.vbuf.slice(..));
-                pass.set_index_buffer(self.mesh_gpu.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..self.mesh_gpu.index_count, 0, 0..chunk.len() as u32);
-            }
-            self.queue.submit([enc.finish()]);
+            self.dab_pass(&self.stroke_mask.view, false, chunk, brush, &view, uv_mode, vp_depth);
         }
 
         let m = &brush.material;
@@ -1338,6 +1308,61 @@ impl Engine {
         }
         self.queue.submit([enc.finish()]);
         self.composite_dirty = true;
+    }
+
+    /// Renders one batch of at most `MAX_DABS` dabs into `target` (an R16F coverage map),
+    /// over its current contents unless `clear`. Shared by painting and the smudge tools.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dab_pass(
+        &self,
+        target: &wgpu::TextureView,
+        clear: bool,
+        chunk: &[Dab],
+        brush: &Brush,
+        view: &PaintView,
+        uv_mode: bool,
+        vp_depth: &Tex,
+    ) {
+        let mut u = PaintUniform::zeroed();
+        u.view_proj = view.view_proj.to_cols_array_2d();
+        // A perspective camera is a point (w = 1); an orthographic one is a direction
+        // towards the camera (w = 0), and alpha.z tells the shader how depth is encoded.
+        // In the 2D view (params.w = 1) cam_pos holds the UV-to-pixel mapping instead.
+        u.cam_pos = if view.ortho {
+            [view.view_dir.x, view.view_dir.y, view.view_dir.z, 0.0]
+        } else {
+            [view.eye.x, view.eye.y, view.eye.z, 1.0]
+        };
+        u.viewport = [view.width as f32, view.height as f32, view.near, view.far];
+        // The 2D view has no symmetry (the planes are in object space).
+        let sym = if uv_mode { 0.0 } else { brush.symmetry_bits() as f32 };
+        u.params = [brush.hardness, brush.angle_fade, sym, uv_mode as u32 as f32];
+        // alpha.z: orthographic camera (depth is linear); see `linear_depth` in dab.wgsl.
+        u.alpha = [self.has_brush_alpha as u32 as f32, self.brush_alpha.width as f32, view.ortho as u32 as f32, 0.0];
+        u.stencil = self.stencil_uniform();
+        for (i, d) in chunk.iter().enumerate() {
+            u.dabs[i] = [d.x, d.y, d.radius, d.strength];
+            u.dabs2[i] = [d.angle, 0.0, 0.0, 0.0];
+        }
+        self.queue.write_buffer(&self.paint_buf, 0, bytemuck::bytes_of(&u));
+        let bg = bind_group(&self.device, &self.layouts.dab, &[
+            Res::Buf(&self.paint_buf),
+            Res::View(&vp_depth.view),
+            Res::View(&self.brush_alpha.view),
+            Res::Samp(&self.mip_sampler),
+            Res::View(self.stencil_view()),
+        ]);
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let clear = clear.then_some([0.0; 4]);
+            let mut pass = begin_pass(&mut enc, "dabs", &[color_attachment(target, clear)], None);
+            pass.set_pipeline(&self.pipes.dab);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.set_vertex_buffer(0, self.mesh_gpu.vbuf.slice(..));
+            pass.set_index_buffer(self.mesh_gpu.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.mesh_gpu.index_count, 0, 0..chunk.len() as u32);
+        }
+        self.queue.submit([enc.finish()]);
     }
 
     pub fn end_stroke(&mut self) {

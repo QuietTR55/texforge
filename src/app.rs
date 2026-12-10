@@ -669,6 +669,14 @@ impl TexForgeApp {
             if i.key_pressed(Key::E) && !i.modifiers.command {
                 self.tool = Tool::Erase;
             }
+            if i.key_pressed(Key::U) && !i.modifiers.command {
+                self.tool = Tool::Smudge;
+                self.picking = false;
+            }
+            if i.key_pressed(Key::J) && !i.modifiers.command {
+                self.tool = Tool::Blur;
+                self.picking = false;
+            }
             if i.key_pressed(Key::M) {
                 self.target = match self.target {
                     PaintTarget::Content => PaintTarget::Mask,
@@ -974,9 +982,28 @@ impl TexForgeApp {
             ui.selectable_value(&mut self.tool, Tool::Erase, "Erase (E)");
             ui.selectable_value(&mut self.tool, Tool::Clone, "Clone (C)")
                 .on_hover_text("Ctrl+click sets the source, then paint to copy the layer's content from it");
+            ui.selectable_value(&mut self.tool, Tool::Smudge, "Smudge (U)")
+                .on_hover_text("Drags the layer's existing content along the stroke");
+            ui.selectable_value(&mut self.tool, Tool::Blur, "Blur (J)")
+                .on_hover_text("Softens the layer's existing content under the stroke");
             ui.toggle_value(&mut self.picking, "Pick (I)")
                 .on_hover_text("Click the model to copy its color, roughness and metallic into the brush");
         });
+        match self.tool {
+            Tool::Smudge => {
+                ui.horizontal(|ui| {
+                    ui.label("Smudge strength");
+                    ui.add(egui::Slider::new(&mut self.brush.smudge_strength, 0.0..=1.0));
+                });
+            }
+            Tool::Blur => {
+                ui.horizontal(|ui| {
+                    ui.label("Blur radius");
+                    ui.add(egui::Slider::new(&mut self.brush.blur_radius, 0.5..=40.0)).on_hover_text("In texels at 1024 px; scales with the resolution");
+                });
+            }
+            _ => {}
+        }
         self.fill_panel(ui);
         self.preset_picker(ui);
         let is_fill = self.doc.selected_layer().is_some_and(Layer::is_mask_only);
@@ -1503,6 +1530,8 @@ impl TexForgeApp {
                     Tool::Paint => Color32::from_white_alpha(200),
                     Tool::Erase => Color32::from_rgb(255, 120, 120),
                     Tool::Clone => Color32::from_rgb(120, 200, 255),
+                    Tool::Smudge => Color32::from_rgb(160, 255, 160),
+                    Tool::Blur => Color32::from_rgb(255, 220, 120),
                 };
                 painter.circle_stroke(p, self.brush.radius, Stroke::new(1.2, col));
                 painter.circle_stroke(p, self.brush.radius * self.brush.hardness.max(0.02), Stroke::new(1.0, col.gamma_multiply(0.4)));

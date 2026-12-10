@@ -263,6 +263,8 @@ impl TexForgeApp {
                     Tool::Erase => Color32::from_rgb(255, 120, 120),
                     // Clone maps through the 3D camera and does nothing in the 2D view.
                     Tool::Clone => Color32::from_white_alpha(60),
+                    Tool::Smudge => Color32::from_rgb(160, 255, 160),
+                    Tool::Blur => Color32::from_rgb(255, 220, 120),
                 };
                 let r = self.brush.radius * self.uv.view.texel_px(res) / ppp;
                 painter.circle_stroke(p, r, Stroke::new(1.2, col));

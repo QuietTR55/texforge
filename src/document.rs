@@ -508,6 +508,10 @@ pub enum Tool {
     /// Copies the layer's existing content from a source point (Ctrl+click) into the
     /// painted area. See `engine::brush`.
     Clone,
+    /// Drags the layer's current content along the stroke (`engine::smudge`).
+    Smudge,
+    /// Averages the layer's current content under the stroke (`engine::smudge`).
+    Blur,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -547,6 +551,10 @@ pub struct Brush {
     pub pressure_curve: f32,
     /// Random flow per dab, 0..1 (1 = down to zero).
     pub flow_jitter: f32,
+    /// Smudge tool: how much of the stroke's motion carries the paint along, 0..1.
+    pub smudge_strength: f32,
+    /// Blur tool: kernel radius in texels at 1024 px (scaled with the resolution).
+    pub blur_radius: f32,
 }
 
 impl Brush {
@@ -577,6 +585,8 @@ impl Default for Brush {
             pressure_min: 0.1,
             pressure_curve: 1.0,
             flow_jitter: 0.0,
+            smudge_strength: 0.7,
+            blur_radius: 6.0,
         }
     }
 }
