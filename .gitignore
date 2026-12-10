@@ -1,3 +1,4 @@
 target/
 *.tfproj/
 out/
+.claude/worktrees/
