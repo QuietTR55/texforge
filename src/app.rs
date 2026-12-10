@@ -51,12 +51,17 @@ fn is_mesh_file(p: &std::path::Path) -> bool {
 }
 
 
+mod brush;
+use brush::BrushUi;
+
 pub struct TexForgeApp {
     engine: Engine,
     render_state: egui_wgpu::RenderState,
     doc: Document,
     brush: Brush,
     brush_alpha: Option<BrushAlpha>,
+    /// Presets, pen pressure, stencil and clone state (`app/brush.rs`).
+    bx: BrushUi,
     rng: Rng,
     tool: Tool,
     target: PaintTarget,
@@ -129,6 +134,7 @@ impl TexForgeApp {
             doc: Document::default(),
             brush: Brush::default(),
             brush_alpha: None,
+            bx: BrushUi::new(),
             rng: Rng(0x2545_F491_4F6C_DD1D),
             tool: Tool::Paint,
             target: PaintTarget::Content,
@@ -605,6 +611,10 @@ impl TexForgeApp {
                 self.tool = Tool::Paint;
                 self.picking = false;
             }
+            if i.key_pressed(Key::C) && !i.modifiers.command {
+                self.tool = Tool::Clone;
+                self.picking = false;
+            }
             if i.key_pressed(Key::I) {
                 self.picking = !self.picking;
             }
@@ -662,40 +672,36 @@ impl TexForgeApp {
 
     fn queue_dabs_to(&mut self, p: Pos2, ppp: f32) {
         let radius = self.brush.radius * ppp;
-        let step = (radius * self.brush.spacing).max(1.0);
+        let pressure = self.pen_pressure();
         match self.last_pointer {
             None => {
-                self.push_dab(p, radius, Vec2::X);
-                self.next_dab_in = step;
+                self.next_dab_in = self.push_dab(p, radius, Vec2::X, pressure);
             }
             Some(from) => {
                 let d = p - from;
                 let len = d.length();
                 if len > 0.0 {
                     let dir = d / len;
+                    let from_pressure = self.last_pen_pressure();
                     let mut t = self.next_dab_in;
                     while t <= len {
-                        self.push_dab(from + dir * t, radius, dir);
-                        t += step;
+                        let pr = from_pressure + (pressure - from_pressure) * (t / len);
+                        t += self.push_dab(from + dir * t, radius, dir, pr);
                     }
                     self.next_dab_in = t - len;
                 }
             }
         }
+        self.set_last_pen_pressure(pressure);
         self.last_pointer = Some(p);
     }
 
-    /// Queues one dab, with the brush's rotation, jitter and scatter applied.
-    fn push_dab(&mut self, p: Pos2, radius: f32, dir: Vec2) {
-        let b = self.brush;
-        let mut angle = b.angle.to_radians();
-        if b.follow_stroke {
-            angle += dir.y.atan2(dir.x);
-        }
-        angle += self.rng.signed() * b.angle_jitter * std::f32::consts::PI;
-        let radius = radius * (1.0 - b.size_jitter * self.rng.unit());
-        let offset = Vec2::new(self.rng.signed(), self.rng.signed()) * b.scatter * radius;
-        self.pending_dabs.push(Dab { x: p.x + offset.x, y: p.y + offset.y, radius, strength: b.flow, angle });
+    /// Queues one dab, with the brush's rotation, jitter, scatter and pen pressure applied.
+    /// Returns the distance to the next dab, which follows the dab's own (jittered) size.
+    fn push_dab(&mut self, p: Pos2, radius: f32, dir: Vec2, pressure: f32) -> f32 {
+        let (dab, step) = self.brush.make_dab(&mut self.rng, [p.x, p.y], radius, [dir.x, dir.y], pressure);
+        self.pending_dabs.push(dab);
+        step
     }
 
     fn set_brush_alpha(&mut self, alpha: Option<BrushAlpha>) {
@@ -706,6 +712,7 @@ impl TexForgeApp {
     fn alpha_editor(&mut self, ui: &mut egui::Ui) {
         let current = self.brush_alpha.as_ref().map(|a| a.name.clone()).unwrap_or_else(|| "Round (none)".into());
         let mut pick: Option<Option<BrushAlpha>> = None;
+        let mut picked_path = None;
         egui::ComboBox::from_id_salt("alpha").selected_text(current).show_ui(ui, |ui| {
             if ui.selectable_label(self.brush_alpha.is_none(), "Round (none)").clicked() {
                 pick = Some(None);
@@ -720,13 +727,17 @@ impl TexForgeApp {
             if ui.button("Load image…").clicked() {
                 if let Some(path) = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg", "tga"]).pick_file() {
                     match BrushAlpha::load(&path) {
-                        Ok(a) => pick = Some(Some(a)),
+                        Ok(a) => {
+                            pick = Some(Some(a));
+                            picked_path = Some(path);
+                        }
                         Err(e) => self.status = format!("Could not load alpha: {e:#}"),
                     }
                 }
             }
         });
         if let Some(a) = pick {
+            self.bx.alpha_path = picked_path;
             self.set_brush_alpha(a);
         }
     }
@@ -896,9 +907,12 @@ impl TexForgeApp {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tool, Tool::Paint, "Paint (B)");
             ui.selectable_value(&mut self.tool, Tool::Erase, "Erase (E)");
+            ui.selectable_value(&mut self.tool, Tool::Clone, "Clone (C)")
+                .on_hover_text("Ctrl+click sets the source, then paint to copy the layer's content from it");
             ui.toggle_value(&mut self.picking, "Pick (I)")
                 .on_hover_text("Click the model to copy its color, roughness and metallic into the brush");
         });
+        self.preset_picker(ui);
         let is_fill = self.doc.selected_layer().is_some_and(Layer::is_mask_only);
         ui.horizontal(|ui| {
             ui.label("Target:");
@@ -961,6 +975,7 @@ impl TexForgeApp {
             });
             ui.end_row();
         });
+        self.brush_extras_ui(ui);
         ui.separator();
         if is_fill || self.target == PaintTarget::Mask {
             ui.label(RichText::new("Painting the layer mask: Paint reveals, Erase hides.").weak());
@@ -1232,13 +1247,17 @@ impl TexForgeApp {
         let ppp = ctx.pixels_per_point();
         let (px_w, px_h) = ((rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32);
 
+        // Pen pressure, and the stencil (S held: it takes over painting and orbiting)
+        self.read_pen_pressure(&ctx);
+        let stencil_edit = self.stencil_input(&resp, rect, &ctx);
+
         // Camera
         let (alt, scroll, pointer) = ctx.input(|i| (i.modifiers.alt, i.smooth_scroll_delta.y, i.pointer.clone()));
         let delta = pointer.delta();
         if resp.hovered() && scroll != 0.0 {
             self.cam.zoom(scroll);
         }
-        if resp.dragged_by(egui::PointerButton::Secondary) || (alt && resp.dragged_by(egui::PointerButton::Primary)) {
+        if !stencil_edit && (resp.dragged_by(egui::PointerButton::Secondary) || (alt && resp.dragged_by(egui::PointerButton::Primary))) {
             self.cam.orbit(delta.x, delta.y);
         }
         if resp.dragged_by(egui::PointerButton::Middle) {
@@ -1249,7 +1268,8 @@ impl TexForgeApp {
         let to_px = |p: Pos2| Pos2::new((p.x - rect.min.x) * ppp, (p.y - rect.min.y) * ppp);
         let hover_pos = pointer.hover_pos().filter(|p| rect.contains(*p));
         let shift = ctx.input(|i| i.modifiers.shift);
-        let press_pos = hover_pos.filter(|_| !self.painting && !alt && pointer.primary_pressed() && resp.hovered());
+        let press_pos = hover_pos.filter(|_| !self.painting && !alt && !stencil_edit && pointer.primary_pressed() && resp.hovered());
+        let press_pos = self.clone_source_click(press_pos, ctx.input(|i| i.modifiers.command), rect, ppp);
         if let (true, Some(p)) = (self.picking, press_pos) {
             self.pick_material(to_px(p), px_w as f32, px_h as f32);
         } else if let Some(press_pos) = press_pos {
@@ -1257,7 +1277,7 @@ impl TexForgeApp {
                 let is_fill = self.doc.layer(id).is_some_and(Layer::is_mask_only);
                 let target = if is_fill { PaintTarget::Mask } else { self.target };
                 self.commit_layer_edit();
-                if self.engine.begin_stroke(id, target) {
+                if self.start_stroke_ok(to_px(press_pos), target) && self.engine.begin_stroke(id, target) {
                     self.painting = true;
                     self.last_pointer = None;
                     self.lazy_pos = Some(press_pos);
@@ -1290,6 +1310,7 @@ impl TexForgeApp {
                 self.last_stroke_end = self.last_pointer.map(|p| (p, self.cam));
             }
         }
+        self.sync_stencil(ppp);
         if !self.pending_dabs.is_empty() {
             let dabs = std::mem::take(&mut self.pending_dabs);
             self.engine.stroke_dabs(&dabs, &self.brush, self.tool);
@@ -1319,6 +1340,11 @@ impl TexForgeApp {
             painter.image(id, rect, egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
 
+        self.stencil_overlay(&painter, rect);
+        if self.tool == Tool::Clone {
+            self.clone_overlay(&painter, rect, ppp, hover_pos);
+        }
+
         // Brush cursor
         if let (true, Some(lp), Some(p)) = (self.painting && self.lazy_radius > 0.0, self.lazy_pos, hover_pos) {
             painter.line_segment([lp, p], Stroke::new(1.0, Color32::from_white_alpha(90)));
@@ -1333,6 +1359,7 @@ impl TexForgeApp {
                 let col = match self.tool {
                     Tool::Paint => Color32::from_white_alpha(200),
                     Tool::Erase => Color32::from_rgb(255, 120, 120),
+                    Tool::Clone => Color32::from_rgb(120, 200, 255),
                 };
                 painter.circle_stroke(p, self.brush.radius, Stroke::new(1.2, col));
                 painter.circle_stroke(p, self.brush.radius * self.brush.hardness.max(0.02), Stroke::new(1.0, col.gamma_multiply(0.4)));
@@ -1443,7 +1470,10 @@ impl TexForgeApp {
                     ("Middle drag", "Pan"),
                     ("Scroll", "Zoom"),
                     ("[  ]", "Brush size"),
-                    ("B / E", "Paint / Erase"),
+                    ("B / E / C", "Paint / Erase / Clone"),
+                    ("Ctrl + click (Clone)", "Set the clone source"),
+                    ("S + left drag", "Move the stencil"),
+                    ("S + right drag", "Scale (up/down) and rotate (left/right) the stencil"),
                     ("I", "Pick material from the model"),
                     ("M", "Toggle content / mask"),
                     ("F", "Frame mesh"),
