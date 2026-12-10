@@ -204,7 +204,7 @@ pub fn load_project(dir: &Path) -> Result<LoadedProject> {
     for layer in &pf.layers {
         let base = dir.join(format!("layer_{}", layer.id));
         let mask = image::open(base.with_extension("mask.png"))?.to_luma8();
-        let mut px = LayerPixels { size: n, a: Vec::new(), b: Vec::new(), h: Vec::new(), mask: mask.into_raw() };
+        let mut px = LayerPixels { size: n, a: Vec::new(), b: Vec::new(), h: Vec::new(), mask: mask.into_raw(), ..Default::default() };
         if !layer.is_mask_only() {
             px.a = image::open(base.with_extension("a.png"))?.to_rgba8().into_raw();
             px.b = image::open(base.with_extension("b.png"))?.to_rgba8().into_raw();
@@ -286,5 +286,5 @@ pub fn import_map(path: &Path, channel: ImportChannel, res: u32) -> Result<Layer
             }
         }
     }
-    Ok(LayerPixels { size: res, a, b, h: bytemuck::cast_slice(&h).to_vec(), mask: vec![255; n] })
+    Ok(LayerPixels { size: res, a, b, h: bytemuck::cast_slice(&h).to_vec(), mask: vec![255; n], ..Default::default() })
 }

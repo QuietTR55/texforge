@@ -34,6 +34,8 @@ struct FillGpu {
     a: Tex,
     b: Tex,
     h: Tex,
+    e: Tex,
+    o: Tex,
     stamp: u64,
 }
 
@@ -67,6 +69,10 @@ pub(super) struct FillUniform {
     xform2: [f32; 4],
     kinds: [f32; 4],
     chan: [[f32; 4]; 4],
+    /// Constant emissive rgb, w = enabled (`Material::enabled_ext[0]`).
+    ext: [f32; 4],
+    /// Constant opacity x, y = enabled (`Material::enabled_ext[1]`).
+    ext2: [f32; 4],
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -215,7 +221,7 @@ impl Engine {
             vs: "vs_fullscreen",
             fs: "fs_resolve",
             mesh: false,
-            targets: &[target(FMT_A), target(FMT_B), target(FMT_H)],
+            targets: &[target(FMT_A), target(FMT_B), target(FMT_H), target(FMT_E), target(FMT_O)],
             depth: None,
         });
         let mip_pipe = make_pipeline(d, PipeDesc {
@@ -263,9 +269,9 @@ impl Engine {
         h.finish()
     }
 
-    /// Records one resolve pass that evaluates `mat` / `src` into the three textures `out`
-    /// (A, B, H, sized like the layer resolution). Needs `ensure_resolve_gpu` first.
-    pub(super) fn record_resolve(&self, enc: &mut wgpu::CommandEncoder, mat: &Material, src: &FillSources, out: [&Tex; 3]) {
+    /// Records one resolve pass that evaluates `mat` / `src` into the five textures `out`
+    /// (A, B, H, E, O, sized like the layer resolution). Needs `ensure_resolve_gpu` first.
+    pub(super) fn record_resolve(&self, enc: &mut wgpu::CommandEncoder, mat: &Material, src: &FillSources, out: [&Tex; 5]) {
         let gpu = self.materials.gpu.as_ref().expect("resolve pipelines exist");
         let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fill_uniform"),
@@ -292,7 +298,13 @@ impl Engine {
         let mut pass = begin_pass(
             enc,
             "fill_resolve",
-            &[color_attachment(&out[0].view, None), color_attachment(&out[1].view, None), color_attachment(&out[2].view, None)],
+            &[
+                color_attachment(&out[0].view, None),
+                color_attachment(&out[1].view, None),
+                color_attachment(&out[2].view, None),
+                color_attachment(&out[3].view, None),
+                color_attachment(&out[4].view, None),
+            ],
             None,
         );
         pass.set_pipeline(&gpu.pipe);
@@ -321,32 +333,34 @@ impl Engine {
         let mut enc = self.device.create_command_encoder(&Default::default());
         for (layer, stamp) in todo {
             let reuse = self.materials.fills.remove(&layer.id).filter(|f| f.a.width == res);
-            let (a, b, h) = match reuse {
-                Some(f) => (f.a, f.b, f.h),
+            let (a, b, h, e, o) = match reuse {
+                Some(f) => (f.a, f.b, f.h, f.e, f.o),
                 None => (
                     create_tex(&self.device, "fill_a", res, res, FMT_A, LAYER_USAGE),
                     create_tex(&self.device, "fill_b", res, res, FMT_B, LAYER_USAGE),
                     create_tex(&self.device, "fill_h", res, res, FMT_H, LAYER_USAGE),
+                    create_tex(&self.device, "fill_e", res, res, FMT_E, LAYER_USAGE),
+                    create_tex(&self.device, "fill_o", res, res, FMT_O, LAYER_USAGE),
                 ),
             };
-            self.record_resolve(&mut enc, &layer.fill, &layer.sources, [&a, &b, &h]);
-            self.materials.fills.insert(layer.id, FillGpu { a, b, h, stamp });
+            self.record_resolve(&mut enc, &layer.fill, &layer.sources, [&a, &b, &h, &e, &o]);
+            self.materials.fills.insert(layer.id, FillGpu { a, b, h, e, o, stamp });
         }
         self.queue.submit([enc.finish()]);
     }
 
-    /// The textures `composite` should read as a layer's a / b / h channels: the resolved
-    /// fill for image / procedural fills, the layer's own textures otherwise.
-    pub(super) fn content_views<'a>(&'a self, id: LayerId, gpu: &'a LayerGpu) -> [&'a wgpu::TextureView; 3] {
+    /// The textures `composite` should read as a layer's A / B / H / E / O channels: the
+    /// resolved fill for image / procedural fills, the layer's own textures otherwise.
+    pub(super) fn content_views<'a>(&'a self, id: LayerId, gpu: &'a LayerGpu) -> [&'a wgpu::TextureView; 5] {
         match self.materials.fills.get(&id) {
-            Some(f) => [&f.a.view, &f.b.view, &f.h.view],
-            None => [&gpu.a.view, &gpu.b.view, &gpu.h.view],
+            Some(f) => [&f.a.view, &f.b.view, &f.h.view, &f.e.view, &f.o.view],
+            None => [&gpu.a.view, &gpu.b.view, &gpu.h.view, &gpu.e.view, &gpu.o.view],
         }
     }
 
     /// GPU memory of resolved fills and registered images, for diagnostics.
     pub fn material_bytes(&self) -> u64 {
-        let fills: u64 = self.materials.fills.values().map(|f| f.a.bytes() + f.b.bytes() + f.h.bytes()).sum();
+        let fills: u64 = self.materials.fills.values().map(|f| f.a.bytes() + f.b.bytes() + f.h.bytes() + f.e.bytes() + f.o.bytes()).sum();
         let images: u64 = self.materials.images.values().map(|e| e.tex.bytes() * 4 / 3).sum();
         fills + images
     }
@@ -381,5 +395,7 @@ pub(super) fn fill_uniform(f: &Material, s: &FillSources, images: &BTreeMap<Imag
         xform2: [rot.cos(), rot.sin(), s.triplanar_scale, 0.0],
         kinds,
         chan,
+        ext: [f.emissive[0], f.emissive[1], f.emissive[2], en(f.enabled_ext[0])],
+        ext2: [f.opacity, en(f.enabled_ext[1]), 0.0, 0.0],
     }
 }

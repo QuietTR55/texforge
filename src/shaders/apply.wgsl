@@ -5,6 +5,8 @@ struct BrushUniform {
     values: vec4<f32>,    // roughness, metallic, height, _
     channels: vec4<f32>,  // enabled: color, roughness, metallic, height
     mode: vec4<f32>,      // x: erase, y: textured brush material (see brush_material)
+    emissive: vec4<f32>,  // rgb emissive, w = emissive enabled
+    opacity: vec4<f32>,   // x = opacity, y = opacity enabled
 };
 
 @group(0) @binding(0) var<uniform> bu: BrushUniform;
@@ -17,6 +19,12 @@ struct BrushUniform {
 @group(0) @binding(5) var brush_a: texture_2d<f32>;
 @group(0) @binding(6) var brush_b: texture_2d<f32>;
 @group(0) @binding(7) var brush_h: texture_2d<f32>;
+// Snapshot of the layer's emissive (rgb, coverage) and opacity (opacity, coverage).
+@group(0) @binding(8) var base_e: texture_2d<f32>;
+@group(0) @binding(9) var base_o: texture_2d<f32>;
+// The textured brush's emissive and opacity (brushmat.rs), read when mode.y is set.
+@group(0) @binding(10) var brush_e: texture_2d<f32>;
+@group(0) @binding(11) var brush_o: texture_2d<f32>;
 
 struct BrushSample {
     color: vec3<f32>,
@@ -45,6 +53,8 @@ struct ContentOut {
     @location(0) a: vec4<f32>,
     @location(1) b: vec4<f32>,
     @location(2) h: vec4<f32>,
+    @location(3) e: vec4<f32>,
+    @location(4) o: vec4<f32>,
 };
 
 @fragment
@@ -54,12 +64,33 @@ fn fs_apply_content(@builtin(position) frag: vec4<f32>) -> ContentOut {
     let A = textureLoad(base_a, p, 0);
     let B = textureLoad(base_b, p, 0); // rough, metal, rough_a, metal_a
     let H = textureLoad(base_h, p, 0); // height, height_a
+    let E = textureLoad(base_e, p, 0);
+    let O = textureLoad(base_o, p, 0);
     let bm = brush_material(p);
+    var em = bu.emissive.rgb;
+    var op = bu.opacity.x;
+    if (bu.mode.y > 0.5) {
+        em = textureLoad(brush_e, p, 0).rgb;
+        op = textureLoad(brush_o, p, 0).r;
+    }
     var o: ContentOut;
     o.a = A;
     o.b = B;
     o.h = vec4<f32>(H.rg, 0.0, 1.0);
+    o.e = E;
+    o.o = O;
     let erase = bu.mode.x > 0.5;
+    // Erase clears emissive and opacity coverage (whatever the brush's flags say).
+    if (erase) {
+        o.e = vec4<f32>(E.rgb, E.a * (1.0 - s));
+        o.o = vec4<f32>(O.r, O.g * (1.0 - s), 0.0, 0.0);
+    } else if (bu.emissive.w > 0.5) {
+        o.e = over_color(em, s, E.rgb, E.a);
+    }
+    if (!erase && bu.opacity.y > 0.5) {
+        let r = over_scalar(op, s, O.r, O.g);
+        o.o = vec4<f32>(r.x, r.y, 0.0, 0.0);
+    }
     if (bu.channels.x > 0.5) {
         if (erase) {
             o.a = vec4<f32>(A.rgb, A.a * (1.0 - s));

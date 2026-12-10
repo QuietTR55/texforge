@@ -1,5 +1,6 @@
 // Blends one layer onto the accumulated material (ping-pong, one pass per layer).
-// accum0 = base color (sRGB) ; accum1 = roughness, metallic, height
+// accum0 = base color (sRGB) ; accum1 = roughness, metallic, height ; accum2 = emissive rgb,
+// opacity (a). Bottom of the stack: emissive black, opacity 1.
 
 struct LayerUniform {
     fill_color: vec4<f32>,  // sRGB rgb, a = color enabled
@@ -19,6 +20,8 @@ struct LayerUniform {
     post: vec4<f32>,        // posterize levels (0 off), threshold on, threshold level, _
     invert: vec4<f32>,      // invert color, roughness, metallic, height (1 = invert)
     fx: vec4<f32>,          // filters: noise grain, warp feature size (texels), monochrome, angle (rad)
+    ext: vec4<f32>,         // fill: emissive rgb, emissive enabled
+    ext2: vec4<f32>,        // fill: opacity, opacity enabled, _, _
 };
 
 fn rgb_to_hsv(c: vec3<f32>) -> vec3<f32> {
@@ -139,6 +142,38 @@ fn color_post(c: vec3<f32>) -> vec3<f32> {
 @group(0) @binding(6) var layer_mask: texture_2d<f32>;
 @group(0) @binding(7) var bake0: texture_2d<f32>;
 @group(0) @binding(8) var bake1: texture_2d<f32>;
+// Emissive / opacity: the accumulator (prev2), and the layer's own E (rgb, coverage) and
+// O (opacity, coverage) textures. Fill layers without a resolved texture use `ext` / `ext2`.
+@group(0) @binding(9) var prev2: texture_2d<f32>;
+@group(0) @binding(10) var layer_e: texture_2d<f32>;
+@group(0) @binding(11) var layer_o: texture_2d<f32>;
+
+struct ExtSample {
+    e: vec3<f32>,   // emissive
+    ea: f32,        // emissive coverage
+    op: f32,        // opacity
+    opa: f32,       // opacity coverage
+};
+
+// The layer's emissive and opacity at p (before the mask): its textures for paint layers and
+// image / procedural fills, its constants for plain fills.
+fn layer_ext(p: vec2<i32>) -> ExtSample {
+    var s: ExtSample;
+    if (lu.params.x < 0.5 || lu.fill_vals.w > 0.5) {
+        let E = textureLoad(layer_e, p, 0);
+        let O = textureLoad(layer_o, p, 0);
+        s.e = E.rgb;
+        s.ea = E.a;
+        s.op = O.r;
+        s.opa = O.g;
+    } else {
+        s.e = lu.ext.rgb;
+        s.ea = lu.ext.w;
+        s.op = lu.ext2.x;
+        s.opa = lu.ext2.y;
+    }
+    return s;
+}
 
 fn blend_color(mode: u32, a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
     switch mode {
@@ -358,6 +393,7 @@ fn union_alpha(prev: f32, cover: f32) -> f32 {
 struct CompOut {
     @location(0) o0: vec4<f32>,
     @location(1) o1: vec4<f32>,
+    @location(2) o2: vec4<f32>,
 };
 
 @fragment
@@ -365,6 +401,7 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> CompOut {
     let p = vec2<i32>(frag.xy);
     let c0 = textureLoad(prev0, p, 0);
     let c1 = textureLoad(prev1, p, 0);
+    let c2 = textureLoad(prev2, p, 0);
     var mask = textureLoad(layer_mask, p, 0).r * lu.params.z;
 
     var col = lu.fill_color.rgb;
@@ -426,6 +463,7 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> CompOut {
         if (lu.invert.z > 0.5) { am = 1.0 - am; }
         if (lu.invert.w > 0.5) { ah = 1.0 - ah; }
         o.o1 = vec4<f32>(mix(c1.x, ar, mask), mix(c1.y, am, mask), mix(c1.z, ah, mask), 1.0);
+        o.o2 = c2;
         return o;
     }
     let blended = blend_color(u32(lu.params.y + 0.5), c0.rgb, col);
@@ -437,5 +475,10 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> CompOut {
         h = clamp(c1.z + (height - 0.5) * height_a * mask, 0.0, 1.0);
     }
     o.o1 = vec4<f32>(r, m, h, 1.0);
+    // Emissive blends with the layer's blend mode, weighted by its coverage; opacity blends Normal.
+    let ex = layer_ext(p);
+    let ecov = ex.ea * mask;
+    let eblend = blend_color(u32(lu.params.y + 0.5), c2.rgb, ex.e);
+    o.o2 = vec4<f32>(mix(c2.rgb, eblend, ecov), mix(c2.a, ex.op, ex.opa * mask));
     return o;
 }

@@ -14,6 +14,8 @@ struct Camera {
 @group(0) @binding(2) var mat0: texture_2d<f32>;
 @group(0) @binding(3) var mat1: texture_2d<f32>;
 @group(0) @binding(4) var bake1: texture_2d<f32>;
+// Composited emissive (rgb) and opacity (a), with mips like mat0 / mat1.
+@group(0) @binding(5) var mat2: texture_2d<f32>;
 // Baked mesh maps (bake.rs): r = ambient occlusion, b = AO has been baked.
 @group(2) @binding(0) var bake_maps: texture_2d<f32>;
 // Color ID map (engine/idmask.rs), shown by the "Color ID" view mode.
@@ -250,6 +252,7 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
     let hu = textureSampleGrad(mat1, samp, i.uv - vec2<f32>(0.0, t), gx, gy).z;
     let hd = textureSampleGrad(mat1, samp, i.uv + vec2<f32>(0.0, t), gx, gy).z;
     let curv_tex = textureSample(bake1, samp, i.uv).w;
+    let s2 = textureSampleGrad(mat2, samp, i.uv, gx, gy);
 
     let n_geo = normalize(i.normal);
     var tangent = i.tangent.xyz - n_geo * dot(n_geo, i.tangent.xyz);
@@ -278,6 +281,8 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
             let id = textureLoad(id_map, clamp(vec2<i32>(floor(i.uv * vec2<f32>(dims))), vec2<i32>(0), dims - 1), 0);
             return vec4<f32>(srgb_to_linear(select(vec3<f32>(0.05), id.rgb, id.a > 0.5)), 1.0);
         }
+        case 9u: { return vec4<f32>(srgb_to_linear(s2.rgb), 1.0); }
+        case 10u: { return gray(s2.a); }
         case 7u: {
             let cell = floor(i.uv * 32.0);
             let chk = fract((cell.x + cell.y) * 0.5) * 2.0;
@@ -287,6 +292,12 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
         default: {}
     }
 
+    // Opacity: cut out below half (Cutout), or blend over the background (Blend, via alpha).
+    let opacity = clamp(s2.a, 0.0, 1.0);
+    let omode = u32(cam.viewport.z + 0.5);
+    if (omode == 0u && opacity < 0.5) {
+        discard;
+    }
     let base = srgb_to_linear(s0.rgb);
     let rough = clamp(s1.x, 0.03, 1.0);
     let metal = clamp(s1.y, 0.0, 1.0);
@@ -318,8 +329,10 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
 
     let diffuse = base * (1.0 - metal) * irr * ao;
     let specular = env_specular(r, rough) * env_brdf(f0, rough, nv) * spec_occlusion(nv, ao, rough) * spec_vis;
-    let color = (diffuse + specular) * cam.params.w;
-    return vec4<f32>(tonemap(color), 1.0);
+    // Emissive is light the surface gives off: added to the lit color, before tone mapping.
+    let emissive = srgb_to_linear(s2.rgb);
+    let color = (diffuse + specular + emissive) * cam.params.w;
+    return vec4<f32>(tonemap(color), select(1.0, opacity, omode == 1u));
 }
 
 // ---------------------------------------------------------------------------

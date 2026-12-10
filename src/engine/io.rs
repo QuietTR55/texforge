@@ -40,23 +40,34 @@ impl Engine {
         if padding == Padding::ENGINE {
             return (m0, m1);
         }
+        (self.pad_texels(&m0, padding), self.pad_texels(&m1, padding))
+    }
+
+    /// Like `read_material_ext`, padded by `padding` (see `read_material_padded`).
+    pub fn read_material_ext_padded(&self, padding: Padding) -> Vec<f16> {
+        let m = self.read_material_ext();
+        if padding == Padding::ENGINE {
+            return m;
+        }
+        self.pad_texels(&m, padding)
+    }
+
+    /// Extends the covered texels of a 4-channel f16 texture by `padding`.
+    fn pad_texels(&self, m: &[f16], padding: Padding) -> Vec<f16> {
         let n = self.res as usize;
         let radius = match padding {
             Padding::Pixels(p) => p,
             Padding::Infinite => u32::MAX,
         };
         let src = nearest_source(&self.coverage_mask(), n, radius);
-        let remap = |m: &[f16]| -> Vec<f16> {
-            let mut out = vec![f16::ZERO; m.len()];
-            for (i, &s) in src.iter().enumerate() {
-                if s != u32::MAX {
-                    let s = s as usize;
-                    out[i * 4..i * 4 + 4].copy_from_slice(&m[s * 4..s * 4 + 4]);
-                }
+        let mut out = vec![f16::ZERO; m.len()];
+        for (i, &s) in src.iter().enumerate() {
+            if s != u32::MAX {
+                let s = s as usize;
+                out[i * 4..i * 4 + 4].copy_from_slice(&m[s * 4..s * 4 + 4]);
             }
-            out
-        };
-        (remap(&m0), remap(&m1))
+        }
+        out
     }
 }
 

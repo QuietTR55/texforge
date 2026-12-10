@@ -263,7 +263,7 @@ fn write_paint(engine: &mut Engine, id: LayerId, f: impl Fn(u32, u32) -> ([u8; 4
             h.push(ph);
         }
     }
-    engine.write_layer(id, &LayerPixels { size: RES, a, b, h: f16_bytes(&h), mask: vec![255; n * n] });
+    engine.write_layer(id, &LayerPixels { size: RES, a, b, h: f16_bytes(&h), mask: vec![255; n * n], ..Default::default() });
 }
 
 fn material(engine: &mut Engine, doc: &Document) -> (Vec<f16>, Vec<f16>) {

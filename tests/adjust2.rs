@@ -31,7 +31,7 @@ fn push(engine: &mut Engine, doc: &mut Document, layer: Layer) -> LayerId {
 /// A uniform fill: color 0..1, roughness 0.3, metallic 0.2, height 0.5.
 fn fill(doc: &mut Document, color: [f32; 3]) -> Layer {
     let mut l = doc.new_layer(LayerKind::Fill);
-    l.fill = Material { color, roughness: 0.3, metallic: 0.2, height: 0.5, enabled: [true, true, true, false] };
+    l.fill = Material { color, roughness: 0.3, metallic: 0.2, height: 0.5, enabled: [true, true, true, false], ..Default::default() };
     l
 }
 
@@ -54,7 +54,7 @@ fn paint(engine: &mut Engine, doc: &mut Document, f: impl Fn(u32, u32) -> [f32; 
             h.push((0.5, 1.0));
         }
     }
-    engine.write_layer(id, &LayerPixels { size: RES, a, b, h: f16_bytes(&h), mask: vec![255; n * n] });
+    engine.write_layer(id, &LayerPixels { size: RES, a, b, h: f16_bytes(&h), mask: vec![255; n * n], ..Default::default() });
     id
 }
 

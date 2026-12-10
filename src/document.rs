@@ -884,8 +884,22 @@ impl ViewMode {
             ViewMode::Opacity => "Opacity",
         }
     }
+    /// Shader view index (read by `viewport.wgsl` / `uvview.wgsl`). Fixed numbers: other
+    /// code depends on them, so new modes append here.
     pub fn index(self) -> u32 {
-        Self::ALL.iter().position(|b| *b == self).unwrap() as u32
+        match self {
+            ViewMode::Material => 0,
+            ViewMode::BaseColor => 1,
+            ViewMode::Roughness => 2,
+            ViewMode::Metallic => 3,
+            ViewMode::Height => 4,
+            ViewMode::Normal => 5,
+            ViewMode::Curvature => 6,
+            ViewMode::UvCoverage => 7,
+            ViewMode::Id => 8,
+            ViewMode::Emissive => 9,
+            ViewMode::Opacity => 10,
+        }
     }
 }
 

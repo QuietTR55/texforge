@@ -22,11 +22,22 @@ pub enum UvMode {
     Curvature,
     /// The mask of the selected layer (`UvViewOptions::layer`).
     LayerMask,
+    Emissive,
+    Opacity,
 }
 
 impl UvMode {
-    pub const ALL: [UvMode; 7] =
-        [UvMode::BaseColor, UvMode::Roughness, UvMode::Metallic, UvMode::Height, UvMode::Normal, UvMode::Curvature, UvMode::LayerMask];
+    pub const ALL: [UvMode; 9] = [
+        UvMode::BaseColor,
+        UvMode::Roughness,
+        UvMode::Metallic,
+        UvMode::Height,
+        UvMode::Normal,
+        UvMode::Curvature,
+        UvMode::LayerMask,
+        UvMode::Emissive,
+        UvMode::Opacity,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             UvMode::BaseColor => "Base color",
@@ -36,6 +47,8 @@ impl UvMode {
             UvMode::Normal => "Normal",
             UvMode::Curvature => "Curvature",
             UvMode::LayerMask => "Layer mask",
+            UvMode::Emissive => "Emissive",
+            UvMode::Opacity => "Opacity",
         }
     }
     pub fn index(self) -> u32 {
@@ -145,7 +158,7 @@ impl UvState {
         let layout = bgl(
             device,
             "uv_view",
-            &[Bind::Uniform, Bind::Sampler, Bind::TexFilter, Bind::TexFilter, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad],
+            &[Bind::Uniform, Bind::Sampler, Bind::TexFilter, Bind::TexFilter, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexFilter],
         );
         let pl = self::layout(device, &layout);
         let module = shader(device, "uv_view", SHADER_UV);
@@ -245,6 +258,7 @@ impl Engine {
             Res::View(&self.bake0.view),
             Res::View(&self.bake1.view),
             Res::View(mask),
+            Res::View(&self.mat2.view),
         ]);
         let color = self.uv.color.as_ref().unwrap();
         let mut enc = self.device.create_command_encoder(&Default::default());

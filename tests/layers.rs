@@ -52,7 +52,7 @@ fn write_paint(engine: &mut Engine, id: LayerId, f: impl Fn(u32, u32) -> Px) {
             h.push(ph);
         }
     }
-    engine.write_layer(id, &LayerPixels { size: RES, a, b, h: f16_bytes(&h), mask: vec![255; n * n] });
+    engine.write_layer(id, &LayerPixels { size: RES, a, b, h: f16_bytes(&h), mask: vec![255; n * n], ..Default::default() });
 }
 
 /// Red-ish color that fades in from left to right.
