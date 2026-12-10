@@ -1258,18 +1258,45 @@ impl TexForgeApp {
                     if !matches!(layer.kind, LayerKind::Adjustment | LayerKind::Filter) {
                         ui.label("Color blend");
                         egui::ComboBox::from_id_salt("blend").selected_text(layer.blend.label()).show_ui(ui, |ui| {
-                            for b in BlendMode::ALL {
-                                ui.selectable_value(&mut layer.blend, b, b.label());
+                            for (i, group) in BlendMode::GROUPS.iter().enumerate() {
+                                if i > 0 {
+                                    ui.separator();
+                                }
+                                for &b in group.iter() {
+                                    ui.selectable_value(&mut layer.blend, b, b.label());
+                                }
                             }
                         });
                         ui.end_row();
-                        if layer.kind != LayerKind::Folder {
-                            ui.label("Height");
-                            ui.checkbox(&mut layer.height_add, "Add to layers below");
-                            ui.end_row();
-                        }
                     }
                 });
+                if matches!(layer.kind, LayerKind::Paint | LayerKind::Fill | LayerKind::Folder) {
+                    ui.horizontal(|ui| {
+                        ui.label("Channels");
+                        let cb = &mut layer.channel_blend;
+                        for (salt, name, mode) in [("ch_rough", "Rough", &mut cb.rough), ("ch_metal", "Metal", &mut cb.metal)] {
+                            ui.label(name);
+                            egui::ComboBox::from_id_salt(salt).selected_text(mode.label()).show_ui(ui, |ui| {
+                                for m in ScalarBlend::ALL {
+                                    ui.selectable_value(mode, m, m.label());
+                                }
+                            });
+                        }
+                        // Height: the combo shows the effective mode; picking one replaces the
+                        // old "Add to layers below" flag.
+                        let mut h = layer.height_blend();
+                        ui.label("Height");
+                        egui::ComboBox::from_id_salt("ch_height").selected_text(h.label()).show_ui(ui, |ui| {
+                            for m in ScalarBlend::ALL {
+                                ui.selectable_value(&mut h, m, m.label());
+                            }
+                        });
+                        if h != layer.height_blend() {
+                            layer.channel_blend.height = h;
+                            layer.height_add = false;
+                        }
+                    });
+                }
                 Self::stack_props(ui, layer, &folders);
                 if layer.kind == LayerKind::Paint {
                     ui.checkbox(&mut layer.anchor, "Anchor").on_hover_text(

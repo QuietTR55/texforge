@@ -5,7 +5,7 @@ struct LayerUniform {
     fill_color: vec4<f32>,  // sRGB rgb, a = color enabled
     fill_vals: vec4<f32>,   // roughness, metallic, height, _
     fill_en: vec4<f32>,     // roughness, metallic, height enabled
-    params: vec4<f32>,      // kind (0 paint, 1 fill, 2 adjustment), blend mode, opacity, height_add
+    params: vec4<f32>,      // kind (0 paint, 1 fill, 2 adjustment), blend mode, opacity, _
     gen: vec4<f32>,         // mode, level, contrast, invert
     gen2: vec4<f32>,        // noise scale, noise amount
     adj: vec4<f32>,         // hue shift (turns), saturation, brightness, contrast
@@ -19,6 +19,7 @@ struct LayerUniform {
     post: vec4<f32>,        // posterize levels (0 off), threshold on, threshold level, _
     invert: vec4<f32>,      // invert color, roughness, metallic, height (1 = invert)
     fx: vec4<f32>,          // filters: noise grain, warp feature size (texels), monochrome, angle (rad)
+    channel: vec4<f32>,     // ScalarBlend of roughness, metallic, height (x, y, z), _
 };
 
 fn rgb_to_hsv(c: vec3<f32>) -> vec3<f32> {
@@ -140,18 +141,135 @@ fn color_post(c: vec3<f32>) -> vec3<f32> {
 @group(0) @binding(7) var bake0: texture_2d<f32>;
 @group(0) @binding(8) var bake1: texture_2d<f32>;
 
-fn blend_color(mode: u32, a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+// Color blend modes (BlendMode::ALL order). `a` is the base (what is below), `b` the layer's
+// color. Separable modes work per channel; Hue / Saturation / Color / Luminosity are the
+// non-separable W3C modes. Everything is evaluated on the stored sRGB values, as the first
+// five modes always were. Inputs are clamped to 0..1, and every division has a guard, so
+// 0 and 1 inputs give finite results.
+fn blend_overlay(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    let lo = 2.0 * a * b;
+    let hi = 1.0 - 2.0 * (1.0 - a) * (1.0 - b);
+    return select(hi, lo, a < vec3<f32>(0.5));
+}
+
+// Color dodge: a brightened by b. b = 1 gives white.
+fn blend_dodge(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    let d = clamp(a / max(1.0 - b, vec3<f32>(1e-6)), vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(d, vec3<f32>(1.0), b >= vec3<f32>(1.0));
+}
+
+// Color burn: a darkened by b. b = 0 gives black, except where a is white.
+fn blend_burn(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    return 1.0 - clamp((1.0 - a) / max(b, vec3<f32>(1e-6)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// W3C soft light: D(x) = ((16x - 12)x + 4)x for x <= 0.25, sqrt(x) above.
+fn blend_soft_light(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    let d = select(sqrt(a), ((16.0 * a - 12.0) * a + 4.0) * a, a <= vec3<f32>(0.25));
+    let lo = a - (1.0 - 2.0 * b) * a * (1.0 - a);
+    let hi = a + (2.0 * b - 1.0) * (d - a);
+    return select(hi, lo, b <= vec3<f32>(0.5));
+}
+
+fn blend_lum(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.3, 0.59, 0.11));
+}
+
+fn blend_sat(c: vec3<f32>) -> f32 {
+    return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+}
+
+// Pulls an out-of-gamut color back into 0..1 along the line to its luminosity (W3C ClipColor).
+fn blend_clip(c: vec3<f32>) -> vec3<f32> {
+    let l = blend_lum(c);
+    let n = min(c.r, min(c.g, c.b));
+    let x = max(c.r, max(c.g, c.b));
+    var o = c;
+    if (n < 0.0) {
+        o = l + (o - l) * l / max(l - n, 1e-6);
+    }
+    if (x > 1.0) {
+        o = l + (o - l) * (1.0 - l) / max(x - l, 1e-6);
+    }
+    return o;
+}
+
+fn blend_set_lum(c: vec3<f32>, l: f32) -> vec3<f32> {
+    return blend_clip(c + (l - blend_lum(c)));
+}
+
+// Gives c the saturation s (W3C SetSat); a flat color has none to give.
+fn blend_set_sat(c: vec3<f32>, s: f32) -> vec3<f32> {
+    let mx = max(c.r, max(c.g, c.b));
+    let mn = min(c.r, min(c.g, c.b));
+    if (mx - mn <= 1e-6) {
+        return vec3<f32>(0.0);
+    }
+    return (c - mn) * s / (mx - mn);
+}
+
+fn blend_color(mode: u32, base: vec3<f32>, src: vec3<f32>) -> vec3<f32> {
+    let a = clamp(base, vec3<f32>(0.0), vec3<f32>(1.0));
+    let b = clamp(src, vec3<f32>(0.0), vec3<f32>(1.0));
+    let one = vec3<f32>(1.0);
     switch mode {
         case 1u: { return a * b; }
-        case 2u: { return 1.0 - (1.0 - a) * (1.0 - b); }
-        case 3u: {
-            let lo = 2.0 * a * b;
-            let hi = 1.0 - 2.0 * (1.0 - a) * (1.0 - b);
-            return select(hi, lo, a < vec3<f32>(0.5));
-        }
-        case 4u: { return min(a + b, vec3<f32>(1.0)); }
-        default: { return b; }
+        case 2u: { return one - (one - a) * (one - b); }
+        case 3u: { return blend_overlay(a, b); }
+        case 4u: { return min(a + b, one); }
+        case 5u: { return min(a, b); }
+        case 6u: { return max(a, b); }
+        case 7u: { return blend_dodge(a, b); }
+        case 8u: { return blend_burn(a, b); }
+        case 9u: { return clamp(a + b - one, vec3<f32>(0.0), one); }
+        case 10u: { return blend_soft_light(a, b); }
+        // Hard light: overlay with the roles of base and source swapped.
+        case 11u: { return blend_overlay(b, a); }
+        // Vivid light: burn for b <= 0.5 (at 2b), dodge above (at 2b - 1).
+        case 12u: { return select(blend_dodge(a, 2.0 * b - one), blend_burn(a, 2.0 * b), b <= vec3<f32>(0.5)); }
+        case 13u: { return clamp(a + 2.0 * b - one, vec3<f32>(0.0), one); }
+        case 14u: { return abs(a - b); }
+        case 15u: { return a + b - 2.0 * a * b; }
+        case 16u: { return max(a - b, vec3<f32>(0.0)); }
+        case 17u: { return min(a / max(b, vec3<f32>(1e-6)), one); }
+        case 18u: { return blend_set_lum(blend_set_sat(b, blend_sat(a)), blend_lum(a)); }
+        case 19u: { return blend_set_lum(blend_set_sat(a, blend_sat(b)), blend_lum(a)); }
+        case 20u: { return blend_set_lum(b, blend_lum(a)); }
+        case 21u: { return blend_set_lum(a, blend_lum(b)); }
+        default: { return src; }
     }
+}
+
+// Scalar channels (roughness, metallic) for ScalarBlend (`ScalarBlend::ALL` order). `base` is
+// what is below, `src` the layer's value. The caller mixes the result by the layer's alpha and
+// mask, then clamps to 0..1.
+fn scalar_blend(mode: u32, base: f32, src: f32) -> f32 {
+    switch mode {
+        case 1u: { return base * src; }
+        case 2u: { return base + src; }
+        case 3u: { return base - src; }
+        case 4u: { return min(base, src); }
+        case 5u: { return max(base, src); }
+        case 6u: { return 1.0 - (1.0 - base) * (1.0 - src); }
+        case 7u: {
+            let lo = 2.0 * base * src;
+            let hi = 1.0 - 2.0 * (1.0 - base) * (1.0 - src);
+            return select(hi, lo, base < 0.5);
+        }
+        default: { return src; }
+    }
+}
+
+// Height: a stored value of 0.5 is neutral, so Add and Subtract act on (src - 0.5). The other
+// modes are scalar_blend. With Add, a neutral layer changes nothing.
+fn height_blend(mode: u32, base: f32, src: f32) -> f32 {
+    if (mode == 2u) {
+        return base + (src - 0.5);
+    }
+    if (mode == 3u) {
+        return base - (src - 0.5);
+    }
+    return scalar_blend(mode, base, src);
 }
 
 // Baked mesh maps and the parameters of the world-space generators (engine/bake.rs).
@@ -430,12 +548,9 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> CompOut {
     }
     let blended = blend_color(u32(lu.params.y + 0.5), c0.rgb, col);
     o.o0 = vec4<f32>(mix(c0.rgb, blended, col_a * mask), union_alpha(c0.a, col_a * mask));
-    let r = mix(c1.x, rough, rough_a * mask);
-    let m = mix(c1.y, metal, metal_a * mask);
-    var h = mix(c1.z, height, height_a * mask);
-    if (lu.params.w > 0.5) {
-        h = clamp(c1.z + (height - 0.5) * height_a * mask, 0.0, 1.0);
-    }
+    let r = clamp(mix(c1.x, scalar_blend(u32(lu.channel.x + 0.5), c1.x, rough), rough_a * mask), 0.0, 1.0);
+    let m = clamp(mix(c1.y, scalar_blend(u32(lu.channel.y + 0.5), c1.y, metal), metal_a * mask), 0.0, 1.0);
+    let h = clamp(mix(c1.z, height_blend(u32(lu.channel.z + 0.5), c1.z, height), height_a * mask), 0.0, 1.0);
     o.o1 = vec4<f32>(r, m, h, 1.0);
     return o;
 }

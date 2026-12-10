@@ -1,7 +1,7 @@
 // Layer-stack passes: folders, filter layers, merge down, flatten and thumbnails.
 // Compiled together with composite.wgsl (appended after it), so every pass shares its
 // bind group layout and helpers (`lu`, `generator`, `blend_color`, `adjust_color`...):
-//   lu               the layer's LayerUniform
+//   lu               the layer's LayerUniform (blend modes: params.y, channel.xyz)
 //   prev0 / prev1    the accumulated material below (color, rough/metal/height)
 //   layer_a/b/h      the layer's own textures (or whatever a pass says they are)
 //   layer_mask       the layer's mask
@@ -24,8 +24,26 @@ fn fs_group_begin(@builtin(position) frag: vec4<f32>) -> CompOut {
     return o;
 }
 
+// One scalar channel of a folder: the group value g replaces the stack value b, or (for a
+// channel blend mode) blends in with the same coverage rule as the color.
+fn group_scalar(mode: u32, b: f32, g: f32, cov: f32, mask: f32, height: bool) -> f32 {
+    if (mode == 0u) {
+        return mix(b, g, mask);
+    }
+    if (cov <= 1e-4) {
+        return b;
+    }
+    let src = clamp(b + (g - b) / cov, 0.0, 1.0);
+    var bl = scalar_blend(mode, b, src);
+    if (height) {
+        bl = height_blend(mode, b, src);
+    }
+    return clamp(mix(b, bl, mask * cov), 0.0, 1.0);
+}
+
 // prev0/1 = the stack below the folder, layer_a/layer_b = the finished group, layer_mask =
-// the folder's mask. Blends the group into the stack with the folder's mode and opacity.
+// the folder's mask. Blends the group into the stack with the folder's color mode, channel
+// modes and opacity.
 @fragment
 fn fs_group_end(@builtin(position) frag: vec4<f32>) -> CompOut {
     let p = vec2<i32>(frag.xy);
@@ -47,9 +65,15 @@ fn fs_group_end(@builtin(position) frag: vec4<f32>) -> CompOut {
             col = c0.rgb;
         }
     }
+    let cov = g0.a;
     var o: CompOut;
     o.o0 = vec4<f32>(col, 1.0);
-    o.o1 = vec4<f32>(mix(c1.xyz, g1.xyz, mask), 1.0);
+    o.o1 = vec4<f32>(
+        group_scalar(u32(lu.channel.x + 0.5), c1.x, g1.x, cov, mask, false),
+        group_scalar(u32(lu.channel.y + 0.5), c1.y, g1.y, cov, mask, false),
+        group_scalar(u32(lu.channel.z + 0.5), c1.z, g1.z, cov, mask, true),
+        1.0
+    );
     return o;
 }
 
@@ -312,10 +336,14 @@ fn fs_merge_ab(@builtin(position) frag: vec4<f32>) -> MergeABOut {
     if (oa > 1e-5) {
         rgb = (blended * sca + ba.rgb * bca * (1.0 - sca)) / oa;
     }
-    let r = over_s(rough, rough_a * sm, bb.x, bra);
-    let m = over_s(metal, metal_a * sm, bb.y, bma);
+    // Channel blend modes work like the color one: the source value is blended with the base
+    // where the base is covered, then composited over it.
+    let cr = mix(rough, scalar_blend(u32(lu.channel.x + 0.5), bb.x, rough), bra);
+    let cm = mix(metal, scalar_blend(u32(lu.channel.y + 0.5), bb.y, metal), bma);
+    let r = over_s(cr, rough_a * sm, bb.x, bra);
+    let m = over_s(cm, metal_a * sm, bb.y, bma);
     o.a = vec4<f32>(rgb, oa);
-    o.b = vec4<f32>(r.x, m.x, r.y, m.y);
+    o.b = vec4<f32>(clamp(r.x, 0.0, 1.0), clamp(m.x, 0.0, 1.0), r.y, m.y);
     return o;
 }
 
@@ -339,11 +367,15 @@ fn fs_merge_h(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     }
     let s = height_a * merge_mask(p);
     let oa = s + ba * (1.0 - s);
-    if (lu.params.w > 0.5) {
+    let hm = u32(lu.channel.z + 0.5);
+    if (hm == 2u || hm == 3u) {
+        // Add / Subtract are relative to the neutral 0.5 (see height_blend). Where nothing is
+        // below, they start from neutral.
         let base = select(0.5, bh.x, ba > 0.0);
-        return vec4<f32>(clamp(base + (height - 0.5) * s, 0.0, 1.0), oa, 0.0, 1.0);
+        return vec4<f32>(clamp(mix(base, height_blend(hm, base, height), s), 0.0, 1.0), oa, 0.0, 1.0);
     }
-    let r = over_s(height, s, bh.x, ba);
+    let hb = mix(height, height_blend(hm, bh.x, height), ba);
+    let r = over_s(hb, s, bh.x, ba);
     return vec4<f32>(r.x, r.y, 0.0, 1.0);
 }
 

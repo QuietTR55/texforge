@@ -407,6 +407,7 @@ impl Engine {
         merged.name = b.name.clone();
         merged.blend = b.blend;
         merged.height_add = b.height_add;
+        merged.channel_blend = b.channel_blend;
         merged.parent = b.parent;
         merged.visible = b.visible || s.visible;
         self.add_layer(&merged);
