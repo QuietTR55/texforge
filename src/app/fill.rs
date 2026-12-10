@@ -57,12 +57,12 @@ impl TexForgeApp {
         hover_pos: Option<Pos2>,
         size: (u32, u32),
     ) -> bool {
-        if !ctx.egui_wants_keyboard_input() {
+        if !ctx.egui_wants_keyboard_input() && self.prefs_ui.capture.is_none() {
             ctx.input(|i| {
-                if i.key_pressed(Key::G) {
+                if self.keymap.matches(Action::FillMode, i) {
                     self.fill.active = !self.fill.active;
                 }
-                if i.key_pressed(Key::B) {
+                if self.keymap.matches(Action::ToolPaint, i) {
                     self.fill.active = false;
                 }
             });

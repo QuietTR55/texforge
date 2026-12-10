@@ -1,6 +1,6 @@
 //! Editor UI (egui). All GPU work goes through `texforge::engine::Engine`.
 
-use eframe::egui::{self, Color32, Key, Modifiers, Pos2, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, Event, Key, Pos2, RichText, Sense, Stroke, Vec2};
 use eframe::egui_wgpu;
 use std::path::PathBuf;
 use texforge::alpha::{BrushAlpha, Rng, BUILTIN};
@@ -8,7 +8,9 @@ use texforge::camera::OrbitCamera;
 use texforge::document::*;
 use texforge::engine::{Dab, Engine, ViewSettings};
 use texforge::export::{ExportSettings, Preset};
+use texforge::prefs::{AppPrefs, ExportChoice, ThemeChoice, RESOLUTIONS};
 use texforge::project::{import_map, load_project, save_project_with_export, ImportChannel, MeshSource};
+use texforge::shortcuts::{Action, Shortcuts};
 use texforge::wgpu;
 
 mod fill;
@@ -21,14 +23,14 @@ mod bake;
 mod idmask;
 mod masks;
 mod viewport;
-
-const RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
+mod preferences;
+mod new_project;
 
 /// An action that throws away the current project, held back while the user decides what
 /// to do with unsaved changes.
 #[derive(Clone, Debug)]
 enum Discarding {
-    NewFromFile,
+    NewDialog,
     New(MeshSource),
     Open,
     OpenPath(PathBuf),
@@ -37,8 +39,8 @@ enum Discarding {
 
 const RECENT_KEY: &str = "recent_projects";
 const UNDO_BUDGET_KEY: &str = "undo_budget_mb";
-/// Unsaved work is copied to the recovery folder this often (while not painting).
-const AUTOSAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(180);
+const PREFS_KEY: &str = "app_prefs";
+const SHORTCUTS_KEY: &str = "shortcuts";
 
 /// Where autosaves go: a project folder inside the app's storage directory.
 fn recovery_dir() -> Option<PathBuf> {
@@ -50,7 +52,6 @@ fn recovery_dir() -> Option<PathBuf> {
 struct RecoveryInfo {
     project_path: Option<PathBuf>,
 }
-const MAX_RECENT: usize = 8;
 
 fn is_project_dir(p: &std::path::Path) -> bool {
     p.is_dir() && p.join("project.json").is_file()
@@ -139,6 +140,12 @@ pub struct TexForgeApp {
     bake_ui: bake::BakeUi,
     /// The file behind the custom environment (persisted with the display settings).
     hdri_path: Option<PathBuf>,
+    /// Preferences and the keyboard shortcut map (persisted).
+    prefs: AppPrefs,
+    keymap: Shortcuts,
+    prefs_ui: preferences::PrefsUi,
+    /// The New project dialog, while it is open.
+    new_dialog: Option<new_project::NewDraft>,
     /// Turntable: the environment turns at `turntable_speed` degrees per second (not persisted).
     turntable: bool,
     turntable_speed: f32,
@@ -152,7 +159,9 @@ impl TexForgeApp {
         let info = rs.adapter.get_info();
         let mesh_source = MeshSource::Builtin("cube".into());
         let mesh = mesh_source.load()?;
-        let engine = Engine::new(rs.device.clone(), rs.queue.clone(), mesh, 2048);
+        let prefs: AppPrefs = cc.storage.and_then(|s| eframe::get_value::<AppPrefs>(s, PREFS_KEY)).unwrap_or_default().sanitized();
+        let keymap: Shortcuts = cc.storage.and_then(|s| eframe::get_value(s, SHORTCUTS_KEY)).unwrap_or_default();
+        let engine = Engine::new(rs.device.clone(), rs.queue.clone(), mesh, prefs.default_resolution);
         let mut style = (*cc.egui_ctx.global_style()).clone();
         style.spacing.slider_width = 150.0;
         cc.egui_ctx.set_global_style(style);
@@ -207,7 +216,12 @@ impl TexForgeApp {
             turntable: false,
             turntable_speed: 20.0,
             id_pick: false,
+            prefs,
+            keymap,
+            prefs_ui: Default::default(),
+            new_dialog: None,
         };
+        app.prefs.apply_pen_defaults(&mut app.brush);
         if let Some(mb) = cc.storage.and_then(|s| eframe::get_value::<u64>(s, UNDO_BUDGET_KEY)) {
             app.engine.undo_budget = mb << 20;
         }
@@ -252,12 +266,10 @@ impl TexForgeApp {
 
     fn run_discarding(&mut self, action: Discarding) {
         match action {
-            Discarding::NewFromFile => {
-                if let Some(p) = Self::pick_mesh() {
-                    self.new_project(MeshSource::File(p));
-                }
+            Discarding::NewDialog => self.new_dialog = Some(new_project::NewDraft::from_prefs(&self.prefs)),
+            Discarding::New(src) => {
+                self.new_project(src);
             }
-            Discarding::New(src) => self.new_project(src),
             Discarding::Open => {
                 if let Some(dir) = rfd::FileDialog::new().set_title("Open a .tfproj folder").pick_folder() {
                     self.open_project(dir);
@@ -426,7 +438,8 @@ impl TexForgeApp {
         self.status = if self.engine.redo(&mut self.doc) { "Redo" } else { "Nothing to redo" }.into();
     }
 
-    fn new_project(&mut self, source: MeshSource) {
+    /// Replaces the project with a fresh one on `source`. Returns false if the mesh didn't load.
+    fn new_project(&mut self, source: MeshSource) -> bool {
         match source.load() {
             Ok(mesh) => {
                 self.status = format!("New project on '{}' ({} triangles)", mesh.name, mesh.triangle_count());
@@ -439,8 +452,12 @@ impl TexForgeApp {
                 self.project_path = None;
                 self.cam = OrbitCamera::default();
                 self.mark_saved();
+                true
             }
-            Err(e) => self.status = format!("Could not load mesh: {e:#}"),
+            Err(e) => {
+                self.status = format!("Could not load mesh: {e:#}");
+                false
+            }
         }
     }
 
@@ -496,7 +513,7 @@ impl TexForgeApp {
         }
         self.recent.retain(|p| *p != dir);
         self.recent.insert(0, dir);
-        self.recent.truncate(MAX_RECENT);
+        self.recent.truncate(self.prefs.recent_count.max(1));
     }
 
     /// Copies unsaved work to the recovery folder every few minutes, between strokes.
@@ -504,8 +521,12 @@ impl TexForgeApp {
         if self.painting || self.layer_edit.is_some() || self.recovery_offer.is_some() {
             return;
         }
+        let minutes = self.prefs.autosave_minutes;
+        if minutes == 0 {
+            return;
+        }
         let rev = self.engine.revision;
-        if rev == self.autosaved.0 || self.autosaved.1.elapsed() < AUTOSAVE_EVERY {
+        if rev == self.autosaved.0 || self.autosaved.1.elapsed() < std::time::Duration::from_secs(60 * minutes as u64) {
             return;
         }
         self.autosaved = (rev, std::time::Instant::now());
@@ -630,20 +651,24 @@ impl TexForgeApp {
     // Input
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() || self.prefs_ui.capture.is_some() {
             return;
         }
-        let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
-        let (undo, redo, redo2, save, export) = ctx.input_mut(|i| {
+        // Actions that hold a key are handled in their own input code; these are presses.
+        let (undo, redo, redo_alt, save, export, new, open, prefs) = ctx.input_mut(|i| {
+            let k = &self.keymap;
             (
-                i.consume_key(Modifiers::COMMAND, Key::Z),
-                i.consume_key(shift_cmd, Key::Z),
-                i.consume_key(Modifiers::COMMAND, Key::Y),
-                i.consume_key(Modifiers::COMMAND, Key::S),
-                i.consume_key(Modifiers::COMMAND, Key::E),
+                k.consume(Action::Undo, i),
+                k.consume(Action::Redo, i),
+                k.consume(Action::RedoAlt, i),
+                k.consume(Action::SaveProject, i),
+                k.consume(Action::Export, i),
+                k.consume(Action::NewProject, i),
+                k.consume(Action::OpenProject, i),
+                k.consume(Action::Preferences, i),
             )
         });
-        if redo || redo2 {
+        if redo || redo_alt {
             self.redo();
         } else if undo {
             self.undo();
@@ -654,59 +679,59 @@ impl TexForgeApp {
         if export {
             self.show_export = true;
         }
-        ctx.input(|i| {
-            if i.key_pressed(Key::OpenBracket) {
-                self.brush.radius = (self.brush.radius / 1.15).max(1.0);
-            }
-            if i.key_pressed(Key::CloseBracket) {
-                self.brush.radius = (self.brush.radius * 1.15).min(600.0);
-            }
-            if i.key_pressed(Key::B) {
-                self.tool = Tool::Paint;
-                self.picking = false;
-            }
-            if i.key_pressed(Key::C) && !i.modifiers.command {
-                self.tool = Tool::Clone;
-                self.picking = false;
-            }
-            if i.key_pressed(Key::I) {
-                self.picking = !self.picking;
-            }
-            if i.key_pressed(Key::E) && !i.modifiers.command {
-                self.tool = Tool::Erase;
-            }
-            if i.key_pressed(Key::U) && !i.modifiers.command {
-                self.tool = Tool::Smudge;
-                self.picking = false;
-            }
-            if i.key_pressed(Key::J) && !i.modifiers.command {
-                self.tool = Tool::Blur;
-                self.picking = false;
-            }
-            if i.key_pressed(Key::M) {
-                self.target = match self.target {
-                    PaintTarget::Content => PaintTarget::Mask,
-                    PaintTarget::Mask => PaintTarget::Content,
-                };
-            }
-            if (i.key_pressed(Key::F) && !i.modifiers.shift) || i.key_pressed(Key::Home) {
-                self.frame_mesh();
-            }
-            if i.key_pressed(Key::Num5) {
-                self.toggle_ortho();
-            }
-            if i.key_pressed(Key::W) {
-                self.view.wireframe = !self.view.wireframe;
-            }
-            for (key, axis) in [(Key::Num1, 0), (Key::Num3, 1), (Key::Num7, 2)] {
-                if i.key_pressed(key) {
-                    self.cam.axis_view(axis, i.modifiers.command);
+        if new {
+            self.request(Discarding::NewDialog);
+        }
+        if open {
+            self.request(Discarding::Open);
+        }
+        if prefs {
+            self.prefs_ui.open = true;
+        }
+        let fired: Vec<Action> = ctx.input(|i| Action::ALL.into_iter().filter(|a| self.keymap.matches(*a, i)).collect());
+        for a in fired {
+            match a {
+                Action::BrushSmaller => self.brush.radius = (self.brush.radius / 1.15).max(1.0),
+                Action::BrushLarger => self.brush.radius = (self.brush.radius * 1.15).min(600.0),
+                Action::ToolPaint => {
+                    self.tool = Tool::Paint;
+                    self.picking = false;
                 }
+                Action::ToolClone => {
+                    self.tool = Tool::Clone;
+                    self.picking = false;
+                }
+                Action::Eyedropper => self.picking = !self.picking,
+                Action::ToolErase => self.tool = Tool::Erase,
+                Action::ToolSmudge => {
+                    self.tool = Tool::Smudge;
+                    self.picking = false;
+                }
+                Action::ToolBlur => {
+                    self.tool = Tool::Blur;
+                    self.picking = false;
+                }
+                Action::ToggleMask => {
+                    self.target = match self.target {
+                        PaintTarget::Content => PaintTarget::Mask,
+                        PaintTarget::Mask => PaintTarget::Content,
+                    };
+                }
+                Action::FrameMesh | Action::FrameHome => self.frame_mesh(),
+                Action::Ortho => self.toggle_ortho(),
+                Action::Wireframe => self.view.wireframe = !self.view.wireframe,
+                Action::AxisFront => self.cam.axis_view(0, false),
+                Action::AxisRight => self.cam.axis_view(1, false),
+                Action::AxisTop => self.cam.axis_view(2, false),
+                Action::AxisBack => self.cam.axis_view(0, true),
+                Action::AxisLeft => self.cam.axis_view(1, true),
+                Action::AxisBottom => self.cam.axis_view(2, true),
+                Action::Help => self.show_help = !self.show_help,
+                // Handled elsewhere: fill mode and blur/erase input, stencil and pan (held),
+                // focus on cursor (viewport), layouts (2D view).
+                _ => {}
             }
-            if i.key_pressed(Key::F1) {
-                self.show_help = !self.show_help;
-            }
-        });
+        }
     }
 
     /// Eyedropper: copies the material under a viewport pixel into the brush. Only values
@@ -813,20 +838,10 @@ impl TexForgeApp {
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
-                ui.menu_button("New project", |ui| {
-                    if ui.button("From mesh file…").clicked() {
-                        self.request(Discarding::NewFromFile);
-                        ui.close();
-                    }
-                    if ui.button("Rounded cube").clicked() {
-                        self.request(Discarding::New(MeshSource::Builtin("cube".into())));
-                        ui.close();
-                    }
-                    if ui.button("Sphere").clicked() {
-                        self.request(Discarding::New(MeshSource::Builtin("sphere".into())));
-                        ui.close();
-                    }
-                });
+                if ui.button(format!("New project…        {}", self.keymap.label(Action::NewProject))).clicked() {
+                    self.request(Discarding::NewDialog);
+                    ui.close();
+                }
                 if ui.button("Replace mesh (keep layers)…").clicked() {
                     if let Some(p) = Self::pick_mesh() {
                         self.replace_mesh(p);
@@ -838,7 +853,7 @@ impl TexForgeApp {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Open project…").clicked() {
+                if ui.button(format!("Open project…        {}", self.keymap.label(Action::OpenProject))).clicked() {
                     self.request(Discarding::Open);
                     ui.close();
                 }
@@ -862,7 +877,7 @@ impl TexForgeApp {
                         }
                     });
                 });
-                if ui.button("Save project        Ctrl+S").clicked() {
+                if ui.button(format!("Save project        {}", self.keymap.label(Action::SaveProject))).clicked() {
                     self.save(false);
                     ui.close();
                 }
@@ -871,30 +886,25 @@ impl TexForgeApp {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Export textures…    Ctrl+E").clicked() {
+                if ui.button(format!("Export textures…    {}", self.keymap.label(Action::Export))).clicked() {
                     self.show_export = true;
                     ui.close();
                 }
             });
             ui.menu_button("Edit", |ui| {
                 let (u, r) = self.engine.undo_len();
-                if ui.add_enabled(u > 0, egui::Button::new("Undo   Ctrl+Z")).clicked() {
+                if ui.add_enabled(u > 0, egui::Button::new(format!("Undo   {}", self.keymap.label(Action::Undo)))).clicked() {
                     self.undo();
                     ui.close();
                 }
-                if ui.add_enabled(r > 0, egui::Button::new("Redo   Ctrl+Shift+Z")).clicked() {
+                if ui.add_enabled(r > 0, egui::Button::new(format!("Redo   {}", self.keymap.label(Action::Redo)))).clicked() {
                     self.redo();
                     ui.close();
                 }
                 ui.separator();
-                ui.label("Undo memory (GPU)");
-                let mut mb = (self.engine.undo_budget >> 20) as u32;
-                let resp = ui.add(egui::Slider::new(&mut mb, 256..=8192).logarithmic(true).suffix(" MB"));
-                if resp.changed() {
-                    self.engine.undo_budget = (mb as u64) << 20;
-                }
-                if resp.drag_stopped() || resp.lost_focus() {
-                    self.engine.trim_history();
+                if ui.button(format!("Preferences…   {}", self.keymap.label(Action::Preferences))).clicked() {
+                    self.prefs_ui.open = true;
+                    ui.close();
                 }
             });
             ui.menu_button("Texture", |ui| {
@@ -916,7 +926,7 @@ impl TexForgeApp {
             }
             self.view_menu(ui);
             ui.menu_button("Help", |ui| {
-                if ui.button("Controls   F1").clicked() {
+                if ui.button(format!("Controls   {}", self.keymap.label(Action::Help))).clicked() {
                     self.show_help = true;
                     ui.close();
                 }
@@ -1562,26 +1572,19 @@ impl TexForgeApp {
                     ("Right drag / Alt+Left drag", "Orbit"),
                     ("Middle drag", "Pan"),
                     ("Scroll", "Zoom"),
-                    ("[  ]", "Brush size"),
-                    ("B / E / C", "Paint / Erase / Clone"),
                     ("Ctrl + click (Clone)", "Set the clone source"),
-                    ("S + left drag", "Move the stencil"),
-                    ("S + right drag", "Scale (up/down) and rotate (left/right) the stencil"),
-                    ("I", "Pick material from the model"),
-                    ("M", "Toggle content / mask"),
-                    ("F / Home", "Frame mesh"),
-                    ("Shift+F", "Orbit around the point under the cursor"),
-                    ("5", "Toggle orthographic / perspective"),
-                    ("W", "Toggle wireframe"),
-                    ("1 / 3 / 7", "Front / right / top view (Ctrl: opposite side)"),
-                    ("F2 / F3 / F4", "3D view / 2D texture view / both"),
-                    ("2D view: Space+drag, Middle drag", "Pan (scroll zooms; Home fits; brush size is in texels)"),
-                    ("Ctrl+Z / Ctrl+Shift+Z", "Undo / Redo"),
-                    ("Ctrl+S", "Save project"),
-                    ("Ctrl+E", "Export textures"),
+                    ("2D view: Middle drag", "Pan (scroll zooms; brush size is in texels)"),
                 ] {
                     ui.label(RichText::new(k).strong());
                     ui.label(v);
+                    ui.end_row();
+                }
+                ui.label(RichText::new("Keys (changeable in Preferences)").weak());
+                ui.label("");
+                ui.end_row();
+                for a in Action::ALL {
+                    ui.label(RichText::new(self.keymap.label(a)).strong());
+                    ui.label(a.describe());
                     ui.end_row();
                 }
             });
@@ -1634,6 +1637,8 @@ impl eframe::App for TexForgeApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, RECENT_KEY, &self.recent);
         eframe::set_value(storage, UNDO_BUDGET_KEY, &(self.engine.undo_budget >> 20));
+        eframe::set_value(storage, PREFS_KEY, &self.prefs);
+        eframe::set_value(storage, SHORTCUTS_KEY, &self.keymap);
         self.save_display_prefs(storage);
     }
 
@@ -1662,7 +1667,8 @@ impl eframe::App for TexForgeApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
         }
-        if self.confirm.is_none() && self.recovery_offer.is_none() {
+        self.apply_look(&ctx);
+        if self.confirm.is_none() && self.recovery_offer.is_none() && self.new_dialog.is_none() {
             self.shortcuts(&ctx);
         }
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
@@ -1694,6 +1700,8 @@ impl eframe::App for TexForgeApp {
         });
         self.view_panels(ui);
         self.help_window(&ctx);
+        self.prefs_window(&ctx);
+        self.new_project_window(&ctx);
         self.export_window(&ctx);
         self.materials_window(&ctx);
         self.bake_window(&ctx);

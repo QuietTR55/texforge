@@ -21,7 +21,9 @@ pub mod mesh;
 pub mod mesh_maps;
 pub mod mesh_topology;
 pub mod presets;
+pub mod prefs;
 pub mod project;
+pub mod shortcuts;
 pub mod smart_material;
 
 /// Creates a headless device (used by tests and the CLI).

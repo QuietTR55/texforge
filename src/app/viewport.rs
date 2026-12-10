@@ -24,7 +24,7 @@ impl TexForgeApp {
 
     /// Shift+F: the surface point under the cursor becomes the orbit center.
     pub(super) fn focus_cursor_key(&mut self, ctx: &egui::Context, cursor_px: Option<Pos2>, width: f32, height: f32) {
-        let pressed = ctx.input(|i| i.key_pressed(Key::F) && i.modifiers.shift && !i.modifiers.command);
+        let pressed = self.prefs_ui.capture.is_none() && ctx.input(|i| self.keymap.matches(Action::FocusCursor, i));
         if let (true, Some(p)) = (pressed, cursor_px) {
             if self.engine.focus_point_under(&mut self.cam, p.x, p.y, width, height) {
                 self.status = "Orbiting around the point under the cursor".into();
