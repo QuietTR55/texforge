@@ -75,6 +75,9 @@ impl Default for FilterSettings {
     }
 }
 
+/// Color blend modes. The first five keep their indices (projects store them by index); the
+/// rest are appended. Formulas: `blend_color` in `shaders/composite.wgsl`, which blends the
+/// stored sRGB values directly (no linearization), as the first five always did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlendMode {
     Normal,
@@ -82,11 +85,59 @@ pub enum BlendMode {
     Screen,
     Overlay,
     Add,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    LinearBurn,
+    SoftLight,
+    HardLight,
+    VividLight,
+    LinearLight,
+    Difference,
+    Exclusion,
+    Subtract,
+    Divide,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
 }
 
 impl BlendMode {
-    pub const ALL: [BlendMode; 5] =
-        [BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen, BlendMode::Overlay, BlendMode::Add];
+    pub const ALL: [BlendMode; 22] = [
+        BlendMode::Normal,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Overlay,
+        BlendMode::Add,
+        BlendMode::Darken,
+        BlendMode::Lighten,
+        BlendMode::ColorDodge,
+        BlendMode::ColorBurn,
+        BlendMode::LinearBurn,
+        BlendMode::SoftLight,
+        BlendMode::HardLight,
+        BlendMode::VividLight,
+        BlendMode::LinearLight,
+        BlendMode::Difference,
+        BlendMode::Exclusion,
+        BlendMode::Subtract,
+        BlendMode::Divide,
+        BlendMode::Hue,
+        BlendMode::Saturation,
+        BlendMode::Color,
+        BlendMode::Luminosity,
+    ];
+    /// The blend combo's groups, in menu order. Each group is listed after a separator.
+    pub const GROUPS: [&'static [BlendMode]; 6] = [
+        &[BlendMode::Normal],
+        &[BlendMode::Darken, BlendMode::Multiply, BlendMode::ColorBurn, BlendMode::LinearBurn],
+        &[BlendMode::Lighten, BlendMode::Screen, BlendMode::ColorDodge, BlendMode::Add],
+        &[BlendMode::Overlay, BlendMode::SoftLight, BlendMode::HardLight, BlendMode::VividLight, BlendMode::LinearLight],
+        &[BlendMode::Difference, BlendMode::Exclusion, BlendMode::Subtract, BlendMode::Divide],
+        &[BlendMode::Hue, BlendMode::Saturation, BlendMode::Color, BlendMode::Luminosity],
+    ];
     pub fn label(self) -> &'static str {
         match self {
             BlendMode::Normal => "Normal",
@@ -94,11 +145,81 @@ impl BlendMode {
             BlendMode::Screen => "Screen",
             BlendMode::Overlay => "Overlay",
             BlendMode::Add => "Add",
+            BlendMode::Darken => "Darken",
+            BlendMode::Lighten => "Lighten",
+            BlendMode::ColorDodge => "Color Dodge",
+            BlendMode::ColorBurn => "Color Burn",
+            BlendMode::LinearBurn => "Linear Burn",
+            BlendMode::SoftLight => "Soft Light",
+            BlendMode::HardLight => "Hard Light",
+            BlendMode::VividLight => "Vivid Light",
+            BlendMode::LinearLight => "Linear Light",
+            BlendMode::Difference => "Difference",
+            BlendMode::Exclusion => "Exclusion",
+            BlendMode::Subtract => "Subtract",
+            BlendMode::Divide => "Divide",
+            BlendMode::Hue => "Hue",
+            BlendMode::Saturation => "Saturation",
+            BlendMode::Color => "Color",
+            BlendMode::Luminosity => "Luminosity",
         }
     }
     pub fn index(self) -> u32 {
         Self::ALL.iter().position(|b| *b == self).unwrap() as u32
     }
+}
+
+/// How a scalar channel (roughness, metallic, height) combines with the layers below. Indices
+/// are the `ScalarBlend` order in `shaders/composite.wgsl` (`scalar_blend`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScalarBlend {
+    #[default]
+    Normal,
+    Multiply,
+    /// Roughness and metallic: a + b. Height: a + (b - 0.5), so a neutral 0.5 changes nothing.
+    Add,
+    /// Roughness and metallic: a - b. Height: a - (b - 0.5).
+    Subtract,
+    Min,
+    Max,
+    Screen,
+    Overlay,
+}
+
+impl ScalarBlend {
+    pub const ALL: [ScalarBlend; 8] = [
+        ScalarBlend::Normal,
+        ScalarBlend::Multiply,
+        ScalarBlend::Add,
+        ScalarBlend::Subtract,
+        ScalarBlend::Min,
+        ScalarBlend::Max,
+        ScalarBlend::Screen,
+        ScalarBlend::Overlay,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            ScalarBlend::Normal => "Normal",
+            ScalarBlend::Multiply => "Multiply",
+            ScalarBlend::Add => "Add",
+            ScalarBlend::Subtract => "Subtract",
+            ScalarBlend::Min => "Min",
+            ScalarBlend::Max => "Max",
+            ScalarBlend::Screen => "Screen",
+            ScalarBlend::Overlay => "Overlay",
+        }
+    }
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|b| *b == self).unwrap() as u32
+    }
+}
+
+/// Per-channel blend modes of a layer's roughness, metallic and height.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelBlend {
+    pub rough: ScalarBlend,
+    pub metal: ScalarBlend,
+    pub height: ScalarBlend,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -676,9 +797,23 @@ pub struct Layer {
     /// Paint layers only: this layer's content can be referenced by `Anchor` generators.
     #[serde(default)]
     pub anchor: bool,
+    /// Blend modes of roughness, metallic and height. The height mode is `Add` when
+    /// `height_add` is set and this is `Normal` (what `height_add` meant before); see
+    /// `Layer::height_blend`.
+    #[serde(default)]
+    pub channel_blend: ChannelBlend,
 }
 
 impl Layer {
+    /// The height blend in effect: `channel_blend.height`, except that the old `height_add`
+    /// flag reads as `Add` while the height mode is still `Normal`.
+    pub fn height_blend(&self) -> ScalarBlend {
+        match self.channel_blend.height {
+            ScalarBlend::Normal if self.height_add => ScalarBlend::Add,
+            m => m,
+        }
+    }
+
     /// Fill and adjustment layers have no pixels of their own, only a mask.
     pub fn is_mask_only(&self) -> bool {
         self.kind != LayerKind::Paint
@@ -958,6 +1093,7 @@ impl Document {
             color_select: ColorSelectParams::default(),
             mask_stack: Vec::new(),
             anchor: false,
+            channel_blend: ChannelBlend::default(),
         }
     }
 

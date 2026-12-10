@@ -116,6 +116,8 @@ struct LayerUniform {
     /// Filters: x = noise grain (texels), y = warp feature size (texels), z = monochrome noise,
     /// w = directional blur angle (radians).
     fx: [f32; 4],
+    /// `ScalarBlend` index of roughness, metallic and height (x, y, z); w unused.
+    channel: [f32; 4],
 }
 
 #[repr(C)]
@@ -1937,7 +1939,7 @@ fn layer_uniform(layer: &Layer) -> LayerUniform {
             },
             layer.blend.index() as f32,
             layer.opacity,
-            en(layer.height_add),
+            0.0,
         ],
         gen: [g.mode.index() as f32, g.level, g.contrast, en(g.invert)],
         gen2: [g.noise_scale, g.noise_amount, 0.0, 0.0],
@@ -1950,6 +1952,12 @@ fn layer_uniform(layer: &Layer) -> LayerUniform {
             layer.adjust.levels_target.index() as f32,
         ],
         levels_out: [layer.adjust.levels_out[0], layer.adjust.levels_out[1], 0.0, 0.0],
+        channel: [
+            layer.channel_blend.rough.index() as f32,
+            layer.channel_blend.metal.index() as f32,
+            layer.height_blend().index() as f32,
+            0.0,
+        ],
         ..gradient_uniform(layer)
     }
 }
