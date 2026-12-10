@@ -19,11 +19,15 @@ path = "src/main.rs"
 name = "texforge-headless"
 path = "src/headless.rs"
 
+[[bin]]
+name = "texforge-export"
+path = "src/bin_export.rs"
+
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11", "persistence"] }
 glam = { version = "0.34", features = ["bytemuck"] }
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "exr"] }
 tobj = "4"
 gltf = "1.4"
 rfd = "0.18"
@@ -34,6 +38,8 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 half = { version = "2", features = ["bytemuck"] }
+fbxcel = { version = "0.9", features = ["tree", "writer"] }
+exr = "1.74"
 
 [profile.dev]
 opt-level = 1
