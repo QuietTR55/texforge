@@ -64,7 +64,8 @@ struct PaintUniform {
     dabs: [[f32; 4]; MAX_DABS],
     /// Per dab: x = rotation in radians
     dabs2: [[f32; 4]; MAX_DABS],
-    /// Screen-space stencil, see `brush::StencilParams`.
+    /// Stencil in the pixels of the panel being painted (3D viewport or 2D view), see
+    /// `brush::StencilParams`.
     stencil: [[f32; 4]; 3],
 }
 
@@ -1253,11 +1254,10 @@ impl Engine {
         if matches!(tool, Tool::Smudge | Tool::Blur) {
             return self.smudge_dabs(dabs, brush, tool);
         }
-        // Clone maps through the 3D camera, so it is a no-op in the 2D view.
-        if tool == Tool::Clone && (self.uv.stroke_uv || !self.prepare_clone()) {
+        let uv_mode = self.uv.stroke_uv;
+        if tool == Tool::Clone && !self.prepare_clone(uv_mode) {
             return;
         }
-        let uv_mode = self.uv.stroke_uv;
         let (Some(snap), Some(view)) = (&self.stroke, if uv_mode { self.uv.paint_view } else { self.paint_view }) else { return };
         let Some(layer) = self.layers.get(&snap.layer) else { return };
         // The 2D view paints without depth testing; the shader never reads this.
@@ -1345,7 +1345,7 @@ impl Engine {
         u.params = [brush.hardness, brush.angle_fade, sym, uv_mode as u32 as f32];
         // alpha.z: orthographic camera (depth is linear); see `linear_depth` in dab.wgsl.
         u.alpha = [self.has_brush_alpha as u32 as f32, self.brush_alpha.width as f32, view.ortho as u32 as f32, 0.0];
-        u.stencil = self.stencil_uniform();
+        u.stencil = self.stencil_uniform(uv_mode);
         for (i, d) in chunk.iter().enumerate() {
             u.dabs[i] = [d.x, d.y, d.radius, d.strength];
             u.dabs2[i] = [d.angle, 0.0, 0.0, 0.0];
