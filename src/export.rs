@@ -221,7 +221,8 @@ struct Material {
 }
 
 impl Material {
-    fn new(n: usize, m0: Vec<f16>, m1: Vec<f16>, directx: bool, strength: f32, need_normal: bool) -> Self {
+    /// `hp`: the high-poly baked normal (encoded 0..1), blended into the height normal.
+    fn new(n: usize, m0: Vec<f16>, m1: Vec<f16>, directx: bool, strength: f32, need_normal: bool, hp: Option<&[[f32; 3]]>) -> Self {
         let mut m = Material { n, m0, m1, normal: None, ao: None };
         if need_normal {
             let h = |x: i64, y: i64| -> f32 {
@@ -237,6 +238,12 @@ impl Material {
                     let dhdv = (h(xi, yi + 1) - h(xi, yi - 1)) * 0.5;
                     // OpenGL tangent space: +Y points to decreasing image-row (up).
                     let mut nv = glam::Vec3::new(-k * dhdu, k * dhdv, 1.0).normalize();
+                    if let Some(hp) = hp {
+                        // The baked normal is in the viewport frame (y along +V); this map's y points up.
+                        let c = hp[i];
+                        let a = glam::Vec3::new(c[0] * 2.0 - 1.0, -(c[1] * 2.0 - 1.0), c[2] * 2.0 - 1.0);
+                        nv = glam::Vec3::new(a.x + nv.x, a.y + nv.y, a.z * nv.z).normalize();
+                    }
                     if directx {
                         nv.y = -nv.y;
                     }
@@ -367,7 +374,8 @@ pub fn export_template(engine: &Engine, dir: &Path, name: &str, t: &ExportTempla
     let nu = n as u32;
     let out_size = s.size.unwrap_or(nu);
     let (m0, m1) = engine.read_material_padded(s.padding);
-    let mut mat = Material::new(n, m0, m1, t.directx_normal, s.normal_strength, t.uses_normal());
+    let hp = engine.read_baked_normal();
+    let mut mat = Material::new(n, m0, m1, t.directx_normal, s.normal_strength, t.uses_normal(), hp.as_deref());
     // The bake resolve already pads AO past the islands, so it needs no extra dilation.
     if t.uses_ao() && engine.bake_status().ao {
         let ao = engine.read_bake_images().ao;

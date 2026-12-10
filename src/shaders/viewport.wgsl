@@ -16,6 +16,8 @@ struct Camera {
 @group(0) @binding(4) var bake1: texture_2d<f32>;
 // Baked mesh maps (bake.rs): r = ambient occlusion, b = AO has been baked.
 @group(2) @binding(0) var bake_maps: texture_2d<f32>;
+// High-poly baked tangent-space normal (encoded 0..1); flat 1x1 when nothing is baked (hpbake.rs).
+@group(2) @binding(1) var hp_normal: texture_2d<f32>;
 
 // Group 1: lighting resources (see ViewportFx in src/engine/viewport.rs; keep in sync with FxUniform).
 struct Fx {
@@ -252,7 +254,12 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
     let k = cam.params.y * res / 20.0;
     let dhdu = (hr - hl) * 0.5 * slope_scale;
     let dhdv = (hd - hu) * 0.5 * slope_scale;
-    let n = normalize(n_geo - k * (dhdu * tangent + dhdv * bitangent));
+    // Height as a tangent-space normal (x: +U, y: +V, z: N), whiteout-blended with the baked
+    // high-poly normal. With the flat fallback this is the height normal unchanged.
+    let ts_h = normalize(vec3<f32>(-k * dhdu, -k * dhdv, 1.0));
+    let hpn = textureSample(hp_normal, samp, i.uv).xyz * 2.0 - 1.0;
+    let ts = normalize(vec3<f32>(hpn.xy + ts_h.xy, hpn.z * ts_h.z));
+    let n = normalize(tangent * ts.x + bitangent * ts.y + n_geo * ts.z);
 
     let mode = u32(cam.params.x + 0.5);
     switch mode {

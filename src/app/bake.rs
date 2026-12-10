@@ -5,6 +5,7 @@ use super::TexForgeApp;
 use eframe::egui::{self, Color32, RichText};
 use texforge::document::{MaskGenerator, WorldGenParams};
 use texforge::engine::bake::{generator_needs, steps_per_frame, BakeSettings, BakeStatus};
+use texforge::mesh::Mesh;
 
 pub(super) struct BakeUi {
     pub show: bool,
@@ -12,11 +13,16 @@ pub(super) struct BakeUi {
     /// Bake on its own when there is no AO map (after opening or creating a project, or a
     /// mesh / resolution change).
     pub auto: bool,
+    /// High-poly section: the loaded high-poly mesh (in the low mesh's normalized space).
+    pub hp_high: Option<Mesh>,
+    /// Rows done and total of a running high-poly bake, as of this frame.
+    pub hp_progress: Option<(u32, u32)>,
+    pub hp_error: String,
 }
 
 impl Default for BakeUi {
     fn default() -> Self {
-        BakeUi { show: false, settings: BakeSettings::default(), auto: true }
+        BakeUi { show: false, settings: BakeSettings::default(), auto: true, hp_high: None, hp_progress: None, hp_error: String::new() }
     }
 }
 
@@ -26,6 +32,7 @@ const DEPTH_CHOICES: [u32; 4] = [512, 1024, 2048, 4096];
 impl TexForgeApp {
     /// Advances a running bake by a few directions, or starts the automatic one.
     pub(super) fn bake_tick(&mut self, ctx: &egui::Context) {
+        self.poll_hp_bake(ctx);
         let status = self.engine.bake_status();
         if status.progress.is_some() {
             if self.engine.step_bake(steps_per_frame(self.engine.res)).is_none() {
@@ -111,6 +118,7 @@ impl TexForgeApp {
                 }
             }
             ui.label(RichText::new("Baked AO also shades the viewport and drives the AO / edge wear generators.").small().weak());
+            self.hp_section(ui);
         });
         self.bake_ui.show = open && self.bake_ui.show;
         if start {
@@ -118,6 +126,81 @@ impl TexForgeApp {
         }
         if cancel {
             self.engine.cancel_bake();
+        }
+    }
+
+    /// Collects a finished high-poly bake and reports progress while one runs.
+    fn poll_hp_bake(&mut self, ctx: &egui::Context) {
+        let was_running = self.engine.hp_bake_running();
+        self.bake_ui.hp_progress = self.engine.poll_hp_bake();
+        if self.bake_ui.hp_progress.is_some() {
+            ctx.request_repaint();
+        }
+        if was_running && !self.engine.hp_bake_running() {
+            self.status = if self.engine.has_baked_normal() { "High-poly normal map baked".into() } else { "High-poly bake cancelled".into() };
+        }
+    }
+
+    /// The "High poly" section of the bake window: load a high-poly mesh and bake its normals
+    /// into the tangent-space normal map that the viewport and the Normal export blend in.
+    fn hp_section(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.label(RichText::new("High poly").strong());
+        ui.label(format!("Low poly: {} ({} triangles)", self.engine.mesh.name, self.engine.mesh.triangle_count()));
+        let running = self.engine.hp_bake_running();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!running, egui::Button::new("Load high poly…")).clicked() {
+                let picked = rfd::FileDialog::new().add_filter("Mesh", &["obj", "gltf", "glb", "fbx"]).pick_file();
+                if let Some(path) = picked {
+                    // Same space as the low poly: use its normalization, not the file's own.
+                    let (center, scale) = self.engine.mesh.normalization;
+                    match Mesh::load_with_transform(&path, center, scale) {
+                        Ok(m) => {
+                            self.bake_ui.hp_error.clear();
+                            self.bake_ui.hp_high = Some(m);
+                        }
+                        Err(e) => self.bake_ui.hp_error = format!("{e:#}"),
+                    }
+                }
+            }
+            match &self.bake_ui.hp_high {
+                Some(h) => ui.label(format!("{} ({} triangles)", h.name, h.triangle_count())),
+                None => ui.weak("No high poly loaded"),
+            };
+        });
+        ui.add(egui::Slider::new(&mut self.engine.hp.settings.front, 0.0..=0.5).text("Front distance"))
+            .on_hover_text("How far in front of the low surface the ray starts (mesh radius = 1).");
+        ui.add(egui::Slider::new(&mut self.engine.hp.settings.rear, 0.0..=0.5).text("Rear distance"))
+            .on_hover_text("How far behind the low surface a high-poly hit may lie.");
+        ui.checkbox(&mut self.engine.hp.settings.smooth_low_normals, "Smooth low-poly normals");
+        ui.horizontal(|ui| {
+            let can_bake = !running && self.bake_ui.hp_high.is_some();
+            if ui.add_enabled(can_bake, egui::Button::new("Bake normal map")).clicked() {
+                if let Some(h) = self.bake_ui.hp_high.clone() {
+                    self.engine.start_hp_bake(h);
+                }
+            }
+            if ui.add_enabled(!running && self.engine.has_baked_normal(), egui::Button::new("Clear")).clicked() {
+                self.engine.clear_baked_normal();
+                self.status = "High-poly normal map cleared".into();
+            }
+        });
+        if let Some((done, total)) = self.bake_ui.hp_progress.filter(|_| running) {
+            ui.horizontal(|ui| {
+                ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32).show_percentage());
+                if ui.button("Cancel").clicked() {
+                    self.engine.cancel_hp_bake();
+                }
+            });
+        }
+        let text = if self.engine.has_baked_normal() {
+            format!("Baked normal map: {0}×{0}, blended with the height normal", self.engine.res)
+        } else {
+            "No baked normal map (height only)".into()
+        };
+        ui.label(RichText::new(text).small().weak());
+        if !self.bake_ui.hp_error.is_empty() {
+            ui.colored_label(Color32::LIGHT_RED, &self.bake_ui.hp_error);
         }
     }
 

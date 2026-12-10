@@ -177,7 +177,7 @@ pub struct Bakes {
     pipes: Option<BakePipes>,
     /// Layout of `@group(1)` in the composite pass: the maps and the generator uniform.
     pub(super) comp_layout: wgpu::BindGroupLayout,
-    /// Layout of `@group(1)` in the viewport pass: the maps.
+    /// Layout of `@group(2)` in the viewport pass: the maps and the high-poly baked normal.
     vp_layout: wgpu::BindGroupLayout,
     vp_group: wgpu::BindGroup,
 }
@@ -191,10 +191,10 @@ fn flags_buf(device: &wgpu::Device, f: [f32; 4]) -> wgpu::Buffer {
 }
 
 impl Bakes {
-    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, res: u32) -> Bakes {
+    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, res: u32, hp_normal: &wgpu::TextureView) -> Bakes {
         let comp_layout = bgl(device, "bake_maps_comp", &[Bind::TexFilter, Bind::Uniform]);
-        let vp_layout = bgl(device, "bake_maps_vp", &[Bind::TexFilter]);
-        let (maps, vp_group) = Self::create_maps(device, queue, res, &vp_layout);
+        let vp_layout = bgl(device, "bake_maps_vp", &[Bind::TexFilter, Bind::TexFilter]);
+        let (maps, vp_group) = Self::create_maps(device, queue, res, &vp_layout, hp_normal);
         Bakes {
             maps,
             ao_valid: false,
@@ -209,15 +209,26 @@ impl Bakes {
     }
 
     /// Maps at their defaults (AO = 1, thickness = 0, nothing baked).
-    fn create_maps(device: &wgpu::Device, queue: &wgpu::Queue, res: u32, vp_layout: &wgpu::BindGroupLayout) -> (Tex, wgpu::BindGroup) {
+    fn create_maps(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        res: u32,
+        vp_layout: &wgpu::BindGroupLayout,
+        hp_normal: &wgpu::TextureView,
+    ) -> (Tex, wgpu::BindGroup) {
         let maps = create_tex(device, "bake_maps", res, res, FMT_MAPS, LAYER_USAGE);
         let mut enc = device.create_command_encoder(&Default::default());
         {
             let _p = begin_pass(&mut enc, "bake_maps_clear", &[color_attachment(&maps.view, Some([1.0, 0.0, 0.0, 0.0]))], None);
         }
         queue.submit([enc.finish()]);
-        let group = bind_group(device, vp_layout, &[Res::View(&maps.view)]);
+        let group = bind_group(device, vp_layout, &[Res::View(&maps.view), Res::View(hp_normal)]);
         (maps, group)
+    }
+
+    /// Rebuilds the viewport's maps group around a new high-poly normal view.
+    pub(super) fn set_hp_view(&mut self, device: &wgpu::Device, hp_normal: &wgpu::TextureView) {
+        self.vp_group = bind_group(device, &self.vp_layout, &[Res::View(&self.maps.view), Res::View(hp_normal)]);
     }
 
     pub(super) fn comp_layout(&self) -> &wgpu::BindGroupLayout {
@@ -616,7 +627,7 @@ impl Engine {
         self.bakes.job = None;
         self.bakes.ao_valid = false;
         self.bakes.th_valid = false;
-        let (maps, group) = Bakes::create_maps(&self.device, &self.queue, self.res, &self.bakes.vp_layout);
+        let (maps, group) = Bakes::create_maps(&self.device, &self.queue, self.res, &self.bakes.vp_layout, self.hp.view());
         self.bakes.maps = maps;
         self.bakes.vp_group = group;
     }
