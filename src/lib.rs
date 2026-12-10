@@ -27,6 +27,7 @@ pub mod prefs;
 pub mod uv_stats;
 pub mod project;
 pub mod shortcuts;
+pub mod symmetry_overlay;
 pub mod smart_material;
 pub mod turntable;
 

@@ -187,7 +187,7 @@ impl TexForgeApp {
                             ui.selectable_value(&mut self.view.env, p, text);
                         }
                     });
-                    if ui.button("Load HDRI…").on_hover_text(".hdr, .exr or an ordinary image").clicked() {
+                    if ui.button("Browse for HDRI…").on_hover_text(".hdr, .exr or an ordinary image. Same as View > Load HDRI…").clicked() {
                         self.load_hdri();
                     }
                 });

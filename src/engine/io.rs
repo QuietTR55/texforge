@@ -17,6 +17,17 @@ pub enum Padding {
 impl Padding {
     /// What the engine itself bakes into the composited material (`DILATE_RADIUS`).
     pub const ENGINE: Padding = Padding::Pixels(super::DILATE_RADIUS as u32);
+
+    /// Menu text for the padding choice. The default is marked from `ENGINE`, so the label
+    /// follows `DILATE_RADIUS` when it changes.
+    pub fn label(self) -> String {
+        match self {
+            Padding::Pixels(0) => "None".into(),
+            p if p == Padding::ENGINE => format!("{} px (default)", super::DILATE_RADIUS),
+            Padding::Pixels(n) => format!("{n} px"),
+            Padding::Infinite => "Infinite".into(),
+        }
+    }
 }
 
 impl Default for Padding {

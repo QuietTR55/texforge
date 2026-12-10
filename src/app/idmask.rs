@@ -141,7 +141,7 @@ pub(super) fn color_select_editor(ui: &mut egui::Ui, cs: &mut ColorSelectParams,
         }
     });
     ui.horizontal(|ui| {
-        ui.toggle_value(pick, "Pick").on_hover_text("While on, click the mesh to add the color of that part. Clicks don't paint.");
+        ui.toggle_value(pick, "Add color from mesh").on_hover_text("While on, click the mesh to add the color of that part. Clicks don't paint.");
         if ui.add_enabled(!cs.colors.is_empty(), egui::Button::new("Clear")).clicked() {
             cs.colors.clear();
         }

@@ -78,6 +78,19 @@ impl TexForgeApp {
     }
 
     /// The "Cameras" section of the Display panel.
+    /// Moves the camera to bookmark `slot` (0 = bookmark 1), as Ctrl+Alt+1..9 do.
+    pub(super) fn recall_bookmark(&mut self, slot: usize, ctx: &egui::Context) {
+        let Some(bm) = self.cams.bookmarks.get(slot) else {
+            self.status = format!("No camera bookmark {}", slot + 1);
+            return;
+        };
+        let (target, name) = (bm.camera(), bm.name.clone());
+        let now = ctx.input(|i| i.time);
+        self.cams.tween = Some((self.cam, target, now));
+        self.status = format!("Camera bookmark {}: {name}", slot + 1);
+        ctx.request_repaint();
+    }
+
     pub(super) fn bookmarks_ui(&mut self, ui: &mut egui::Ui) {
         ui.collapsing("Cameras", |ui| {
             let now = ui.input(|i| i.time);

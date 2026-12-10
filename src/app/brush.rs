@@ -4,6 +4,7 @@
 use super::*;
 use texforge::engine::brush::{StencilImage, StencilParams};
 use texforge::presets::{self, AlphaRef, BrushPreset};
+use texforge::symmetry_overlay;
 
 /// Longest side of the stencil preview drawn over the viewport.
 const PREVIEW_SIDE: usize = 512;
@@ -499,6 +500,47 @@ impl TexForgeApp {
     }
 
     /// Marks the clone source and, while hovering, where it reads from.
+    /// Mirror planes and the radial axis of the brush symmetry, drawn over the 3D viewport while
+    /// symmetry is on. Their positions come from `symmetry_overlay`.
+    pub(super) fn symmetry_overlay(&self, painter: &egui::Painter, rect: egui::Rect) {
+        let mirror = self.brush.symmetry;
+        let radial = self.brush.radial >= 2;
+        if !mirror.iter().any(|m| *m) && !radial {
+            return;
+        }
+        let vp = self.cam.view_proj(rect.width() / rect.height());
+        let size = [rect.width(), rect.height()];
+        let to_screen = |p: [f32; 3]| symmetry_overlay::project(vp, p, size).map(|q| rect.min + Vec2::new(q[0], q[1]));
+        let c = self.brush.symmetry_center;
+        let line = Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 220, 255, 150));
+        for quad in symmetry_overlay::mirror_planes(c, mirror, symmetry_overlay::GUIDE_EXTENT) {
+            let pts: Option<Vec<Pos2>> = quad.iter().map(|p| to_screen(*p)).collect();
+            if let Some(pts) = pts {
+                painter.add(egui::Shape::convex_polygon(pts, Color32::from_rgba_unmultiplied(120, 220, 255, 16), line));
+            }
+        }
+        if radial {
+            if let Some((a, b)) = symmetry_overlay::radial_axis(c, self.brush.radial_axis, symmetry_overlay::GUIDE_EXTENT) {
+                if let (Some(a), Some(b)) = (to_screen(a), to_screen(b)) {
+                    painter.line_segment([a, b], Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 200, 90, 170)));
+                }
+            }
+        }
+    }
+
+    /// The U and V mirror lines of the 2D view while UV mirror is on. `ppp` is the points per
+    /// pixel of the view, as in `uvview.rs`.
+    pub(super) fn uv_mirror_overlay(&self, painter: &egui::Painter, rect: egui::Rect, ppp: f32) {
+        let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 220, 255, 170));
+        for (a, b) in symmetry_overlay::uv_mirror_lines(self.brush.uv_mirror) {
+            let at = |uv: [f32; 2]| {
+                let p = self.uv.view.uv_to_px(uv);
+                rect.min + Vec2::new(p[0] / ppp, p[1] / ppp)
+            };
+            painter.line_segment([at(a), at(b)], stroke);
+        }
+    }
+
     pub(super) fn clone_overlay(&self, painter: &egui::Painter, rect: egui::Rect, ppp: f32, hover: Option<Pos2>) {
         let Some(src) = self.bx.clone.as_ref().filter(|s| s.cam == self.cam) else { return };
         let at = |p: Pos2| rect.min + Vec2::new(p.x / ppp, p.y / ppp);
