@@ -7,13 +7,14 @@ use texforge::alpha::{BrushAlpha, Rng, BUILTIN};
 use texforge::camera::OrbitCamera;
 use texforge::document::*;
 use texforge::engine::{Dab, Engine, ViewSettings};
-use texforge::export::{export_textures, ExportSettings, FileFormat, MapKind, Preset};
-use texforge::project::{import_map, load_project, save_project, ImportChannel, MeshSource};
+use texforge::export::{ExportSettings, Preset};
+use texforge::project::{import_map, load_project, save_project_with_export, ImportChannel, MeshSource};
 use texforge::wgpu;
 
 mod fill;
 mod uvview;
 mod materials;
+mod export;
 
 const RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
 
@@ -51,7 +52,7 @@ fn is_project_dir(p: &std::path::Path) -> bool {
 
 fn is_mesh_file(p: &std::path::Path) -> bool {
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    p.is_file() && matches!(ext.as_str(), "obj" | "gltf" | "glb")
+    p.is_file() && matches!(ext.as_str(), "obj" | "gltf" | "glb" | "fbx")
 }
 
 
@@ -73,6 +74,8 @@ pub struct TexForgeApp {
     view: ViewSettings,
     export: ExportSettings,
     export_preset: Preset,
+    /// State of the export window (template editor, saved templates).
+    export_ui: export::ExportUi,
     show_export: bool,
     /// Last folder exported to; the export window offers it again.
     export_dir: Option<PathBuf>,
@@ -149,8 +152,9 @@ impl TexForgeApp {
             target: PaintTarget::Content,
             cam: OrbitCamera::default(),
             view: ViewSettings::default(),
-            export: ExportSettings::default(),
+            export: texforge::export_template::load_last_settings().unwrap_or_default(),
             export_preset: Preset::AllMaps,
+            export_ui: Default::default(),
             show_export: false,
             export_dir: None,
             mesh_source,
@@ -415,7 +419,7 @@ impl TexForgeApp {
     }
 
     fn pick_mesh() -> Option<PathBuf> {
-        rfd::FileDialog::new().add_filter("Mesh", &["obj", "gltf", "glb"]).pick_file()
+        rfd::FileDialog::new().add_filter("Mesh", &["obj", "gltf", "glb", "fbx"]).pick_file()
     }
 
     fn save(&mut self, save_as: bool) {
@@ -428,7 +432,7 @@ impl TexForgeApp {
                 .map(|d| d.join(format!("{}.tfproj", self.engine.mesh.name.replace(' ', "_")))),
         };
         let Some(path) = path else { return };
-        match save_project(&path, &self.engine, &self.doc, &self.mesh_source) {
+        match save_project_with_export(&path, &self.engine, &self.doc, &self.mesh_source, Some(&self.export)) {
             Ok(()) => {
                 self.status = format!("Saved {}", path.display());
                 self.remember_recent(&path);
@@ -476,7 +480,7 @@ impl TexForgeApp {
         let tmp = dir.with_extension("tmp");
         let _ = std::fs::remove_dir_all(&tmp);
         let info = RecoveryInfo { project_path: self.project_path.clone() };
-        let res = save_project(&tmp, &self.engine, &self.doc, &self.mesh_source)
+        let res = save_project_with_export(&tmp, &self.engine, &self.doc, &self.mesh_source, Some(&self.export))
             .and_then(|_| Ok(std::fs::write(tmp.join("recovery.json"), serde_json::to_string(&info)?)?))
             .and_then(|_| {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -552,6 +556,10 @@ impl TexForgeApp {
                 }
                 self.doc = p.doc;
                 self.mesh_source = p.mesh_source;
+                if let Some(e) = p.export {
+                    self.export = e;
+                    self.export_ui.sync_preset(&mut self.export_preset, &self.export);
+                }
                 self.status = format!("Opened {}", dir.display());
                 self.remember_recent(&dir);
                 self.project_path = Some(dir);
@@ -562,22 +570,6 @@ impl TexForgeApp {
                 self.status = format!("Open failed: {e:#}");
                 self.recent.retain(|p| *p != dir);
             }
-        }
-    }
-
-    fn export_textures(&mut self, dir: PathBuf) {
-        self.export.normal_strength = self.view.normal_strength;
-        if self.engine.composite_dirty {
-            self.engine.composite(&self.doc);
-        }
-        let name = self.engine.mesh.name.replace(' ', "_");
-        match export_textures(&self.engine, &dir, &name, &self.export) {
-            Ok(files) => {
-                self.status = format!("Exported {} maps to {}", files.len(), dir.display());
-                self.export_dir = Some(dir);
-                self.show_export = false;
-            }
-            Err(e) => self.status = format!("Export failed: {e:#}"),
         }
     }
 
@@ -781,6 +773,10 @@ impl TexForgeApp {
                     if let Some(p) = Self::pick_mesh() {
                         self.replace_mesh(p);
                     }
+                    ui.close();
+                }
+                if ui.add_enabled(matches!(self.mesh_source, MeshSource::File(_)), egui::Button::new("Reload mesh from disk")).clicked() {
+                    self.reload_mesh();
                     ui.close();
                 }
                 ui.separator();
@@ -1410,83 +1406,6 @@ impl TexForgeApp {
         );
         if self.painting || resp.dragged() {
             ctx.request_repaint();
-        }
-    }
-
-    fn export_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_export;
-        let mut go = None;
-        egui::Window::new("Export textures").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
-            egui::Grid::new("export_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label("Preset");
-                let before = self.export_preset;
-                egui::ComboBox::from_id_salt("export_preset").selected_text(self.export_preset.label()).show_ui(ui, |ui| {
-                    for p in Preset::ALL {
-                        ui.selectable_value(&mut self.export_preset, p, p.label());
-                    }
-                });
-                if self.export_preset != before {
-                    self.export_preset.apply(&mut self.export);
-                }
-                ui.end_row();
-                ui.label("Maps");
-                ui.vertical(|ui| {
-                    for m in MapKind::ALL {
-                        let mut on = self.export.maps.contains(&m);
-                        if ui.checkbox(&mut on, m.label()).changed() {
-                            if on {
-                                self.export.maps.push(m);
-                                self.export.maps.sort_by_key(|k| MapKind::ALL.iter().position(|x| x == k));
-                            } else {
-                                self.export.maps.retain(|k| *k != m);
-                            }
-                        }
-                    }
-                });
-                ui.end_row();
-                ui.label("Normal map");
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.export.directx_normal, false, "OpenGL (Y+)");
-                    ui.radio_value(&mut self.export.directx_normal, true, "DirectX (Y−)");
-                });
-                ui.end_row();
-                ui.label("Format");
-                ui.horizontal(|ui| {
-                    for f in FileFormat::ALL {
-                        ui.radio_value(&mut self.export.format, f, f.label());
-                    }
-                });
-                ui.end_row();
-                ui.label("Size");
-                let label = |s: Option<u32>| match s {
-                    None => format!("Project ({0}×{0})", self.engine.res),
-                    Some(r) => format!("{r}×{r}"),
-                };
-                egui::ComboBox::from_id_salt("export_size").selected_text(label(self.export.size)).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.export.size, None, label(None));
-                    for r in [256, 512, 1024, 2048, 4096] {
-                        ui.selectable_value(&mut self.export.size, Some(r), label(Some(r)));
-                    }
-                });
-                ui.end_row();
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let ok = !self.export.maps.is_empty();
-                if let Some(dir) = self.export_dir.clone() {
-                    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    if ui.add_enabled(ok, egui::Button::new(format!("Export to {name}"))).on_hover_text(dir.display().to_string()).clicked() {
-                        go = Some(dir);
-                    }
-                }
-                if ui.add_enabled(ok, egui::Button::new("Export to folder…")).clicked() {
-                    go = rfd::FileDialog::new().set_title("Export textures to…").pick_folder();
-                }
-            });
-        });
-        self.show_export = open && self.show_export;
-        if let Some(dir) = go {
-            self.export_textures(dir);
         }
     }
 

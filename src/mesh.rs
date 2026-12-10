@@ -105,7 +105,7 @@ impl Mesh {
         RayHit { distance: dist, pos: (origin + dir * dist).into(), uv: uv.into(), triangle: ti }
     }
 
-    /// Loads OBJ, glTF or GLB. All sub-meshes are merged into one texture set.
+    /// Loads OBJ, glTF, GLB or binary FBX. All sub-meshes are merged into one texture set.
     pub fn load(path: &Path) -> Result<Mesh> {
         let ext = path
             .extension()
@@ -115,7 +115,8 @@ impl Mesh {
         let mut mesh = match ext.as_str() {
             "obj" => load_obj(path)?,
             "gltf" | "glb" => load_gltf(path)?,
-            _ => bail!("Unsupported mesh format '.{ext}' (use .obj, .gltf or .glb)"),
+            "fbx" => crate::fbx::load_fbx(path)?,
+            _ => bail!("Unsupported mesh format '.{ext}' (use .obj, .gltf, .glb or .fbx)"),
         };
         mesh.name = path
             .file_stem()
