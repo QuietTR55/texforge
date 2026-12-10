@@ -114,6 +114,7 @@ impl Engine {
         if index_count == 0 {
             return false;
         }
+        let textured = self.brush_material_prepare(brush);
         let layer = &self.layers[&id];
         let mut enc = self.device.create_command_encoder(&Default::default());
         let textures = self.snapshot_textures(&mut enc, layer, target);
@@ -127,11 +128,12 @@ impl Engine {
 
         let m = &brush.material;
         let en = |b: bool| if b { 1.0 } else { 0.0 };
+        let bm = self.brush_mat_views();
         let bu = BrushUniform {
             color: [m.color[0], m.color[1], m.color[2], brush.opacity],
             values: [m.roughness, m.metallic, m.height, 0.0],
             channels: [en(m.enabled[0]), en(m.enabled[1]), en(m.enabled[2]), en(m.enabled[3])],
-            mode: [en(erase), 0.0, 0.0, 0.0],
+            mode: [en(erase), en(textured), 0.0, 0.0],
         };
         self.queue.write_buffer(&self.brush_buf, 0, bytemuck::bytes_of(&bu));
         match target {
@@ -142,6 +144,9 @@ impl Engine {
                     Res::View(&textures[0].view),
                     Res::View(&textures[1].view),
                     Res::View(&textures[2].view),
+                    Res::View(bm[0]),
+                    Res::View(bm[1]),
+                    Res::View(bm[2]),
                 ]);
                 let mut pass = begin_pass(
                     &mut enc,
@@ -160,6 +165,9 @@ impl Engine {
                     Res::View(&textures[0].view),
                     Res::View(&self.dummy[0].view),
                     Res::View(&self.dummy[0].view),
+                    Res::View(bm[0]),
+                    Res::View(bm[1]),
+                    Res::View(bm[2]),
                 ]);
                 let mut pass = begin_pass(&mut enc, "fill_apply_mask", &[color_attachment(&layer.mask.view, None)], None);
                 pass.set_pipeline(&self.pipes.apply_mask);

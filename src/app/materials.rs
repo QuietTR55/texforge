@@ -43,6 +43,8 @@ enum Action {
     Import,
     Save,
     Refresh,
+    PaintBuiltin(usize),
+    PaintFile(PathBuf),
 }
 
 fn color32(c: [f32; 3]) -> Color32 {
@@ -66,6 +68,19 @@ impl TexForgeApp {
         match sm.apply(&mut self.engine, &mut self.doc) {
             Ok(ids) => self.status = format!("Applied '{}' ({} layers)", sm.name, ids.len()),
             Err(e) => self.status = format!("Could not apply '{}': {e:#}", sm.name),
+        }
+    }
+
+    /// Loads a smart material's first fill layer into the brush (`Brush::material` and
+    /// `Brush::sources`). Brush changes aren't undoable.
+    fn paint_with_smart_material(&mut self, sm: &SmartMaterial) {
+        match sm.brush_material(&mut self.engine) {
+            Ok((material, sources)) => {
+                self.brush.material = material;
+                self.brush.sources = sources;
+                self.status = format!("Brush paints '{}'", sm.name);
+            }
+            Err(e) => self.status = format!("Could not load '{}' into the brush: {e:#}", sm.name),
         }
     }
 
@@ -137,9 +152,14 @@ impl TexForgeApp {
                 ui.strong("Smart materials");
                 ui.label(RichText::new("Click to add their layers above the selected layer (one undo step).").small().weak());
                 for (i, sm) in self.materials.builtin.iter().enumerate() {
-                    if swatch_button(ui, sm.swatch, &sm.name).on_hover_text(&sm.description).clicked() {
-                        action = Some(Action::Builtin(i));
-                    }
+                    ui.horizontal(|ui| {
+                        if swatch_button(ui, sm.swatch, &sm.name).on_hover_text(&sm.description).clicked() {
+                            action = Some(Action::Builtin(i));
+                        }
+                        if ui.small_button("Paint with").on_hover_text("Load its first fill layer into the brush").clicked() {
+                            action = Some(Action::PaintBuiltin(i));
+                        }
+                    });
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -161,6 +181,9 @@ impl TexForgeApp {
                     ui.horizontal(|ui| {
                         if swatch_button(ui, e.swatch, &e.name).on_hover_text(e.path.display().to_string()).clicked() {
                             action = Some(Action::File(e.path.clone()));
+                        }
+                        if ui.small_button("Paint with").on_hover_text("Load its first fill layer into the brush").clicked() {
+                            action = Some(Action::PaintFile(e.path.clone()));
                         }
                         if ui.small_button("Delete").clicked() {
                             action = Some(Action::Delete(e.path.clone()));
@@ -196,6 +219,14 @@ impl TexForgeApp {
                 let sm = self.materials.builtin[i].clone();
                 self.apply_smart_material(&sm);
             }
+            Some(Action::PaintBuiltin(i)) => {
+                let sm = self.materials.builtin[i].clone();
+                self.paint_with_smart_material(&sm);
+            }
+            Some(Action::PaintFile(p)) => match SmartMaterial::load(&p) {
+                Ok(sm) => self.paint_with_smart_material(&sm),
+                Err(e) => self.status = format!("{e:#}"),
+            },
             Some(Action::File(p)) => match SmartMaterial::load(&p) {
                 Ok(sm) => self.apply_smart_material(&sm),
                 Err(e) => self.status = format!("{e:#}"),
@@ -222,10 +253,9 @@ impl TexForgeApp {
 
     /// Editor for where a fill layer's channels come from (constants, images, patterns) and
     /// how images are projected.
-    pub(super) fn fill_sources_editor(ui: &mut egui::Ui, engine: &mut Engine, status: &mut String, layer: &mut Layer) {
+    /// Shared by fill layers and the brush (`enabled` = the material's channel switches).
+    pub(super) fn sources_editor(ui: &mut egui::Ui, engine: &mut Engine, status: &mut String, s: &mut FillSources, enabled: [bool; 4]) {
         let images = engine.images();
-        let enabled = layer.fill.enabled;
-        let s = &mut layer.sources;
         ui.collapsing("Images & patterns", |ui| {
             ui.horizontal(|ui| {
                 ui.label("Projection");

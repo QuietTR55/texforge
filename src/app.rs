@@ -1328,7 +1328,12 @@ impl TexForgeApp {
                         ui.separator();
                         ui.label("Fill");
                         Self::material_editor(ui, &mut layer.fill, "fill_mat");
-                        Self::fill_sources_editor(ui, &mut self.engine, &mut self.status, layer);
+                        Self::sources_editor(ui, &mut self.engine, &mut self.status, &mut layer.sources, layer.fill.enabled);
+                        if ui.button("Pick up as brush material").on_hover_text("Copy this fill and its sources into the brush").clicked() {
+                            self.brush.material = layer.fill;
+                            self.brush.sources = layer.sources;
+                            self.status = format!("Brush paints '{}' material", layer.name);
+                        }
                     }
                     ui.separator();
                     ui.label("Mask generator");

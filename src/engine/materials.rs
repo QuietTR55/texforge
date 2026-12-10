@@ -8,7 +8,7 @@
 //! 1×1 placeholders, and the composite shader reads them like painted pixels.
 
 use super::*;
-use crate::document::{ImageId, Projection, SourceKind};
+use crate::document::{FillSources, ImageId, Material, Projection, SourceKind};
 use anyhow::{anyhow, Context, Result};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -37,7 +37,7 @@ struct FillGpu {
     stamp: u64,
 }
 
-struct ResolveGpu {
+pub(super) struct ResolveGpu {
     pipe: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -59,7 +59,7 @@ pub struct MaterialState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct FillUniform {
+pub(super) struct FillUniform {
     color: [f32; 4],
     vals: [f32; 4],
     en: [f32; 4],
@@ -186,7 +186,7 @@ impl Engine {
     // ----------------------------------------------------------------------------------------
     // Resolving fill layers
 
-    fn ensure_resolve_gpu(&mut self) {
+    pub(super) fn ensure_resolve_gpu(&mut self) {
         if self.materials.gpu.is_some() {
             return;
         }
@@ -252,15 +252,52 @@ impl Engine {
     }
 
     /// Fingerprint of everything a resolved fill depends on.
-    fn fill_stamp(&self, layer: &Layer) -> u64 {
+    pub(super) fn sources_stamp(&self, mat: &Material, src: &FillSources) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?}|{:?}", layer.fill, layer.sources).hash(&mut h);
+        format!("{:?}|{:?}", mat, src).hash(&mut h);
         self.res.hash(&mut h);
         self.materials.bake_gen.hash(&mut h);
-        for id in layer.sources.image_ids() {
+        for id in src.image_ids() {
             self.materials.images.get(&id).map(|e| e.hash).hash(&mut h);
         }
         h.finish()
+    }
+
+    /// Records one resolve pass that evaluates `mat` / `src` into the three textures `out`
+    /// (A, B, H, sized like the layer resolution). Needs `ensure_resolve_gpu` first.
+    pub(super) fn record_resolve(&self, enc: &mut wgpu::CommandEncoder, mat: &Material, src: &FillSources, out: [&Tex; 3]) {
+        let gpu = self.materials.gpu.as_ref().expect("resolve pipelines exist");
+        let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fill_uniform"),
+            contents: bytemuck::bytes_of(&fill_uniform(mat, src, &self.materials.images)),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let img_view = |c: usize| -> &wgpu::TextureView {
+            let ch = &src.channels[c];
+            match ch.image.and_then(|id| self.materials.images.get(&id)) {
+                Some(e) if ch.kind == SourceKind::Image => &e.tex.view,
+                _ => &gpu.dummy.view,
+            }
+        };
+        let bg = bind_group(&self.device, &gpu.layout, &[
+            Res::Buf(&uniform),
+            Res::View(&self.bake0.view),
+            Res::View(&self.bake1.view),
+            Res::View(img_view(0)),
+            Res::View(img_view(1)),
+            Res::View(img_view(2)),
+            Res::View(img_view(3)),
+            Res::Samp(&gpu.sampler),
+        ]);
+        let mut pass = begin_pass(
+            enc,
+            "fill_resolve",
+            &[color_attachment(&out[0].view, None), color_attachment(&out[1].view, None), color_attachment(&out[2].view, None)],
+            None,
+        );
+        pass.set_pipeline(&gpu.pipe);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// Re-evaluates the image / procedural fill layers whose settings, images, mesh or
@@ -271,7 +308,7 @@ impl Engine {
         self.materials.fills.retain(|id, _| live.contains(id));
         let mut todo = Vec::new();
         for layer in doc.layers.iter().filter(textured).filter(|l| l.visible && l.opacity > 0.0) {
-            let stamp = self.fill_stamp(layer);
+            let stamp = self.sources_stamp(&layer.fill, &layer.sources);
             if self.materials.fills.get(&layer.id).is_none_or(|f| f.stamp != stamp) {
                 todo.push((layer, stamp));
             }
@@ -292,44 +329,8 @@ impl Engine {
                     create_tex(&self.device, "fill_h", res, res, FMT_H, LAYER_USAGE),
                 ),
             };
-            let gpu = self.materials.gpu.as_ref().expect("created above");
-            let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("fill_uniform"),
-                contents: bytemuck::bytes_of(&fill_uniform(layer, &self.materials.images)),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let src = &layer.sources;
-            let img_view = |c: usize| -> &wgpu::TextureView {
-                let ch = &src.channels[c];
-                match ch.image.and_then(|id| self.materials.images.get(&id)) {
-                    Some(e) if ch.kind == SourceKind::Image => &e.tex.view,
-                    _ => &gpu.dummy.view,
-                }
-            };
-            let bg = bind_group(&self.device, &gpu.layout, &[
-                Res::Buf(&uniform),
-                Res::View(&self.bake0.view),
-                Res::View(&self.bake1.view),
-                Res::View(img_view(0)),
-                Res::View(img_view(1)),
-                Res::View(img_view(2)),
-                Res::View(img_view(3)),
-                Res::Samp(&gpu.sampler),
-            ]);
-            {
-                let mut pass = begin_pass(
-                    &mut enc,
-                    "fill_resolve",
-                    &[color_attachment(&a.view, None), color_attachment(&b.view, None), color_attachment(&h.view, None)],
-                    None,
-                );
-                pass.set_pipeline(&gpu.pipe);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.draw(0..3, 0..1);
-            }
+            self.record_resolve(&mut enc, &layer.fill, &layer.sources, [&a, &b, &h]);
             self.materials.fills.insert(layer.id, FillGpu { a, b, h, stamp });
-            // The bind group and uniform buffer only need to live until the pass is recorded
-            // (wgpu keeps what a recorded pass uses alive).
         }
         self.queue.submit([enc.finish()]);
     }
@@ -351,9 +352,7 @@ impl Engine {
     }
 }
 
-fn fill_uniform(layer: &Layer, images: &BTreeMap<ImageId, ImageEntry>) -> FillUniform {
-    let f = &layer.fill;
-    let s = &layer.sources;
+pub(super) fn fill_uniform(f: &Material, s: &FillSources, images: &BTreeMap<ImageId, ImageEntry>) -> FillUniform {
     let en = |b: bool| if b { 1.0 } else { 0.0 };
     let rot = s.rotation.to_radians();
     let mut kinds = [0.0; 4];
