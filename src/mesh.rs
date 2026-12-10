@@ -29,6 +29,9 @@ pub struct Mesh {
     pub indices: Vec<u32>,
     /// Ray-cast hierarchy and face ids, built by `finalize` / `Mesh::new`.
     accel: Option<Arc<MeshAccel>>,
+    /// Material index of every triangle, from the file (OBJ `usemtl` groups, glTF primitive
+    /// materials). Empty means every face is material 0. Used by the Color ID map.
+    pub face_material: Vec<u32>,
 }
 
 /// Data derived from the geometry once per mesh.
@@ -54,7 +57,7 @@ impl Mesh {
     /// Builds a mesh from raw geometry and its ray-cast hierarchy and face ids. Doesn't
     /// normalize the mesh or compute tangents and curvature (see `finalize`).
     pub fn new(name: impl Into<String>, vertices: Vec<Vertex>, indices: Vec<u32>) -> Mesh {
-        let mut m = Mesh { name: name.into(), vertices, indices, accel: None };
+        let mut m = Mesh { name: name.into(), vertices, indices, accel: None, face_material: Vec::new() };
         m.build_accel();
         m
     }
@@ -322,7 +325,7 @@ impl Mesh {
                 }
             }
         }
-        let mut m = Mesh { name: "Rounded Cube".into(), vertices, indices, accel: None };
+        let mut m = Mesh { name: "Rounded Cube".into(), vertices, indices, accel: None, face_material: Vec::new() };
         m.finalize();
         m
     }
@@ -349,7 +352,7 @@ impl Mesh {
                 indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
             }
         }
-        let mut m = Mesh { name: "Sphere".into(), vertices, indices, accel: None };
+        let mut m = Mesh { name: "Sphere".into(), vertices, indices, accel: None, face_material: Vec::new() };
         m.finalize();
         m
     }
@@ -363,6 +366,7 @@ fn load_obj(path: &Path) -> Result<Mesh> {
     .with_context(|| format!("reading {}", path.display()))?;
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
+    let mut face_material = Vec::new();
     let mut missing_normals = false;
     for m in &models {
         let mesh = &m.mesh;
@@ -389,11 +393,13 @@ fn load_obj(path: &Path) -> Result<Mesh> {
             });
         }
         indices.extend(mesh.indices.iter().map(|i| i + base));
+        let material = mesh.material_id.unwrap_or(0) as u32;
+        face_material.extend(std::iter::repeat_n(material, mesh.indices.len() / 3));
     }
     if vertices.is_empty() {
         bail!("OBJ contains no geometry");
     }
-    let mut m = Mesh { name: String::new(), vertices, indices, accel: None };
+    let mut m = Mesh { name: String::new(), vertices, indices, accel: None, face_material };
     if missing_normals {
         m.compute_smooth_normals();
     }
@@ -405,6 +411,7 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
         gltf::import(path).with_context(|| format!("reading {}", path.display()))?;
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
+    let mut face_material = Vec::new();
     let mut missing_normals = false;
 
     fn visit(
@@ -413,6 +420,7 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
         buffers: &[gltf::buffer::Data],
         vertices: &mut Vec<Vertex>,
         indices: &mut Vec<u32>,
+        face_material: &mut Vec<u32>,
         missing_normals: &mut bool,
     ) -> Result<()> {
         let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
@@ -442,26 +450,29 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
                         .unwrap_or(Vec3::Y);
                     vertices.push(Vertex { pos: p.into(), normal: n.into(), uv: uvs[i], ..Default::default() });
                 }
+                let first = indices.len();
                 match reader.read_indices() {
                     Some(ix) => indices.extend(ix.into_u32().map(|i| i + base)),
                     None => indices.extend((0..pos.len() as u32).map(|i| i + base)),
                 }
+                let material = prim.material().index().unwrap_or(0) as u32;
+                face_material.extend(std::iter::repeat_n(material, (indices.len() - first) / 3));
             }
         }
         for child in node.children() {
-            visit(child, world, buffers, vertices, indices, missing_normals)?;
+            visit(child, world, buffers, vertices, indices, face_material, missing_normals)?;
         }
         Ok(())
     }
 
     let scene = doc.default_scene().or_else(|| doc.scenes().next()).context("glTF has no scene")?;
     for node in scene.nodes() {
-        visit(node, Mat4::IDENTITY, &buffers, &mut vertices, &mut indices, &mut missing_normals)?;
+        visit(node, Mat4::IDENTITY, &buffers, &mut vertices, &mut indices, &mut face_material, &mut missing_normals)?;
     }
     if vertices.is_empty() {
         bail!("glTF contains no triangle geometry");
     }
-    let mut m = Mesh { name: String::new(), vertices, indices, accel: None };
+    let mut m = Mesh { name: String::new(), vertices, indices, accel: None, face_material };
     if missing_normals {
         m.compute_smooth_normals();
     }

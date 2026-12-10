@@ -88,6 +88,8 @@ impl TexForgeApp {
                 ui.checkbox(&mut self.bake_ui.auto, "Bake when a project opens or the mesh changes");
                 ui.end_row();
             });
+            ui.separator();
+            self.id_map_ui(ui);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let on = |b: bool| if b { RichText::new("baked").color(Color32::from_rgb(120, 200, 120)) } else { RichText::new("not baked").weak() };

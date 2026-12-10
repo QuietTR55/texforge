@@ -17,6 +17,7 @@ mod materials;
 mod export;
 mod layers;
 mod bake;
+mod idmask;
 mod viewport;
 
 const RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
@@ -139,6 +140,8 @@ pub struct TexForgeApp {
     /// Turntable: the environment turns at `turntable_speed` degrees per second (not persisted).
     turntable: bool,
     turntable_speed: f32,
+    /// The "Pick" toggle of the color selection generator (`app/idmask.rs`).
+    id_pick: bool,
 }
 
 impl TexForgeApp {
@@ -201,6 +204,7 @@ impl TexForgeApp {
             hdri_path: None,
             turntable: false,
             turntable_speed: 20.0,
+            id_pick: false,
         };
         if let Some(mb) = cc.storage.and_then(|s| eframe::get_value::<u64>(s, UNDO_BUDGET_KEY)) {
             app.engine.undo_budget = mb << 20;
@@ -581,6 +585,7 @@ impl TexForgeApp {
                 self.engine.set_resolution(p.resolution);
                 self.engine.set_mesh(p.mesh);
                 self.engine.set_baked(&p.bakes);
+                self.engine.set_id_data(&p.id);
                 if !p.bakes.is_empty() {
                     self.bake_ui.settings = self.engine.bake_settings();
                 }
@@ -1314,6 +1319,12 @@ impl TexForgeApp {
                             self.bake_ui.show = true;
                         }
                     }
+                    if layer.generator.mode == MaskGenerator::ColorSelect {
+                        ui.separator();
+                        if idmask::color_select_editor(ui, &mut layer.color_select, &mut self.id_pick, self.engine.id_source()) {
+                            self.bake_ui.show = true;
+                        }
+                    }
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -1387,7 +1398,8 @@ impl TexForgeApp {
         let shift = ctx.input(|i| i.modifiers.shift);
         self.focus_cursor_key(&ctx, hover_pos.map(to_px), px_w as f32, px_h as f32);
         let press_pos = hover_pos.filter(|_| !self.painting && !alt && !stencil_edit && pointer.primary_pressed() && resp.hovered());
-        let fill_active = self.fill_input(&ctx, &resp, rect, hover_pos, (px_w, px_h));
+        let id_picking = self.id_pick_input(&ctx, &resp, rect, hover_pos, (px_w, px_h));
+        let fill_active = id_picking || self.fill_input(&ctx, &resp, rect, hover_pos, (px_w, px_h));
         let press_pos = press_pos.filter(|_| !fill_active);
         let press_pos = self.clone_source_click(press_pos, ctx.input(|i| i.modifiers.command), rect, ppp);
         if let (true, Some(p)) = (self.picking, press_pos) {

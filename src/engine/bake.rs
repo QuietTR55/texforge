@@ -23,7 +23,7 @@ use super::{
     begin_pass, bgl, bind_group, color_attachment, create_tex, shader, target, vertex_layout, Bind, Engine, Res, Tex,
     FMT_DEPTH, LAYER_USAGE,
 };
-use crate::document::{GeneratorParams, Layer, MaskGenerator, WorldGenParams};
+use crate::document::{ColorSelectParams, GeneratorParams, Layer, MaskGenerator, WorldGenParams, COLOR_SELECT_MAX};
 use crate::wgpu;
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -125,17 +125,28 @@ struct GenUniform {
     light: [f32; 4],
     /// x: gradient offset, y: edge width, z: AO influence on edge wear
     params: [f32; 4],
+    /// Color selection: rgb of each selected id color (sRGB 0..1), w unused
+    colors: [[f32; 4]; COLOR_SELECT_MAX],
+    /// x: number of colors, y: tolerance, z: softness, w unused
+    select: [f32; 4],
 }
 
 impl GenUniform {
-    fn new(w: &WorldGenParams) -> Self {
+    fn new(w: &WorldGenParams, cs: &ColorSelectParams) -> Self {
         let norm = |v: [f32; 3], fallback: Vec3| Vec3::from(v).try_normalize().unwrap_or(fallback);
         let a = norm(w.axis, Vec3::Y);
         let l = norm(w.light_dir, Vec3::Y);
+        let mut colors = [[0.0; 4]; COLOR_SELECT_MAX];
+        let count = cs.colors.len().min(COLOR_SELECT_MAX);
+        for (dst, c) in colors.iter_mut().zip(&cs.colors) {
+            *dst = [c[0], c[1], c[2], 0.0];
+        }
         GenUniform {
             axis: [a.x, a.y, a.z, w.axis_range.max(0.01)],
             light: [l.x, l.y, l.z, w.light_wrap.clamp(0.0, 1.0)],
             params: [w.axis_offset, w.edge_width.max(1e-4), w.ao_influence.clamp(0.0, 1.0), 0.0],
+            colors,
+            select: [count as f32, cs.tolerance.max(0.0), cs.soft.max(0.0), 0.0],
         }
     }
 }
@@ -175,11 +186,11 @@ pub struct Bakes {
     pub settings: BakeSettings,
     job: Option<BakeJob>,
     pipes: Option<BakePipes>,
-    /// Layout of `@group(1)` in the composite pass: the maps and the generator uniform.
+    /// Layout of `@group(1)` in the composite pass: the maps, the generator uniform and the
+    /// color ID map (binding 2, `engine/idmask.rs`).
     pub(super) comp_layout: wgpu::BindGroupLayout,
-    /// Layout of `@group(1)` in the viewport pass: the maps.
+    /// Layout of `@group(2)` in the viewport pass: the maps and the color ID map (binding 1).
     vp_layout: wgpu::BindGroupLayout,
-    vp_group: wgpu::BindGroup,
 }
 
 fn flags_buf(device: &wgpu::Device, f: [f32; 4]) -> wgpu::Buffer {
@@ -192,32 +203,21 @@ fn flags_buf(device: &wgpu::Device, f: [f32; 4]) -> wgpu::Buffer {
 
 impl Bakes {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, res: u32) -> Bakes {
-        let comp_layout = bgl(device, "bake_maps_comp", &[Bind::TexFilter, Bind::Uniform]);
-        let vp_layout = bgl(device, "bake_maps_vp", &[Bind::TexFilter]);
-        let (maps, vp_group) = Self::create_maps(device, queue, res, &vp_layout);
-        Bakes {
-            maps,
-            ao_valid: false,
-            th_valid: false,
-            settings: BakeSettings::default(),
-            job: None,
-            pipes: None,
-            comp_layout,
-            vp_layout,
-            vp_group,
-        }
+        let comp_layout = bgl(device, "bake_maps_comp", &[Bind::TexFilter, Bind::Uniform, Bind::TexLoad]);
+        let vp_layout = bgl(device, "bake_maps_vp", &[Bind::TexFilter, Bind::TexLoad]);
+        let maps = Self::create_maps(device, queue, res);
+        Bakes { maps, ao_valid: false, th_valid: false, settings: BakeSettings::default(), job: None, pipes: None, comp_layout, vp_layout }
     }
 
     /// Maps at their defaults (AO = 1, thickness = 0, nothing baked).
-    fn create_maps(device: &wgpu::Device, queue: &wgpu::Queue, res: u32, vp_layout: &wgpu::BindGroupLayout) -> (Tex, wgpu::BindGroup) {
+    fn create_maps(device: &wgpu::Device, queue: &wgpu::Queue, res: u32) -> Tex {
         let maps = create_tex(device, "bake_maps", res, res, FMT_MAPS, LAYER_USAGE);
         let mut enc = device.create_command_encoder(&Default::default());
         {
             let _p = begin_pass(&mut enc, "bake_maps_clear", &[color_attachment(&maps.view, Some([1.0, 0.0, 0.0, 0.0]))], None);
         }
         queue.submit([enc.finish()]);
-        let group = bind_group(device, vp_layout, &[Res::View(&maps.view)]);
-        (maps, group)
+        maps
     }
 
     pub(super) fn comp_layout(&self) -> &wgpu::BindGroupLayout {
@@ -228,21 +228,25 @@ impl Bakes {
         &self.vp_layout
     }
 
-    /// `@group(1)` for the viewport pass.
-    pub(super) fn viewport_group(&self) -> &wgpu::BindGroup {
-        &self.vp_group
+    /// `@group(2)` for the viewport pass: the baked maps and the color ID map.
+    pub(super) fn viewport_group(&self, device: &wgpu::Device, id_view: &wgpu::TextureView) -> wgpu::BindGroup {
+        bind_group(device, &self.vp_layout, &[Res::View(&self.maps.view), Res::View(id_view)])
     }
 
-    /// `@group(1)` for one layer's composite pass: the baked maps and the layer's
-    /// world-space generator parameters.
-    pub(super) fn composite_group(&self, device: &wgpu::Device, layer: &Layer) -> wgpu::BindGroup {
-        let u = GenUniform::new(&layer.world);
+    /// `@group(1)` for one layer's composite pass: the baked maps, the layer's world-space
+    /// and color selection parameters, and the color ID map.
+    pub(super) fn composite_group(&self, device: &wgpu::Device, layer: &Layer, id_view: &wgpu::TextureView) -> wgpu::BindGroup {
+        let u = GenUniform::new(&layer.world, &layer.color_select);
         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("bake_gen"),
             contents: bytemuck::bytes_of(&u),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        bind_group(device, &self.comp_layout, &[Res::View(&self.maps.view), Res::Buf(&buf)])
+        bind_group(
+            device,
+            &self.comp_layout,
+            &[Res::View(&self.maps.view), Res::Buf(&buf), Res::View(id_view)],
+        )
     }
 
     fn ensure_pipes(&mut self, device: &wgpu::Device) {
@@ -616,9 +620,7 @@ impl Engine {
         self.bakes.job = None;
         self.bakes.ao_valid = false;
         self.bakes.th_valid = false;
-        let (maps, group) = Bakes::create_maps(&self.device, &self.queue, self.res, &self.bakes.vp_layout);
-        self.bakes.maps = maps;
-        self.bakes.vp_group = group;
+        self.bakes.maps = Bakes::create_maps(&self.device, &self.queue, self.res);
     }
 }
 

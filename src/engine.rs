@@ -43,6 +43,7 @@ mod materials;
 pub use materials::ImageEntry;
 mod layers;
 pub use layers::THUMB_SIZE;
+pub mod idmask;
 mod viewport;
 pub use viewport::{BackgroundMode, EnvPreset, ToneMap, ViewportFx};
 
@@ -422,6 +423,8 @@ pub struct Engine {
     lx: layers::LayerState,
     /// Baked mesh maps (ambient occlusion, thickness) and the bake job; see `bake.rs`.
     bakes: bake::Bakes,
+    /// Color ID map: GPU texture, CPU copy and source (`engine/idmask.rs`).
+    ids: idmask::IdState,
     /// Environment lighting, shadows and SSAO for the viewport (`engine/viewport.rs`).
     fx: ViewportFx,
 }
@@ -658,6 +661,7 @@ impl Engine {
         let l_dab = layout(&device, &layouts.dab);
         let l_apply = layout(&device, &layouts.apply);
         let bakes = bake::Bakes::new(&device, &queue, res);
+        let ids = idmask::IdState::new(&device, res);
         let l_comp = layout2(&device, &layouts.composite, bakes.comp_layout());
         let l_dil = layout(&device, &layouts.dilate);
         let l_mip = layout(&device, &layouts.mip);
@@ -896,6 +900,7 @@ impl Engine {
             materials: Default::default(),
             lx,
             bakes,
+            ids,
             fx,
         };
         engine.prepare_blit_pipelines();
@@ -961,6 +966,7 @@ impl Engine {
         self.fx.mesh_changed();
         self.bake();
         self.bakes_invalidate();
+        self.ids_rebuild();
         self.revision += 1;
     }
 
@@ -1471,7 +1477,7 @@ impl Engine {
             Res::View(&self.bake0.view),
             Res::View(&self.bake1.view),
         ]);
-        let bake_bg = self.bakes.composite_group(&self.device, layer);
+        let bake_bg = self.bakes.composite_group(&self.device, layer, &self.ids.tex.view);
         let mut pass = begin_pass(enc, "composite", &[color_attachment(dst[0], None), color_attachment(dst[1], None)], None);
         pass.set_pipeline(&self.pipes.composite);
         pass.set_bind_group(0, &bg, &[]);
@@ -1665,6 +1671,7 @@ impl Engine {
         self.lx.free_buffers();
         self.bake();
         self.bakes_invalidate();
+        self.ids_rebuild();
         self.trim_history();
         self.revision += 1;
     }

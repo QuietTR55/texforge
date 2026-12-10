@@ -767,6 +767,7 @@ impl Engine {
                 pass.draw(0..3, 0..1);
             }
         }
+        let vp_bg = self.bakes.viewport_group(&self.device, &self.ids.tex.view);
         {
             let mut pass = begin_pass(
                 &mut enc,
@@ -776,7 +777,7 @@ impl Engine {
             );
             pass.set_bind_group(0, cam_bg, &[]);
             pass.set_bind_group(1, &fx_bg, &[]);
-            pass.set_bind_group(2, self.bakes.viewport_group(), &[]);
+            pass.set_bind_group(2, &vp_bg, &[]);
             pass.set_pipeline(&self.pipes.vp_background);
             pass.draw(0..3, 0..1);
             if settings.ground {
