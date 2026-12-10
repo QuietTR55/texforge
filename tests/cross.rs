@@ -181,3 +181,41 @@ fn locked_layers_refuse_polygon_fill_and_uv_strokes() {
     engine.sync_locks(&doc);
     assert!(engine.fill_faces(id, PaintTarget::Content, &all, &brush, false), "fill once unlocked");
 }
+
+/// An adjustment layer's generator shapes it exactly like a fill layer's: blackening white
+/// through a noise generator must match a black fill through the same generator (the
+/// generator used to be applied twice to adjustments, squaring it).
+#[test]
+fn adjustment_generator_matches_a_fill_generator() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut engine = Engine::new(device, queue, corner_mesh(), 128);
+    let generator = GeneratorParams { mode: MaskGenerator::Noise, level: 0.5, contrast: 0.3, noise_scale: 4.0, noise_amount: 1.0, invert: false };
+    let mut doc = Document::default();
+    let mut base = doc.new_layer(LayerKind::Fill);
+    base.fill = Material { color: [1.0, 1.0, 1.0], enabled: [true, false, false, false], ..Material::default() };
+    engine.add_layer(&base);
+    doc.layers.push(base);
+    let mut adj = doc.new_layer(LayerKind::Adjustment);
+    adj.adjust.brightness = 0.0;
+    adj.generator = generator;
+    engine.add_layer(&adj);
+    doc.layers.push(adj.clone());
+    engine.composite(&doc);
+    let uvs: Vec<[f32; 2]> = (0..16).map(|i| [0.06 + 0.025 * i as f32, 0.2 + 0.04 * i as f32]).collect();
+    let with_adj: Vec<f32> = uvs.iter().map(|&uv| engine.sample_material(uv).0[0]).collect();
+
+    doc.layers.retain(|l| l.id != adj.id);
+    let mut black = doc.new_layer(LayerKind::Fill);
+    black.fill = Material { color: [0.0, 0.0, 0.0], enabled: [true, false, false, false], ..Material::default() };
+    black.generator = generator;
+    engine.add_layer(&black);
+    doc.layers.push(black);
+    engine.composite(&doc);
+    let with_fill: Vec<f32> = uvs.iter().map(|&uv| engine.sample_material(uv).0[0]).collect();
+    let spread = with_fill.iter().cloned().fold(f32::MIN, f32::max) - with_fill.iter().cloned().fold(f32::MAX, f32::min);
+    eprintln!("adjustment {with_adj:.3?}\nfill       {with_fill:.3?}");
+    assert!(spread > 0.1, "the noise generator should vary across the samples");
+    for (a, f) in with_adj.iter().zip(&with_fill) {
+        assert!((a - f).abs() < 0.02, "adjustment {a:.3} vs fill {f:.3}");
+    }
+}

@@ -409,7 +409,6 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> CompOut {
     var o: CompOut;
     if (lu.params.x > 1.5) {
         // Adjustment: change what's below, as far as the mask (and generator) reach.
-        mask = mask * generator(p);
         let tgt = u32(lu.levels.w + 0.5);
         var adj = adjust_color(c0.rgb);
         if (tgt == 0u) {
