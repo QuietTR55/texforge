@@ -1,0 +1,370 @@
+//! Layer-stack features of the engine: folders, filter layers, merge down, flatten, layer
+//! locks and thumbnails. Everything is a render pass over the composite bind group layout,
+//! with the passes in `shaders/layers.wgsl` (compiled together with `composite.wgsl`).
+
+use super::*;
+
+/// Edge length of a layer thumbnail. Matches `THUMB` in `layers.wgsl`.
+pub const THUMB_SIZE: u32 = 48;
+
+struct LayerPipes {
+    group_begin: wgpu::RenderPipeline,
+    group_end: wgpu::RenderPipeline,
+    blur_h: wgpu::RenderPipeline,
+    blur_v: wgpu::RenderPipeline,
+    merge_ab: wgpu::RenderPipeline,
+    merge_h: wgpu::RenderPipeline,
+    flatten: wgpu::RenderPipeline,
+    thumb_color: wgpu::RenderPipeline,
+    thumb_mask: wgpu::RenderPipeline,
+}
+
+struct Thumb {
+    color: Tex,
+    mask: Tex,
+}
+
+/// State owned by this module (one field on `Engine`).
+pub(super) struct LayerState {
+    pipes: LayerPipes,
+    /// Scratch pairs for the members of a folder, allocated the first time one is needed.
+    group: Option<[[Tex; 2]; 2]>,
+    /// Intermediate of the separable blur, allocated with the first filter layer.
+    scratch: Option<[Tex; 2]>,
+    locked: HashSet<LayerId>,
+    thumbs: HashMap<LayerId, Thumb>,
+    /// Content changed since the thumbnails were drawn.
+    thumbs_stale: bool,
+}
+
+impl LayerState {
+    pub(super) fn new(device: &wgpu::Device, comp_layout: &wgpu::BindGroupLayout) -> LayerState {
+        let src = format!("{}\n{}", include_str!("../shaders/composite.wgsl"), include_str!("../shaders/layers.wgsl"));
+        let module = shader(device, "layers", &src);
+        let l = layout(device, comp_layout);
+        let pipe = |label: &str, fs: &str, targets: &[Option<wgpu::ColorTargetState>]| {
+            make_pipeline(device, PipeDesc { label, layout: &l, module: &module, vs: "vs_fullscreen", fs, mesh: false, targets, depth: None })
+        };
+        let mat2 = [target(FMT_MAT), target(FMT_MAT)];
+        let pipes = LayerPipes {
+            group_begin: pipe("group_begin", "fs_group_begin", &mat2),
+            group_end: pipe("group_end", "fs_group_end", &mat2),
+            blur_h: pipe("blur_h", "fs_blur_h", &mat2),
+            blur_v: pipe("blur_v", "fs_blur_v", &mat2),
+            merge_ab: pipe("merge_ab", "fs_merge_ab", &[target(FMT_A), target(FMT_B)]),
+            merge_h: pipe("merge_h", "fs_merge_h", &[target(FMT_H)]),
+            flatten: pipe("flatten", "fs_flatten", &[target(FMT_A), target(FMT_B), target(FMT_H)]),
+            thumb_color: pipe("thumb_color", "fs_thumb_color", &[target(FMT_A)]),
+            thumb_mask: pipe("thumb_mask", "fs_thumb_mask", &[target(FMT_A)]),
+        };
+        LayerState { pipes, group: None, scratch: None, locked: HashSet::new(), thumbs: HashMap::new(), thumbs_stale: true }
+    }
+
+    /// Remembers which layers are locked (`Engine` consults this when a stroke or mask
+    /// operation starts).
+    pub(super) fn sync_locks(&mut self, layers: &[Layer]) {
+        self.locked = layers.iter().filter(|l| l.locked).map(|l| l.id).collect();
+    }
+}
+
+/// What a layer's pass reads, in the order of the composite bind group layout.
+struct Inputs<'a> {
+    prev: [&'a wgpu::TextureView; 2],
+    a: &'a wgpu::TextureView,
+    b: &'a wgpu::TextureView,
+    h: &'a wgpu::TextureView,
+    mask: &'a wgpu::TextureView,
+}
+
+impl Engine {
+    // ----------------------------------------------------------------------------------------
+    // Locks
+
+    pub fn is_locked(&self, id: LayerId) -> bool {
+        self.lx.locked.contains(&id)
+    }
+
+    /// Brings the engine's idea of which layers are locked up to date with `doc`. Painting
+    /// and mask operations on locked layers are refused. The editor calls this before it
+    /// starts a stroke; `composite`, `record_layers` and undo/redo keep it current too.
+    pub fn sync_locks(&mut self, doc: &Document) {
+        self.lx.sync_locks(&doc.layers);
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Compositing of folders and filter layers
+
+    /// Allocates the scratch textures the layers in `doc` need. Call before `composite_item`.
+    pub(super) fn prepare_layer_buffers(&mut self, doc: &Document) {
+        self.lx.thumbs_stale = true;
+        self.lx.sync_locks(&doc.layers);
+        let res = self.res;
+        let d = &self.device;
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let has = |kind: LayerKind| doc.layers.iter().any(|l| l.kind == kind);
+        if has(LayerKind::Folder) && self.lx.group.as_ref().is_none_or(|g| g[0][0].width != res) {
+            let t = |label: &str| create_tex(d, label, res, res, FMT_MAT, usage);
+            self.lx.group = Some([[t("group_a0"), t("group_a1")], [t("group_b0"), t("group_b1")]]);
+        }
+        if has(LayerKind::Filter) && self.lx.scratch.as_ref().is_none_or(|s| s[0].width != res) {
+            self.lx.scratch = Some([create_tex(d, "blur_0", res, res, FMT_MAT, usage), create_tex(d, "blur_1", res, res, FMT_MAT, usage)]);
+        }
+    }
+
+    fn inputs_bind_group(&self, uniform: &wgpu::Buffer, i: &Inputs) -> wgpu::BindGroup {
+        bind_group(&self.device, &self.layouts.composite, &[
+            Res::Buf(uniform),
+            Res::View(i.prev[0]),
+            Res::View(i.prev[1]),
+            Res::View(i.a),
+            Res::View(i.b),
+            Res::View(i.h),
+            Res::View(i.mask),
+            Res::View(&self.bake0.view),
+            Res::View(&self.bake1.view),
+        ])
+    }
+
+    fn full_pass(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        label: &str,
+        pipe: &wgpu::RenderPipeline,
+        bg: &wgpu::BindGroup,
+        dst: &[&wgpu::TextureView],
+    ) {
+        let colors: Vec<_> = dst.iter().map(|v| color_attachment(v, None)).collect();
+        let mut pass = begin_pass(enc, label, &colors, None);
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// The uniform for `layer` with the per-resolution values filled in.
+    fn layer_uniform_for(&self, layer: &Layer) -> LayerUniform {
+        let mut lu = layer_uniform(layer);
+        if layer.kind == LayerKind::Filter {
+            let f = &layer.filter;
+            lu.adj = [(f.kind == crate::document::FilterKind::Sharpen) as u32 as f32, f.radius * self.res as f32 / 1024.0, f.strength, 0.0];
+        }
+        lu
+    }
+
+    /// Composites one top-level layer (or folder) from `accum[cur]` into the other pair and
+    /// returns the index of the pair that now holds the result.
+    pub(super) fn composite_item(&self, enc: &mut wgpu::CommandEncoder, doc: &Document, layer: &Layer, cur: usize) -> usize {
+        let Some(gpu) = self.layers.get(&layer.id) else { return cur };
+        let nxt = 1 - cur;
+        let (src, dst) = ([&self.accum[cur][0].view, &self.accum[cur][1].view], [&self.accum[nxt][0].view, &self.accum[nxt][1].view]);
+        match layer.kind {
+            LayerKind::Folder => {
+                let Some(group) = &self.lx.group else { return cur };
+                let members: Vec<&Layer> = doc
+                    .layers
+                    .iter()
+                    .filter(|l| l.visible && l.opacity > 0.0 && l.kind != LayerKind::Folder && doc.folder_of(l) == Some(layer.id))
+                    .collect();
+                if members.is_empty() {
+                    return cur;
+                }
+                self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&self.layer_uniform_for(layer)));
+                let (a, b) = (&self.dummy[0].view, &self.dummy[1].view);
+                let none = Inputs { prev: src, a, b, h: a, mask: &gpu.mask.view };
+                let bg = self.inputs_bind_group(&gpu.uniform, &none);
+                self.full_pass(enc, "group_begin", &self.lx.pipes.group_begin, &bg, &[&group[0][0].view, &group[0][1].view]);
+                let mut g = 0usize;
+                for m in members {
+                    let Some(mgpu) = self.layers.get(&m.id) else { continue };
+                    let gs = [&group[g][0].view, &group[g][1].view];
+                    let gd = [&group[1 - g][0].view, &group[1 - g][1].view];
+                    if m.kind == LayerKind::Filter {
+                        self.filter_pass(enc, m, mgpu, gs, gd);
+                    } else {
+                        self.composite_layer(enc, m, mgpu, gs, gd);
+                    }
+                    g = 1 - g;
+                }
+                let end = Inputs { prev: src, a: &group[g][0].view, b: &group[g][1].view, h: a, mask: &gpu.mask.view };
+                let bg = self.inputs_bind_group(&gpu.uniform, &end);
+                self.full_pass(enc, "group_end", &self.lx.pipes.group_end, &bg, &dst);
+                nxt
+            }
+            LayerKind::Filter => {
+                self.filter_pass(enc, layer, gpu, src, dst);
+                nxt
+            }
+            _ => {
+                self.composite_layer(enc, layer, gpu, src, dst);
+                nxt
+            }
+        }
+    }
+
+    /// Blur / sharpen of `src` into `dst`.
+    fn filter_pass(&self, enc: &mut wgpu::CommandEncoder, layer: &Layer, gpu: &LayerGpu, src: [&wgpu::TextureView; 2], dst: [&wgpu::TextureView; 2]) {
+        let Some(scratch) = &self.lx.scratch else { return };
+        self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&self.layer_uniform_for(layer)));
+        let h = Inputs { prev: src, a: src[0], b: src[1], h: src[0], mask: &gpu.mask.view };
+        let bg = self.inputs_bind_group(&gpu.uniform, &h);
+        self.full_pass(enc, "blur_h", &self.lx.pipes.blur_h, &bg, &[&scratch[0].view, &scratch[1].view]);
+        let v = Inputs { prev: src, a: &scratch[0].view, b: &scratch[1].view, h: src[0], mask: &gpu.mask.view };
+        let bg = self.inputs_bind_group(&gpu.uniform, &v);
+        self.full_pass(enc, "blur_v", &self.lx.pipes.blur_v, &bg, &dst);
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Thumbnails
+
+    /// Redraws the layer thumbnails if the content changed since they were last drawn. Cheap
+    /// enough to call every frame: it does nothing while nothing changed or a stroke is under
+    /// way (they catch up when it ends).
+    pub fn update_thumbnails(&mut self, doc: &Document) {
+        if !self.lx.thumbs_stale || self.stroke.is_some() {
+            return;
+        }
+        for l in &doc.layers {
+            if self.layers.contains_key(&l.id) && !self.lx.thumbs.contains_key(&l.id) {
+                let t = |label: &str| create_tex(&self.device, label, THUMB_SIZE, THUMB_SIZE, FMT_A, LAYER_USAGE);
+                self.lx.thumbs.insert(l.id, Thumb { color: t("thumb_color"), mask: t("thumb_mask") });
+            }
+        }
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for l in &doc.layers {
+            let (Some(gpu), Some(th)) = (self.layers.get(&l.id), self.lx.thumbs.get(&l.id)) else { continue };
+            self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&self.layer_uniform_for(l)));
+            let d = &self.dummy[0].view;
+            let [a, b, h] = self.content_views(l.id, gpu);
+            let inp = Inputs { prev: [d, d], a, b, h, mask: &gpu.mask.view };
+            let bg = self.inputs_bind_group(&gpu.uniform, &inp);
+            if matches!(l.kind, LayerKind::Paint | LayerKind::Fill) {
+                self.full_pass(&mut enc, "thumb_color", &self.lx.pipes.thumb_color, &bg, &[&th.color.view]);
+            }
+            self.full_pass(&mut enc, "thumb_mask", &self.lx.pipes.thumb_mask, &bg, &[&th.mask.view]);
+        }
+        self.queue.submit([enc.finish()]);
+        self.lx.thumbs_stale = false;
+    }
+
+    /// The color and mask thumbnails of a layer (`THUMB_SIZE` square, Rgba8), once
+    /// `update_thumbnails` has drawn them. The textures stay the same for as long as the
+    /// layer id is used, so a UI can register them once. Only paint and fill layers have a
+    /// meaningful color thumbnail.
+    pub fn layer_thumbnail(&self, id: LayerId) -> Option<(&wgpu::TextureView, &wgpu::TextureView)> {
+        self.lx.thumbs.get(&id).map(|t| (&t.color.view, &t.mask.view))
+    }
+
+    /// The thumbnails of a layer as raw Rgba8 (color, mask), `THUMB_SIZE` square.
+    pub fn read_thumbnail(&self, id: LayerId) -> Option<(Vec<u8>, Vec<u8>)> {
+        let t = self.lx.thumbs.get(&id)?;
+        Some((self.read_texture(&t.color), self.read_texture(&t.mask)))
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Merge down and flatten
+
+    /// The layer that `merge_down(id)` would merge into: the next layer below `id` in the
+    /// same folder (or the top level).
+    fn merge_target(doc: &Document, id: LayerId) -> Option<usize> {
+        let idx = doc.index_of(id)?;
+        let s = &doc.layers[idx];
+        let container = doc.folder_of(s);
+        (0..idx).rev().find(|&j| doc.folder_of(&doc.layers[j]) == container)
+    }
+
+    /// Whether `merge_down` can merge layer `id` into the one below. The upper layer must be
+    /// a paint, fill or adjustment layer, the lower one a paint layer, and neither locked.
+    pub fn can_merge_down(doc: &Document, id: LayerId) -> bool {
+        let Some(idx) = doc.index_of(id) else { return false };
+        let Some(j) = Self::merge_target(doc, id) else { return false };
+        let (s, b) = (&doc.layers[idx], &doc.layers[j]);
+        matches!(s.kind, LayerKind::Paint | LayerKind::Fill | LayerKind::Adjustment)
+            && b.kind == LayerKind::Paint
+            && !s.locked
+            && !b.locked
+    }
+
+    /// Merges layer `id` into the layer below it (see `can_merge_down`) as one undo step.
+    /// The result is a new paint layer in the lower layer's place, with the lower layer's
+    /// name, blend mode and folder; the upper layer's blend mode, opacity and mask, and the
+    /// lower layer's opacity and mask, are baked into its pixels. Invisible layers
+    /// contribute nothing. Returns the new layer's id (now selected).
+    pub fn merge_down(&mut self, doc: &mut Document, id: LayerId) -> Option<LayerId> {
+        if !Self::can_merge_down(doc, id) {
+            return None;
+        }
+        let si = doc.index_of(id)?;
+        let bi = Self::merge_target(doc, id)?;
+        let (s, b) = (doc.layers[si].clone(), doc.layers[bi].clone());
+        let before = doc.layers.clone();
+        let selected = doc.selected;
+
+        let mut merged = doc.new_layer(LayerKind::Paint);
+        merged.name = b.name.clone();
+        merged.blend = b.blend;
+        merged.height_add = b.height_add;
+        merged.parent = b.parent;
+        merged.visible = b.visible || s.visible;
+        self.add_layer(&merged);
+        {
+            let (sg, bg_, ng) = (self.layers.get(&s.id)?, self.layers.get(&b.id)?, self.layers.get(&merged.id)?);
+            let mut su = s.clone();
+            su.opacity = if s.visible { s.opacity } else { 0.0 };
+            let mut lu = self.layer_uniform_for(&su);
+            lu.adj2[2] = if b.visible { b.opacity } else { 0.0 };
+            self.queue.write_buffer(&ng.uniform, 0, bytemuck::bytes_of(&lu));
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            // An image / procedural fill merges its resolved textures (`engine/materials.rs`).
+            let [sa, sb, sh] = self.content_views(s.id, sg);
+            let ab = Inputs { prev: [&bg_.a.view, &bg_.b.view], a: sa, b: sb, h: &bg_.mask.view, mask: &sg.mask.view };
+            let bind = self.inputs_bind_group(&ng.uniform, &ab);
+            self.full_pass(&mut enc, "merge_ab", &self.lx.pipes.merge_ab, &bind, &[&ng.a.view, &ng.b.view]);
+            let h = Inputs { prev: [&bg_.h.view, &bg_.h.view], a: sh, b: sh, h: &bg_.mask.view, mask: &sg.mask.view };
+            let bind = self.inputs_bind_group(&ng.uniform, &h);
+            self.full_pass(&mut enc, "merge_h", &self.lx.pipes.merge_h, &bind, &[&ng.h.view]);
+            self.queue.submit([enc.finish()]);
+        }
+        let new_id = merged.id;
+        doc.layers.remove(si);
+        doc.layers[bi] = merged;
+        doc.selected = Some(new_id);
+        // The two source layers' GPU data moves into the undo step.
+        self.record_layers(doc, before, selected);
+        Some(new_id)
+    }
+
+    /// Whether the stack can be flattened (two or more layers, none locked).
+    pub fn can_flatten(doc: &Document) -> bool {
+        doc.layers.len() >= 2 && doc.layers.iter().all(|l| !l.locked)
+    }
+
+    /// Replaces the whole stack with one opaque paint layer holding what the composite
+    /// shows (visibility, opacity, blend modes, masks, folders, adjustments and filters
+    /// included), as one undo step. Returns the new layer's id.
+    pub fn flatten(&mut self, doc: &mut Document) -> Option<LayerId> {
+        if !Self::can_flatten(doc) {
+            return None;
+        }
+        self.composite(doc);
+        let before = doc.layers.clone();
+        let selected = doc.selected;
+        let mut flat = doc.new_layer(LayerKind::Paint);
+        flat.name = "Flattened".into();
+        self.add_layer(&flat);
+        {
+            let ng = self.layers.get(&flat.id)?;
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            let inp = Inputs { prev: [&self.mat0.view, &self.mat1.view], a: &ng.a.view, b: &ng.b.view, h: &ng.h.view, mask: &ng.mask.view };
+            // The read-only slots must not alias the render targets, so bind placeholders.
+            let d = &self.dummy;
+            let inp = Inputs { a: &d[0].view, b: &d[1].view, h: &d[2].view, ..inp };
+            let bind = self.inputs_bind_group(&ng.uniform, &inp);
+            self.full_pass(&mut enc, "flatten", &self.lx.pipes.flatten, &bind, &[&ng.a.view, &ng.b.view, &ng.h.view]);
+            self.queue.submit([enc.finish()]);
+        }
+        let new_id = flat.id;
+        doc.layers = vec![flat];
+        doc.selected = Some(new_id);
+        self.record_layers(doc, before, selected);
+        Some(new_id)
+    }
+}

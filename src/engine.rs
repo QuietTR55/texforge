@@ -40,6 +40,8 @@ mod uvview;
 pub use uvview::{UvMode, UvView, UvViewOptions};
 mod materials;
 pub use materials::ImageEntry;
+mod layers;
+pub use layers::THUMB_SIZE;
 
 // --------------------------------------------------------------------------------------------
 // Uniforms
@@ -349,6 +351,8 @@ pub struct Engine {
     uv: uvview::UvState,
     /// Image registry and resolved image / procedural fills (see `materials.rs`).
     materials: materials::MaterialState,
+    /// Folders, filters, locks, thumbnails (`engine/layers.rs`).
+    lx: layers::LayerState,
 }
 
 // --------------------------------------------------------------------------------------------
@@ -760,6 +764,7 @@ impl Engine {
         let mat_mips = [mip_views(&rt.4), mip_views(&rt.5)];
 
         let uv = uvview::UvState::new(&device);
+        let lx = layers::LayerState::new(&device, &layouts.composite);
         let mut engine = Engine {
             device,
             queue,
@@ -801,6 +806,7 @@ impl Engine {
             ext: Default::default(),
             uv,
             materials: Default::default(),
+            lx,
         };
         engine.prepare_blit_pipelines();
         engine.bake();
@@ -924,7 +930,7 @@ impl Engine {
                 create_tex(d, "layer_b", w, w, FMT_B, LAYER_USAGE),
                 create_tex(d, "layer_h", w, w, FMT_H, LAYER_USAGE),
             ),
-            LayerKind::Fill | LayerKind::Adjustment => (
+            LayerKind::Fill | LayerKind::Adjustment | LayerKind::Filter | LayerKind::Folder => (
                 create_tex(d, "fill_a", 1, 1, FMT_A, LAYER_USAGE),
                 create_tex(d, "fill_b", 1, 1, FMT_B, LAYER_USAGE),
                 create_tex(d, "fill_h", 1, 1, FMT_H, LAYER_USAGE),
@@ -980,6 +986,7 @@ impl Engine {
                 }
             }
         }
+        self.lx.sync_locks(layers);
         self.composite_dirty = true;
     }
 
@@ -1055,7 +1062,7 @@ impl Engine {
 
     /// Fills or inverts a layer mask (undoable). `value`: Some(v) fills, None inverts.
     pub fn mask_op(&mut self, id: LayerId, value: Option<f32>) {
-        let Some(layer) = self.layers.get(&id) else { return };
+        let Some(layer) = self.layers.get(&id).filter(|_| !self.is_locked(id)) else { return };
         let mut enc = self.device.create_command_encoder(&Default::default());
         let snap = self.snapshot_textures(&mut enc, layer, PaintTarget::Mask);
         self.queue.submit([enc.finish()]);
@@ -1079,7 +1086,7 @@ impl Engine {
     }
 
     pub fn begin_stroke(&mut self, id: LayerId, target: PaintTarget) -> bool {
-        let Some(layer) = self.layers.get(&id) else { return false };
+        let Some(layer) = self.layers.get(&id).filter(|_| !self.is_locked(id)) else { return false };
         if self.paint_view.is_none() && !self.uv.stroke_uv {
             return false;
         }
@@ -1299,6 +1306,7 @@ impl Engine {
 
     pub fn composite(&mut self, doc: &Document) {
         self.resolve_fills(doc);
+        self.prepare_layer_buffers(doc);
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let _p = begin_pass(
@@ -1312,35 +1320,9 @@ impl Engine {
             );
         }
         let mut cur = 0usize;
-        for layer in doc.layers.iter().filter(|l| l.visible && l.opacity > 0.0) {
-            let Some(gpu) = self.layers.get(&layer.id) else { continue };
-            let [view_a, view_b, view_h] = self.content_views(layer.id, gpu);
-            let lu = layer_uniform(layer);
-            self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&lu));
-            let bg = bind_group(&self.device, &self.layouts.composite, &[
-                Res::Buf(&gpu.uniform),
-                Res::View(&self.accum[cur][0].view),
-                Res::View(&self.accum[cur][1].view),
-                Res::View(view_a),
-                Res::View(view_b),
-                Res::View(view_h),
-                Res::View(&gpu.mask.view),
-                Res::View(&self.bake0.view),
-                Res::View(&self.bake1.view),
-            ]);
-            let nxt = 1 - cur;
-            {
-                let mut pass = begin_pass(
-                    &mut enc,
-                    "composite",
-                    &[color_attachment(&self.accum[nxt][0].view, None), color_attachment(&self.accum[nxt][1].view, None)],
-                    None,
-                );
-                pass.set_pipeline(&self.pipes.composite);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.draw(0..3, 0..1);
-            }
-            cur = nxt;
+        // Members of a folder are composited by the folder (`composite_item`).
+        for layer in doc.layers.iter().filter(|l| l.visible && l.opacity > 0.0 && doc.folder_of(l).is_none()) {
+            cur = self.composite_item(&mut enc, doc, layer, cur);
         }
         let bg = bind_group(&self.device, &self.layouts.dilate, &[
             Res::View(&self.accum[cur][0].view),
@@ -1369,6 +1351,30 @@ impl Engine {
         }
         self.queue.submit([enc.finish()]);
         self.composite_dirty = false;
+    }
+
+    /// One layer's compositing pass: blends it onto `src` (the material accumulated so far)
+    /// and writes the result to `dst`.
+    fn composite_layer(&self, enc: &mut wgpu::CommandEncoder, layer: &Layer, gpu: &LayerGpu, src: [&wgpu::TextureView; 2], dst: [&wgpu::TextureView; 2]) {
+        let lu = layer_uniform(layer);
+        self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&lu));
+        // Image / procedural fills read their resolved textures (`engine/materials.rs`).
+        let [view_a, view_b, view_h] = self.content_views(layer.id, gpu);
+        let bg = bind_group(&self.device, &self.layouts.composite, &[
+            Res::Buf(&gpu.uniform),
+            Res::View(src[0]),
+            Res::View(src[1]),
+            Res::View(view_a),
+            Res::View(view_b),
+            Res::View(view_h),
+            Res::View(&gpu.mask.view),
+            Res::View(&self.bake0.view),
+            Res::View(&self.bake1.view),
+        ]);
+        let mut pass = begin_pass(enc, "composite", &[color_attachment(dst[0], None), color_attachment(dst[1], None)], None);
+        pass.set_pipeline(&self.pipes.composite);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     // ----------------------------------------------------------------------------------------
@@ -1720,6 +1726,8 @@ fn layer_uniform(layer: &Layer) -> LayerUniform {
                 LayerKind::Paint => 0.0,
                 LayerKind::Fill => 1.0,
                 LayerKind::Adjustment => 2.0,
+                LayerKind::Filter => 3.0,
+                LayerKind::Folder => 4.0,
             },
             layer.blend.index() as f32,
             layer.opacity,
