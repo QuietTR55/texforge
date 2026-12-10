@@ -961,6 +961,10 @@ impl TexForgeApp {
                     self.show_export = true;
                     ui.close();
                 }
+                if ui.button("Export model as glTF…").clicked() {
+                    self.export_gltf();
+                    ui.close();
+                }
             });
             ui.menu_button("Edit", |ui| {
                 let (u, r) = self.engine.undo_len();

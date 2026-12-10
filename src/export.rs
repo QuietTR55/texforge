@@ -365,14 +365,9 @@ pub fn export_textures(engine: &Engine, dir: &Path, name: &str, s: &ExportSettin
 
 /// Like `export_textures` with an explicit template (the template's own normal convention is
 /// used; format, size, padding and normal strength come from `s`).
-pub fn export_template(engine: &Engine, dir: &Path, name: &str, t: &ExportTemplate, s: &ExportSettings) -> Result<Vec<PathBuf>> {
-    std::fs::create_dir_all(dir)?;
-    if t.files.is_empty() {
-        bail!("the export template '{}' has no files", t.name);
-    }
+/// The composited, padded material of `engine` as the template `t` reads it.
+fn material_for(engine: &Engine, t: &ExportTemplate, s: &ExportSettings) -> Material {
     let n = engine.res as usize;
-    let nu = n as u32;
-    let out_size = s.size.unwrap_or(nu);
     let (m0, m1) = engine.read_material_padded(s.padding);
     let hp = engine.read_baked_normal();
     let mut mat = Material::new(n, m0, m1, t.directx_normal, s.normal_strength, t.uses_normal(), hp.as_deref());
@@ -383,6 +378,38 @@ pub fn export_template(engine: &Engine, dir: &Path, name: &str, t: &ExportTempla
             mat.ao = Some(ao);
         }
     }
+    mat
+}
+
+/// Packs the files of `t` into 8-bit PNG bytes in memory, in template order (the glTF path).
+/// Same pixels as `export_template` writes with the PNG format at 8 bits; the size comes from
+/// `s.size`. Composite the engine first.
+pub fn template_png_bytes(engine: &Engine, t: &ExportTemplate, s: &ExportSettings) -> Result<Vec<Vec<u8>>> {
+    if t.files.is_empty() {
+        bail!("the export template '{}' has no files", t.name);
+    }
+    let nu = engine.res;
+    let out_size = s.size.unwrap_or(nu);
+    let mat = material_for(engine, t, s);
+    let mut out = Vec::new();
+    for f in &t.files {
+        let img = pack(&mat, f, Bits::U8);
+        let img = if out_size != nu { img.resize_exact(out_size, out_size, image::imageops::FilterType::Lanczos3) } else { img };
+        let mut bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).context("encoding PNG")?;
+        out.push(bytes);
+    }
+    Ok(out)
+}
+
+pub fn export_template(engine: &Engine, dir: &Path, name: &str, t: &ExportTemplate, s: &ExportSettings) -> Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(dir)?;
+    if t.files.is_empty() {
+        bail!("the export template '{}' has no files", t.name);
+    }
+    let nu = engine.res;
+    let out_size = s.size.unwrap_or(nu);
+    let mat = material_for(engine, t, s);
     let mesh = engine.mesh.name.replace(' ', "_");
 
     let mut out = Vec::new();

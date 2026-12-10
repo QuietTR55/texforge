@@ -1,6 +1,7 @@
 //! Export window (maps list or custom templates), the export action and mesh reload.
 
 use super::*;
+use texforge::gltf_export::{self, GltfOptions};
 use texforge::export::{export_textures, BitDepth, Channel, ChannelSource, ExportTemplate, FileFormat, Layout, MapKind, OutputFile, Padding};
 use texforge::export_template::{
     delete_template_from, load_template_file, load_user_templates, save_last_settings, save_template_to, user_template_dir,
@@ -74,6 +75,26 @@ impl TexForgeApp {
                 save_last_settings(&self.export);
             }
             Err(e) => self.status = format!("Export failed: {e:#}"),
+        }
+    }
+
+    /// File menu: asks for a .glb (or .gltf) and writes the mesh with the glTF textures.
+    pub(super) fn export_gltf(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export model as glTF…")
+            .set_file_name(format!("{}.glb", self.engine.mesh.name.replace(' ', "_")))
+            .add_filter("glTF binary", &["glb"])
+            .add_filter("glTF", &["gltf"])
+            .save_file()
+        else {
+            return;
+        };
+        if self.engine.composite_dirty {
+            self.engine.composite(&self.doc);
+        }
+        match gltf_export::export_model(&self.engine, &GltfOptions::default(), &self.export, &path) {
+            Ok(files) => self.status = format!("Exported the model with {} file(s) to {}", files.len(), path.display()),
+            Err(e) => self.status = format!("glTF export failed: {e:#}"),
         }
     }
 

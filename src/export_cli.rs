@@ -9,12 +9,14 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
-Usage: texforge-export <project.tfproj> <out-dir> [options]
+Usage: texforge-export <project.tfproj> [out-dir] [options]
 
 Exports the textures of a TexForge project. Without options the export settings saved in the
-project are used (or the defaults).
+project are used (or the defaults). The out-dir may be left out when only --gltf is given.
 
 Options:
+  --gltf <file.glb|file.gltf>  also write the mesh with the glTF textures (.gltf writes a .bin
+                               and PNG files beside it; anything else a single .glb)
   --template <name|file.json>  built-in or user template (see --list-templates)
   --format png|tga|exr         file format
   --depth auto|8|16|32         bit depth of every file (32 = float, EXR only)
@@ -38,6 +40,7 @@ pub struct Args {
     pub directx: Option<bool>,
     pub strength: Option<f32>,
     pub list_templates: bool,
+    pub gltf: Option<PathBuf>,
 }
 
 pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<Args> {
@@ -48,6 +51,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<Args> {
         let mut value = |name: &str| it.next().map(str::to_string).with_context(|| format!("{name} needs a value"));
         match arg {
             "--list-templates" => a.list_templates = true,
+            "--gltf" => a.gltf = Some(value(arg)?.into()),
             "--template" => a.template = Some(value(arg)?),
             "--format" => {
                 a.format = Some(match value(arg)?.to_lowercase().as_str() {
@@ -88,6 +92,10 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<Args> {
         }
     }
     if a.list_templates {
+        return Ok(a);
+    }
+    if a.gltf.is_some() && positional.len() == 1 {
+        a.project = positional.remove(0).into();
         return Ok(a);
     }
     let [project, out] = <[String; 2]>::try_from(positional).map_err(|p| {
@@ -162,5 +170,12 @@ pub fn run<S: AsRef<str>>(args: &[S], user_templates: Option<&Path>) -> Result<V
         .file_name()
         .map(|n| n.to_string_lossy().trim_end_matches(".tfproj").to_string())
         .unwrap_or_else(|| "project".into());
-    export_template(&engine, &a.out, &name, &t, &s)
+    let mut files = Vec::new();
+    if let Some(g) = &a.gltf {
+        files.extend(crate::gltf_export::export_model(&engine, &crate::gltf_export::GltfOptions::default(), &s, g)?);
+    }
+    if !a.out.as_os_str().is_empty() {
+        files.extend(export_template(&engine, &a.out, &name, &t, &s)?);
+    }
+    Ok(files)
 }
