@@ -3,15 +3,18 @@
 //!
 //!     cargo run --release --bin texforge-headless [out_dir]
 
-use anyhow::Result;
-use std::path::PathBuf;
+use anyhow::{ensure, Result};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use texforge::camera::OrbitCamera;
 use texforge::document::*;
-use texforge::engine::{Dab, Engine, ViewSettings};
-use texforge::export::{export_textures, ExportSettings};
+use texforge::engine::bake::BakeSettings;
+use texforge::engine::{Dab, Engine, UvView, UvViewOptions, ViewSettings};
+use texforge::export::{export_template, export_textures, ExportSettings, FileFormat, Preset};
 use texforge::mesh::Mesh;
+use texforge::mesh_topology::FillMode;
 use texforge::project::{load_project, save_project, MeshSource};
+use texforge::smart_material::builtin;
 
 const W: u32 = 960;
 const H: u32 = 720;
@@ -43,6 +46,271 @@ fn paint(engine: &mut Engine, layer: LayerId, target: PaintTarget, dabs: &[Dab],
         engine.stroke_dabs(chunk, brush, tool);
     }
     engine.end_stroke();
+}
+
+fn step(n: u32, title: &str) {
+    println!("step {n}: {title}");
+}
+
+/// Adds a layer to the engine and the document (the engine first: it reads the clone).
+fn push_layer(engine: &mut Engine, doc: &mut Document, layer: Layer) -> LayerId {
+    let id = layer.id;
+    engine.add_layer(&layer);
+    doc.layers.push(layer);
+    id
+}
+
+/// A torus: concave, so the AO bake has real occlusion to show (a cube is all open sky).
+fn torus(segs: u32, tube: u32) -> Mesh {
+    let (big, small) = (0.45f32, 0.35f32);
+    let mut vertices = Vec::new();
+    for i in 0..=segs {
+        let u = i as f32 / segs as f32 * std::f32::consts::TAU;
+        for j in 0..=tube {
+            let v = j as f32 / tube as f32 * std::f32::consts::TAU;
+            let c = big + small * v.cos();
+            let pos = [c * u.cos(), small * v.sin(), c * u.sin()];
+            let normal = [v.cos() * u.cos(), v.sin(), v.cos() * u.sin()];
+            vertices.push(texforge::mesh::Vertex { pos, normal, uv: [i as f32 / segs as f32, j as f32 / tube as f32], ..Default::default() });
+        }
+    }
+    let row = tube + 1;
+    let mut indices = Vec::new();
+    for i in 0..segs {
+        for j in 0..tube {
+            let a = i * row + j;
+            let b = a + row;
+            indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+        }
+    }
+    let mut m = Mesh::new("Torus", vertices, indices);
+    m.finalize();
+    m
+}
+
+fn new_engine(subdiv: u32, res: u32) -> Result<Engine> {
+    let (device, queue, _) = texforge::headless_device()?;
+    Ok(Engine::new(device, queue, Mesh::rounded_cube(subdiv, 0.12), res))
+}
+
+/// Largest difference between two read-backs of the composited material.
+fn material_diff(a: &(Vec<half::f16>, Vec<half::f16>), b: &(Vec<half::f16>, Vec<half::f16>)) -> f32 {
+    a.0.iter().zip(&b.0).chain(a.1.iter().zip(&b.1)).map(|(x, y)| (x.to_f32() - y.to_f32()).abs()).fold(0.0, f32::max)
+}
+
+/// Spread of the red channel of the composited color: 0 for a flat result.
+fn red_spread(engine: &Engine) -> f32 {
+    let (c, _) = engine.read_material();
+    let (lo, hi) = c.chunks(4).fold((f32::MAX, f32::MIN), |(lo, hi), p| {
+        let r = p[0].to_f32();
+        (lo.min(r), hi.max(r))
+    });
+    hi - lo
+}
+
+fn checker_png() -> Result<Vec<u8>> {
+    let img = image::RgbaImage::from_fn(64, 64, |x, y| {
+        if (x / 8 + y / 8) % 2 == 0 {
+            image::Rgba([230, 60, 40, 255])
+        } else {
+            image::Rgba([30, 40, 200, 255])
+        }
+    });
+    let mut bytes = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)?;
+    Ok(bytes)
+}
+
+/// Steps 10 and up: the features added after the first demo. Each one writes its own PNGs
+/// into `out` and checks that its result is not empty or unchanged.
+fn extra_features(out: &Path) -> Result<()> {
+    let cam = OrbitCamera::default();
+    let view = ViewSettings::default();
+    let gold = Material { color: [1.0, 0.77, 0.34], roughness: 0.22, metallic: 1.0, height: 0.75, enabled: [true; 4] };
+    let brush = Brush { radius: 28.0, hardness: 0.6, material: gold, ..Brush::default() };
+    let quick = || BakeSettings { samples: 128, depth_size: 512, ..BakeSettings::default() };
+
+    // 10. AO bake, then a fill driven by the baked AO (AoDirt).
+    step(10, "AO bake and an AO dirt fill");
+    let t = Instant::now();
+    let (device, queue, _) = texforge::headless_device()?;
+    let mut e = Engine::new(device, queue, torus(96, 32), 512);
+    e.bake_blocking(quick());
+    ensure!(e.bake_status().ao, "AO bake did not finish");
+    let ao = e.read_bake_images().ao;
+    let dark = ao.iter().filter(|&&a| a < 0.9).count();
+    ensure!(dark > ao.len() / 200, "AO bake is flat: {dark} texels darker than 0.9");
+    let n = 512u32;
+    image::GrayImage::from_fn(n, n, |x, y| image::Luma([(ao[(y * n + x) as usize].clamp(0.0, 1.0) * 255.0) as u8]))
+        .save(out.join("10_ao.png"))?;
+    let mut doc = Document::default();
+    let mut dirt = doc.new_layer(LayerKind::Fill);
+    dirt.name = "AO dirt".into();
+    dirt.fill = Material { color: [0.2, 0.17, 0.13], roughness: 0.9, metallic: 0.0, height: 0.5, enabled: [true, true, true, false] };
+    dirt.generator = GeneratorParams { mode: MaskGenerator::AoDirt, level: 0.7, contrast: 0.9, noise_scale: 6.0, noise_amount: 0.0, invert: false };
+    push_layer(&mut e, &mut doc, dirt);
+    e.composite(&doc);
+    ensure!(red_spread(&e) > 0.05, "AO dirt fill is flat");
+    e.render_viewport(&cam, W, H, &view);
+    save_viewport(&e, &out.join("10_ao_dirt.png"))?;
+    println!("  AO bake + dirt: {:?}", t.elapsed());
+
+    // 11. A folder holding a noise fill and a blur filter. The blur must change the result.
+    step(11, "folder with a noise fill and a blur filter");
+    let mut e = new_engine(64, 512)?;
+    let mut doc = Document::default();
+    let folder = doc.new_layer(LayerKind::Folder);
+    let fid = push_layer(&mut e, &mut doc, folder);
+    let mut noise = doc.new_layer(LayerKind::Fill);
+    noise.name = "Noise".into();
+    noise.parent = Some(fid);
+    noise.fill = Material { color: [0.8, 0.3, 0.1], roughness: 0.4, metallic: 0.0, height: 0.5, enabled: [true, true, true, false] };
+    noise.generator = GeneratorParams { mode: MaskGenerator::Noise, level: 0.5, contrast: 0.8, noise_scale: 14.0, noise_amount: 1.0, invert: false };
+    push_layer(&mut e, &mut doc, noise);
+    e.composite(&doc);
+    let before = e.read_material();
+    let mut blur = doc.new_layer(LayerKind::Filter);
+    blur.name = "Blur".into();
+    blur.parent = Some(fid);
+    blur.filter = FilterSettings { kind: FilterKind::Blur, radius: 40.0, strength: 1.0 };
+    push_layer(&mut e, &mut doc, blur);
+    e.composite(&doc);
+    let diff = material_diff(&before, &e.read_material());
+    ensure!(diff > 0.02, "blur filter in a folder changed nothing (diff {diff})");
+    e.render_viewport(&cam, W, H, &view);
+    save_viewport(&e, &out.join("11_folder_blur.png"))?;
+
+    // 12. Polygon fill of one mesh part (fill_faces, the bucket tool's path).
+    step(12, "polygon fill of a mesh part");
+    let mut e = new_engine(64, 512)?;
+    let mut doc = Document::default();
+    let layer = doc.new_layer(LayerKind::Paint);
+    let pid = push_layer(&mut e, &mut doc, layer);
+    let faces = e.mesh.fill_faces(FillMode::Polygon, 0);
+    ensure!(!faces.is_empty(), "no faces for the polygon fill");
+    ensure!(e.fill_faces(pid, PaintTarget::Content, &faces, &brush, false), "polygon fill was refused");
+    e.composite(&doc);
+    let px = e.read_layer(pid).expect("paint layer");
+    let filled = px.a.chunks(4).filter(|c| c[3] > 250).count();
+    ensure!(filled > 1000, "polygon fill painted only {filled} texels");
+    println!("  {} faces, {filled} texels filled", faces.len());
+    e.render_viewport(&cam, W, H, &view);
+    save_viewport(&e, &out.join("12_polygon_fill.png"))?;
+
+    // 13. A stroke drawn in the 2D UV view, then the UV view itself.
+    step(13, "2D UV-view stroke");
+    let mut e = new_engine(64, 512)?;
+    let mut doc = Document::default();
+    let layer = doc.new_layer(LayerKind::Paint);
+    let pid = push_layer(&mut e, &mut doc, layer);
+    let uv = UvView::fit(512, 512);
+    let uv_brush = Brush { radius: 24.0, ..brush };
+    ensure!(e.begin_stroke_uv(pid, PaintTarget::Content, &uv), "2D stroke did not start");
+    let (a, b) = (uv.uv_to_px([0.2, 0.25]), uv.uv_to_px([0.8, 0.75]));
+    let dabs = line((a[0], a[1]), (b[0], b[1]), &uv_brush);
+    for chunk in dabs.chunks(6) {
+        e.stroke_dabs(chunk, &uv_brush, Tool::Paint);
+    }
+    e.end_stroke();
+    let px = e.read_layer(pid).expect("paint layer");
+    let painted = px.a.chunks(4).filter(|c| c[3] > 250).count();
+    ensure!(painted > 500, "2D stroke painted only {painted} texels");
+    e.composite(&doc);
+    e.render_uv_view(&uv, &UvViewOptions::default());
+    let (uw, uh, upx) = e.read_uv_view().expect("UV view");
+    image::RgbaImage::from_raw(uw, uh, upx).expect("UV view size").save(out.join("13_uv_view.png"))?;
+    println!("  {painted} texels painted in UV space");
+
+    // 14. Image fill: a checker registered from memory and used as the color source.
+    step(14, "image fill from a generated checker");
+    let mut e = new_engine(64, 512)?;
+    let mut doc = Document::default();
+    let img = e.import_image_bytes("checker.png", checker_png()?)?;
+    let mut fill = doc.new_layer(LayerKind::Fill);
+    fill.name = "Checker".into();
+    fill.sources.channels[0].kind = SourceKind::Image;
+    fill.sources.channels[0].image = Some(img);
+    push_layer(&mut e, &mut doc, fill);
+    e.composite(&doc);
+    let spread = red_spread(&e);
+    ensure!(spread > 0.5, "image fill does not show the checker (red spread {spread})");
+    e.render_viewport(&cam, W, H, &view);
+    save_viewport(&e, &out.join("14_image_fill.png"))?;
+
+    // 15. A built-in smart material on a paint layer, then 16. template exports from the result.
+    step(15, "built-in smart material");
+    let mut e = new_engine(64, 512)?;
+    let mut doc = Document::default();
+    let base = doc.new_layer(LayerKind::Paint);
+    let base_id = push_layer(&mut e, &mut doc, base);
+    doc.selected = Some(base_id);
+    e.composite(&doc);
+    let before = e.read_material();
+    let materials = builtin();
+    let sm = materials.iter().find(|m| m.name.to_lowercase().contains("gold")).unwrap_or(&materials[0]);
+    let ids = sm.apply(&mut e, &mut doc)?;
+    ensure!(!ids.is_empty(), "smart material '{}' added no layers", sm.name);
+    e.composite(&doc);
+    let diff = material_diff(&before, &e.read_material());
+    ensure!(diff > 0.02, "smart material '{}' changed nothing", sm.name);
+    println!("  '{}': {} layers, diff {diff:.3}", sm.name, ids.len());
+    e.render_viewport(&cam, W, H, &view);
+    save_viewport(&e, &out.join("15_smart_material.png"))?;
+
+    step(16, "Unreal template export to PNG and EXR");
+    let template = Preset::Unreal.template();
+    let mut s = ExportSettings::default();
+    let t = Instant::now();
+    let png = export_template(&e, &out.join("unreal_png"), "cube", &template, &s)?;
+    ensure!(png.len() == template.files.len(), "PNG export wrote {} of {} files", png.len(), template.files.len());
+    for f in &png {
+        ensure!(std::fs::metadata(f)?.len() > 0, "empty file {}", f.display());
+    }
+    s.format = FileFormat::Exr;
+    let exr = export_template(&e, &out.join("unreal_exr"), "cube", &template, &s)?;
+    ensure!(!exr.is_empty(), "EXR export wrote nothing");
+    for f in &exr {
+        ensure!(std::fs::metadata(f)?.len() > 0, "empty EXR {}", f.display());
+    }
+    println!("  {} PNG + {} EXR files: {:?}", png.len(), exr.len(), t.elapsed());
+
+    // 17. Project round trip with an image fill, an AO dirt fill and baked maps.
+    step(17, "project round trip with image fill and bakes");
+    let (device, queue, _) = texforge::headless_device()?;
+    let mut e = Engine::new(device, queue, Mesh::rounded_cube(64, 0.12), 256);
+    e.bake_blocking(quick());
+    let mut doc = Document::default();
+    let img = e.import_image_bytes("checker.png", checker_png()?)?;
+    let mut fill = doc.new_layer(LayerKind::Fill);
+    fill.sources.channels[0].kind = SourceKind::Image;
+    fill.sources.channels[0].image = Some(img);
+    push_layer(&mut e, &mut doc, fill);
+    let mut dirt = doc.new_layer(LayerKind::Fill);
+    dirt.fill = Material { color: [0.1, 0.1, 0.1], enabled: [true, false, false, false], ..Material::default() };
+    dirt.opacity = 0.6;
+    dirt.generator = GeneratorParams { mode: MaskGenerator::AoDirt, level: 0.6, contrast: 0.8, noise_scale: 6.0, noise_amount: 0.0, invert: false };
+    push_layer(&mut e, &mut doc, dirt);
+    e.composite(&doc);
+    let before = e.read_material();
+    let proj = out.join("features.tfproj");
+    save_project(&proj, &e, &doc, &MeshSource::Builtin("cube".into()))?;
+    let loaded = load_project(&proj)?;
+    ensure!(!loaded.bakes.is_empty(), "bakes were not saved");
+    let (device2, queue2, _) = texforge::headless_device()?;
+    let mut e2 = Engine::new(device2, queue2, loaded.mesh.clone(), loaded.resolution);
+    let errors = loaded.install_images(&mut e2);
+    ensure!(errors.is_empty(), "images did not load: {errors:?}");
+    for l in &loaded.doc.layers {
+        e2.add_layer(l);
+        e2.write_layer(l.id, &loaded.pixels[&l.id]);
+    }
+    e2.set_baked(&loaded.bakes);
+    ensure!(e2.bake_status().ao, "AO bake was not restored");
+    e2.composite(&loaded.doc);
+    let diff = material_diff(&before, &e2.read_material());
+    println!("  round-trip max diff with images and bakes: {diff:.4}");
+    ensure!(diff < 0.02, "feature project round trip mismatch ({diff})");
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -170,7 +438,7 @@ fn main() -> Result<()> {
     save_project(&proj, &engine, &doc, &MeshSource::Builtin("cube".into()))?;
     let loaded = load_project(&proj)?;
     let (device2, queue2, _) = texforge::headless_device()?;
-    let mut engine2 = Engine::new(device2, queue2, loaded.mesh, loaded.resolution);
+    let mut engine2 = Engine::new(device2, queue2, loaded.mesh.clone(), loaded.resolution);
     for l in &loaded.doc.layers {
         engine2.add_layer(l);
         engine2.write_layer(l.id, &loaded.pixels[&l.id]);
@@ -250,6 +518,7 @@ fn main() -> Result<()> {
     e3.render_viewport(&cam4, W, H, &ViewSettings { wireframe: true, ..view });
     save_viewport(&e3, &out.join("09_wireframe.png"))?;
 
+    extra_features(&out)?;
     println!("done");
     Ok(())
 }
