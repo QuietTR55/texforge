@@ -95,6 +95,8 @@ pub struct TexForgeApp {
     painting: bool,
     /// Eyedropper armed: the next click in the viewport picks the material under it.
     picking: bool,
+    /// Set-from-cursor armed: the next click in the viewport sets the symmetry center.
+    pick_sym_center: bool,
     last_pointer: Option<Pos2>,
     /// Where the last stroke ended (viewport pixels) and the camera it was painted with, for
     /// Shift+click straight lines.
@@ -188,6 +190,7 @@ impl TexForgeApp {
             vp_generation: 0,
             painting: false,
             picking: false,
+            pick_sym_center: false,
             last_pointer: None,
             last_stroke_end: None,
             lazy_radius: 0.0,
@@ -1437,7 +1440,9 @@ impl TexForgeApp {
         let fill_active = id_picking || self.fill_input(&ctx, &resp, rect, hover_pos, (px_w, px_h));
         let press_pos = press_pos.filter(|_| !fill_active);
         let press_pos = self.clone_source_click(press_pos, ctx.input(|i| i.modifiers.command), rect, ppp);
-        if let (true, Some(p)) = (self.picking, press_pos) {
+        if let (true, Some(p)) = (self.pick_sym_center, press_pos) {
+            self.pick_symmetry_center(to_px(p), px_w as f32, px_h as f32);
+        } else if let (true, Some(p)) = (self.picking, press_pos) {
             self.pick_material(to_px(p), px_w as f32, px_h as f32);
         } else if let Some(press_pos) = press_pos {
             if let Some(id) = self.doc.selected {
@@ -1529,7 +1534,7 @@ impl TexForgeApp {
             hover_pos
         };
         if let Some(p) = brush_pos {
-            if self.picking {
+            if self.picking || self.pick_sym_center {
                 painter.circle_stroke(p, 6.0, Stroke::new(1.5, Color32::WHITE));
                 painter.circle_stroke(p, 7.5, Stroke::new(1.0, Color32::BLACK));
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);

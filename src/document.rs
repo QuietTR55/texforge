@@ -763,12 +763,35 @@ pub struct Brush {
     /// Image / procedural sources of the brush material (see `engine::brushmat`). All
     /// `Constant` (the default) paints the flat `material` above.
     pub sources: FillSources,
+    /// Mirror planes and the radial axis pass through this point (object space).
+    pub symmetry_center: [f32; 3],
+    /// Radial symmetry copies around `radial_axis`: 0 or 1 = off, 2..=32 = copies.
+    pub radial: u32,
+    /// Radial axis: 0 = X, 1 = Y, 2 = Z.
+    pub radial_axis: u8,
+    /// 2D view: mirror across U = 0.5 and/or V = 0.5.
+    pub uv_mirror: [bool; 2],
+    /// 2D view: a dab near a UV border also paints the wrapped copy on the opposite border.
+    pub uv_wrap: bool,
 }
+
+/// Most mirror and radial images a 3D stroke may paint per texel (mirror variants times copies).
+pub const MAX_SYMMETRY_IMAGES: u32 = 64;
 
 impl Brush {
     /// Symmetry axes as bits: 1 = X, 2 = Y, 4 = Z.
     pub fn symmetry_bits(&self) -> u32 {
         self.symmetry.iter().enumerate().map(|(i, &on)| (on as u32) << i).sum()
+    }
+
+    /// Radial copies actually painted (1 = off). Clamped to 2..=32, then reduced so that the
+    /// mirror variants times the copies stay within `MAX_SYMMETRY_IMAGES`.
+    pub fn radial_copies(&self) -> u32 {
+        if self.radial < 2 {
+            return 1;
+        }
+        let variants = 1u32 << self.symmetry_bits().count_ones();
+        self.radial.min(32).min(MAX_SYMMETRY_IMAGES / variants).max(1)
     }
 }
 
@@ -796,6 +819,11 @@ impl Default for Brush {
             smudge_strength: 0.7,
             blur_radius: 6.0,
             sources: FillSources::default(),
+            symmetry_center: [0.0; 3],
+            radial: 0,
+            radial_axis: 1,
+            uv_mirror: [false; 2],
+            uv_wrap: false,
         }
     }
 }
