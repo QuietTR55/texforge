@@ -2,9 +2,12 @@
 //! presets for common engines.
 
 use crate::engine::Engine;
-use anyhow::Result;
+pub use crate::engine::Padding;
+pub use crate::export_template::{BitDepth, Channel, ChannelSource, ExportTemplate, Layout, OutputFile};
+use crate::export_template::{expand_pattern, sanitize_file_name};
+use anyhow::{bail, Context, Result};
 use half::f16;
-use image::{DynamicImage, ImageBuffer, Luma, Rgb, RgbImage, Rgba, RgbaImage};
+use image::{DynamicImage, ImageBuffer, Luma, Rgb, Rgba};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -44,39 +47,29 @@ impl MapKind {
             MapKind::Normal => "Normal",
         }
     }
-
-    fn suffix(self, directx: bool) -> &'static str {
-        match self {
-            MapKind::BaseColor => "BaseColor",
-            MapKind::Roughness => "Roughness",
-            MapKind::Metallic => "Metallic",
-            MapKind::Orm => "ORM",
-            MapKind::MetallicSmoothness => "MetallicSmoothness",
-            MapKind::Height => "Height",
-            MapKind::Normal if directx => "Normal_DirectX",
-            MapKind::Normal => "Normal_OpenGL",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileFormat {
     Png,
     Tga,
+    Exr,
 }
 
 impl FileFormat {
-    pub const ALL: [FileFormat; 2] = [FileFormat::Png, FileFormat::Tga];
+    pub const ALL: [FileFormat; 3] = [FileFormat::Png, FileFormat::Tga, FileFormat::Exr];
     pub fn label(self) -> &'static str {
         match self {
             FileFormat::Png => "PNG",
             FileFormat::Tga => "TGA (8-bit)",
+            FileFormat::Exr => "EXR",
         }
     }
-    fn ext(self) -> &'static str {
+    pub fn ext(self) -> &'static str {
         match self {
             FileFormat::Png => "png",
             FileFormat::Tga => "tga",
+            FileFormat::Exr => "exr",
         }
     }
 }
@@ -114,10 +107,19 @@ impl Preset {
         };
         s.maps = maps.to_vec();
         s.directx_normal = dx;
+        s.template = None;
+    }
+
+    /// The preset as a built-in export template.
+    pub fn template(self) -> ExportTemplate {
+        let mut s = ExportSettings::default();
+        self.apply(&mut s);
+        ExportTemplate::from_maps(self.label(), &s.maps, s.directx_normal, &[])
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ExportSettings {
     pub normal_strength: f32,
     /// DirectX convention (green down), e.g. Unreal. Off = OpenGL (Godot, Blender, Unity).
@@ -126,6 +128,14 @@ pub struct ExportSettings {
     pub format: FileFormat,
     /// Output size in pixels; None = the project's texture resolution.
     pub size: Option<u32>,
+    /// Bit depth per built-in map (maps not listed use their default).
+    pub depths: Vec<(MapKind, BitDepth)>,
+    /// How far the islands are extended into the empty space.
+    pub padding: Padding,
+    /// File name pattern for the `maps` list (see `ExportTemplate::pattern`).
+    pub pattern: String,
+    /// A custom template. When set it replaces `maps`, `depths` and `pattern`.
+    pub template: Option<ExportTemplate>,
 }
 
 impl Default for ExportSettings {
@@ -136,9 +146,39 @@ impl Default for ExportSettings {
             maps: Vec::new(),
             format: FileFormat::Png,
             size: None,
+            depths: Vec::new(),
+            padding: Padding::ENGINE,
+            pattern: "$project_$map".into(),
+            template: None,
         };
         Preset::AllMaps.apply(&mut s);
         s
+    }
+}
+
+impl ExportSettings {
+    /// The template that will be exported: the custom one, or one built from `maps`.
+    pub fn active_template(&self) -> ExportTemplate {
+        match &self.template {
+            Some(t) => t.clone(),
+            None => {
+                let mut t = ExportTemplate::from_maps("Maps", &self.maps, self.directx_normal, &self.depths);
+                t.pattern = self.pattern.clone();
+                t
+            }
+        }
+    }
+
+    /// Depth of a built-in map (`Auto` when not overridden).
+    pub fn depth_of(&self, m: MapKind) -> BitDepth {
+        self.depths.iter().find(|(k, _)| *k == m).map(|(_, d)| *d).unwrap_or(m.output_file().depth)
+    }
+
+    pub fn set_depth(&mut self, m: MapKind, d: BitDepth) {
+        self.depths.retain(|(k, _)| *k != m);
+        if d != m.output_file().depth {
+            self.depths.push((m, d));
+        }
     }
 }
 
@@ -150,70 +190,201 @@ fn u16c(v: f32) -> u16 {
     (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
 }
 
-/// Writes the maps listed in `s.maps` as `{name}_{Map}.{ext}` into `dir` and returns the
-/// paths. Composite the engine first so the material is current.
+/// What a file is stored as, after the format has limited the requested depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bits {
+    U8,
+    U16,
+    F16,
+    F32,
+}
+
+fn resolve_bits(format: FileFormat, depth: BitDepth) -> Bits {
+    match (format, depth) {
+        (FileFormat::Tga, _) => Bits::U8,
+        (FileFormat::Png, BitDepth::Auto | BitDepth::Eight) => Bits::U8,
+        (FileFormat::Png, _) => Bits::U16,
+        (FileFormat::Exr, BitDepth::Float) => Bits::F32,
+        (FileFormat::Exr, _) => Bits::F16,
+    }
+}
+
+/// The composited material, ready to be sampled by channel.
+struct Material {
+    n: usize,
+    m0: Vec<f16>,
+    m1: Vec<f16>,
+    /// Tangent-space normal, remapped to [0, 1]; only built when a file needs it.
+    normal: Option<Vec<[f32; 3]>>,
+}
+
+impl Material {
+    fn new(n: usize, m0: Vec<f16>, m1: Vec<f16>, directx: bool, strength: f32, need_normal: bool) -> Self {
+        let mut m = Material { n, m0, m1, normal: None };
+        if need_normal {
+            let h = |x: i64, y: i64| -> f32 {
+                let x = x.clamp(0, n as i64 - 1) as usize;
+                let y = y.clamp(0, n as i64 - 1) as usize;
+                m.m1[(y * n + x) * 4 + 2].to_f32()
+            };
+            let k = strength * n as f32 / 20.0;
+            let normal = (0..n * n)
+                .map(|i| {
+                    let (xi, yi) = ((i % n) as i64, (i / n) as i64);
+                    let dhdu = (h(xi + 1, yi) - h(xi - 1, yi)) * 0.5;
+                    let dhdv = (h(xi, yi + 1) - h(xi, yi - 1)) * 0.5;
+                    // OpenGL tangent space: +Y points to decreasing image-row (up).
+                    let mut nv = glam::Vec3::new(-k * dhdu, k * dhdv, 1.0).normalize();
+                    if directx {
+                        nv.y = -nv.y;
+                    }
+                    [nv.x * 0.5 + 0.5, nv.y * 0.5 + 0.5, nv.z * 0.5 + 0.5]
+                })
+                .collect();
+            m.normal = Some(normal);
+        }
+        m
+    }
+
+    fn get(&self, s: ChannelSource, i: usize) -> f32 {
+        let c0 = |c: usize| self.m0[i * 4 + c].to_f32();
+        let c1 = |c: usize| self.m1[i * 4 + c].to_f32();
+        let nrm = |c: usize| self.normal.as_ref().map_or(0.5, |v| v[i][c]);
+        let v = match s.channel {
+            Channel::BaseR => c0(0),
+            Channel::BaseG => c0(1),
+            Channel::BaseB => c0(2),
+            Channel::BaseA => c0(3),
+            Channel::Roughness => c1(0),
+            Channel::Metallic => c1(1),
+            Channel::Height => c1(2),
+            Channel::NormalX => nrm(0),
+            Channel::NormalY => nrm(1),
+            Channel::NormalZ => nrm(2),
+            Channel::Ao | Channel::One => 1.0,
+            Channel::Zero => 0.0,
+        };
+        if s.invert {
+            1.0 - v
+        } else {
+            v
+        }
+    }
+}
+
+/// Packs one output file into an image of the material's size.
+fn pack(mat: &Material, f: &OutputFile, bits: Bits) -> DynamicImage {
+    let n = mat.n as u32;
+    let src = f.sources();
+    let at = |x: u32, y: u32| (y * n + x) as usize;
+    match (bits, f.layout) {
+        (Bits::U8, Layout::Gray) => {
+            ImageBuffer::<Luma<u8>, _>::from_fn(n, n, |x, y| Luma([u8c(mat.get(src[0], at(x, y)))])).into()
+        }
+        (Bits::U8, Layout::Rgb) => ImageBuffer::<Rgb<u8>, _>::from_fn(n, n, |x, y| {
+            let i = at(x, y);
+            Rgb([u8c(mat.get(src[0], i)), u8c(mat.get(src[1], i)), u8c(mat.get(src[2], i))])
+        })
+        .into(),
+        (Bits::U8, Layout::Rgba) => ImageBuffer::<Rgba<u8>, _>::from_fn(n, n, |x, y| {
+            let i = at(x, y);
+            Rgba([u8c(mat.get(src[0], i)), u8c(mat.get(src[1], i)), u8c(mat.get(src[2], i)), u8c(mat.get(src[3], i))])
+        })
+        .into(),
+        (Bits::U16, Layout::Gray) => {
+            ImageBuffer::<Luma<u16>, _>::from_fn(n, n, |x, y| Luma([u16c(mat.get(src[0], at(x, y)))])).into()
+        }
+        (Bits::U16, Layout::Rgb) => ImageBuffer::<Rgb<u16>, _>::from_fn(n, n, |x, y| {
+            let i = at(x, y);
+            Rgb([u16c(mat.get(src[0], i)), u16c(mat.get(src[1], i)), u16c(mat.get(src[2], i))])
+        })
+        .into(),
+        (Bits::U16, Layout::Rgba) => ImageBuffer::<Rgba<u16>, _>::from_fn(n, n, |x, y| {
+            let i = at(x, y);
+            Rgba([u16c(mat.get(src[0], i)), u16c(mat.get(src[1], i)), u16c(mat.get(src[2], i)), u16c(mat.get(src[3], i))])
+        })
+        .into(),
+        // Floating point files are kept as RGBA f32 until they're written.
+        (Bits::F16 | Bits::F32, layout) => ImageBuffer::<Rgba<f32>, _>::from_fn(n, n, |x, y| {
+            let i = at(x, y);
+            match layout {
+                Layout::Gray => {
+                    let v = mat.get(src[0], i);
+                    Rgba([v, v, v, 1.0])
+                }
+                Layout::Rgb => Rgba([mat.get(src[0], i), mat.get(src[1], i), mat.get(src[2], i), 1.0]),
+                Layout::Rgba => Rgba([mat.get(src[0], i), mat.get(src[1], i), mat.get(src[2], i), mat.get(src[3], i)]),
+            }
+        })
+        .into(),
+    }
+}
+
+fn write_exr(path: &Path, img: &image::Rgba32FImage, alpha: bool, half: bool) -> Result<()> {
+    use exr::prelude::{write_rgb_file, write_rgba_file};
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let px = |x: usize, y: usize| img.get_pixel(x as u32, y as u32).0;
+    // The closures differ in sample type, hence four calls.
+    match (alpha, half) {
+        (false, false) => write_rgb_file(path, w, h, |x, y| {
+            let p = px(x, y);
+            (p[0], p[1], p[2])
+        }),
+        (true, false) => write_rgba_file(path, w, h, |x, y| {
+            let p = px(x, y);
+            (p[0], p[1], p[2], p[3])
+        }),
+        (false, true) => write_rgb_file(path, w, h, |x, y| {
+            let p = px(x, y);
+            (f16::from_f32(p[0]), f16::from_f32(p[1]), f16::from_f32(p[2]))
+        }),
+        (true, true) => write_rgba_file(path, w, h, |x, y| {
+            let p = px(x, y);
+            (f16::from_f32(p[0]), f16::from_f32(p[1]), f16::from_f32(p[2]), f16::from_f32(p[3]))
+        }),
+    }
+    .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Writes the files of `s.active_template()` (by default the maps listed in `s.maps`) into
+/// `dir` and returns the paths. `name` is the `$project` token. Composite the engine first so
+/// the material is current.
 pub fn export_textures(engine: &Engine, dir: &Path, name: &str, s: &ExportSettings) -> Result<Vec<PathBuf>> {
+    export_template(engine, dir, name, &s.active_template(), s)
+}
+
+/// Like `export_textures` with an explicit template (the template's own normal convention is
+/// used; format, size, padding and normal strength come from `s`).
+pub fn export_template(engine: &Engine, dir: &Path, name: &str, t: &ExportTemplate, s: &ExportSettings) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(dir)?;
+    if t.files.is_empty() {
+        bail!("the export template '{}' has no files", t.name);
+    }
     let n = engine.res as usize;
     let nu = n as u32;
-    let (m0, m1) = engine.read_material();
-    let px = |buf: &[f16], i: usize, c: usize| buf[i * 4 + c].to_f32();
-    let each = |f: &dyn Fn(usize, usize, usize) -> [f32; 4]| -> Vec<[f32; 4]> {
-        (0..n * n).map(|i| f(i % n, i / n, i)).collect()
-    };
-    let rgb8 = |v: Vec<[f32; 4]>| -> DynamicImage {
-        RgbImage::from_fn(nu, nu, |x, y| {
-            let p = v[(y * nu + x) as usize];
-            Rgb([u8c(p[0]), u8c(p[1]), u8c(p[2])])
-        })
-        .into()
-    };
-    let gray8 = |v: Vec<[f32; 4]>| -> DynamicImage {
-        ImageBuffer::<Luma<u8>, Vec<u8>>::from_fn(nu, nu, |x, y| Luma([u8c(v[(y * nu + x) as usize][0])])).into()
-    };
-
-    let h = |x: i64, y: i64| -> f32 {
-        let x = x.clamp(0, n as i64 - 1) as usize;
-        let y = y.clamp(0, n as i64 - 1) as usize;
-        px(&m1, y * n + x, 2)
-    };
-    let k = s.normal_strength * n as f32 / 20.0;
+    let out_size = s.size.unwrap_or(nu);
+    let (m0, m1) = engine.read_material_padded(s.padding);
+    let mat = Material::new(n, m0, m1, t.directx_normal, s.normal_strength, t.uses_normal());
+    let mesh = engine.mesh.name.replace(' ', "_");
 
     let mut out = Vec::new();
-    for &map in &s.maps {
-        let img: DynamicImage = match map {
-            MapKind::BaseColor => rgb8(each(&|_, _, i| [px(&m0, i, 0), px(&m0, i, 1), px(&m0, i, 2), 1.0])),
-            MapKind::Roughness => gray8(each(&|_, _, i| [px(&m1, i, 0); 4])),
-            MapKind::Metallic => gray8(each(&|_, _, i| [px(&m1, i, 1); 4])),
-            MapKind::Orm => rgb8(each(&|_, _, i| [1.0, px(&m1, i, 0), px(&m1, i, 1), 1.0])),
-            MapKind::MetallicSmoothness => RgbaImage::from_fn(nu, nu, |x, y| {
-                let i = (y * nu + x) as usize;
-                let m = u8c(px(&m1, i, 1));
-                Rgba([m, m, m, u8c(1.0 - px(&m1, i, 0))])
-            })
-            .into(),
-            MapKind::Height if s.format == FileFormat::Png => {
-                ImageBuffer::<Luma<u16>, Vec<u16>>::from_fn(nu, nu, |x, y| Luma([u16c(px(&m1, (y * nu + x) as usize, 2))])).into()
-            }
-            MapKind::Height => gray8(each(&|_, _, i| [px(&m1, i, 2); 4])),
-            MapKind::Normal => rgb8(each(&|x, y, _| {
-                let (xi, yi) = (x as i64, y as i64);
-                let dhdu = (h(xi + 1, yi) - h(xi - 1, yi)) * 0.5;
-                let dhdv = (h(xi, yi + 1) - h(xi, yi - 1)) * 0.5;
-                // OpenGL tangent space: +Y points to decreasing image-row (up).
-                let mut nv = glam::Vec3::new(-k * dhdu, k * dhdv, 1.0).normalize();
-                if s.directx_normal {
-                    nv.y = -nv.y;
-                }
-                [nv.x * 0.5 + 0.5, nv.y * 0.5 + 0.5, nv.z * 0.5 + 0.5, 1.0]
-            })),
-        };
-        let img = match s.size {
-            Some(size) if size != nu => img.resize_exact(size, size, image::imageops::FilterType::Lanczos3),
-            _ => img,
-        };
-        let p = dir.join(format!("{name}_{}.{}", map.suffix(s.directx_normal), s.format.ext()));
-        img.save(&p)?;
+    for f in &t.files {
+        let bits = resolve_bits(s.format, f.depth);
+        let img = pack(&mat, f, bits);
+        let img = if out_size != nu { img.resize_exact(out_size, out_size, image::imageops::FilterType::Lanczos3) } else { img };
+        let vars = [
+            ("project", sanitize_file_name(name)),
+            ("mesh", mesh.clone()),
+            ("map", f.map.clone()),
+            ("convention", if t.directx_normal { "DirectX" } else { "OpenGL" }.to_string()),
+            ("size", out_size.to_string()),
+        ];
+        let file = format!("{}.{}", expand_pattern(&t.pattern, &vars), s.format.ext());
+        let p = dir.join(file);
+        match bits {
+            Bits::F16 | Bits::F32 => write_exr(&p, &img.to_rgba32f(), f.layout == Layout::Rgba, bits == Bits::F16)?,
+            _ => img.save(&p).with_context(|| format!("writing {}", p.display()))?,
+        }
         out.push(p);
     }
     Ok(out)

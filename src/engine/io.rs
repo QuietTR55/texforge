@@ -1,0 +1,95 @@
+//! Engine code for export: reading the composited material back with a chosen UV padding.
+
+use super::Engine;
+use half::f16;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+/// How far the colors of the UV islands are extended into the empty space around them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Padding {
+    /// Extend by this many pixels (0 = none, the background stays empty).
+    Pixels(u32),
+    /// Fill all of the empty space with the nearest island texel.
+    Infinite,
+}
+
+impl Padding {
+    /// What the engine itself bakes into the composited material (`DILATE_RADIUS`).
+    pub const ENGINE: Padding = Padding::Pixels(super::DILATE_RADIUS as u32);
+}
+
+impl Default for Padding {
+    fn default() -> Self {
+        Padding::ENGINE
+    }
+}
+
+impl Engine {
+    /// Per texel: is it covered by a UV island?
+    pub fn coverage_mask(&self) -> Vec<bool> {
+        let raw = self.read_texture(&self.bake0);
+        let n = (self.res * self.res) as usize;
+        (0..n).map(|i| f16::from_le_bytes([raw[i * 8 + 6], raw[i * 8 + 7]]).to_f32() > 0.5).collect()
+    }
+
+    /// Like `read_material`, but the islands are extended by `padding` instead of the fixed
+    /// engine radius. Texels beyond the padding are all zero.
+    pub fn read_material_padded(&self, padding: Padding) -> (Vec<f16>, Vec<f16>) {
+        let (m0, m1) = self.read_material();
+        if padding == Padding::ENGINE {
+            return (m0, m1);
+        }
+        let n = self.res as usize;
+        let radius = match padding {
+            Padding::Pixels(p) => p,
+            Padding::Infinite => u32::MAX,
+        };
+        let src = nearest_source(&self.coverage_mask(), n, radius);
+        let remap = |m: &[f16]| -> Vec<f16> {
+            let mut out = vec![f16::ZERO; m.len()];
+            for (i, &s) in src.iter().enumerate() {
+                if s != u32::MAX {
+                    let s = s as usize;
+                    out[i * 4..i * 4 + 4].copy_from_slice(&m[s * 4..s * 4 + 4]);
+                }
+            }
+            out
+        };
+        (remap(&m0), remap(&m1))
+    }
+}
+
+/// For every texel, the index of the nearest covered texel within `radius` steps (8-connected
+/// breadth-first search; covered texels map to themselves), or `u32::MAX` when none is in reach.
+fn nearest_source(coverage: &[bool], n: usize, radius: u32) -> Vec<u32> {
+    let mut src = vec![u32::MAX; n * n];
+    let mut dist = vec![0u32; n * n];
+    let mut queue = VecDeque::new();
+    for i in 0..n * n {
+        if coverage[i] {
+            src[i] = i as u32;
+            queue.push_back(i as u32);
+        }
+    }
+    while let Some(i) = queue.pop_front() {
+        let i = i as usize;
+        if dist[i] >= radius {
+            continue;
+        }
+        let (x, y) = ((i % n) as i32, (i / n) as i32);
+        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+            let (nx, ny) = (x + dx, y + dy);
+            if nx < 0 || ny < 0 || nx >= n as i32 || ny >= n as i32 {
+                continue;
+            }
+            let j = ny as usize * n + nx as usize;
+            if src[j] == u32::MAX {
+                src[j] = src[i];
+                dist[j] = dist[i] + 1;
+                queue.push_back(j as u32);
+            }
+        }
+    }
+    src
+}

@@ -11,6 +11,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use wgpu::util::DeviceExt;
 
+mod io;
+pub use io::Padding;
+
 pub const FMT_A: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm; // color rgb + alpha
 pub const FMT_B: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm; // rough, metal, rough_a, metal_a
 pub const FMT_H: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float; // height, height_a

@@ -2,6 +2,7 @@
 
 use crate::document::{Document, Layer, LayerId};
 use crate::engine::{Engine, LayerPixels};
+use crate::export::ExportSettings;
 use crate::mesh::Mesh;
 use anyhow::{bail, Context, Result};
 use half::f16;
@@ -44,6 +45,9 @@ struct ProjectFile {
     mesh: MeshSource,
     layers: Vec<Layer>,
     next_id: LayerId,
+    /// Export settings of this project (absent in older files).
+    #[serde(default)]
+    export: Option<ExportSettings>,
 }
 
 pub struct LoadedProject {
@@ -52,15 +56,28 @@ pub struct LoadedProject {
     pub resolution: u32,
     pub doc: Document,
     pub pixels: HashMap<LayerId, LayerPixels>,
+    /// Export settings saved with the project, if any.
+    pub export: Option<ExportSettings>,
 }
 
 pub fn save_project(dir: &Path, engine: &Engine, doc: &Document, mesh: &MeshSource) -> Result<()> {
+    save_project_with_export(dir, engine, doc, mesh, None)
+}
+
+/// Like `save_project`, also storing the export settings in `project.json`.
+pub fn save_project_with_export(
+    dir: &Path,
+    engine: &Engine,
+    doc: &Document,
+    mesh: &MeshSource,
+    export: Option<&ExportSettings>,
+) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     // Keep single-file meshes inside the project so it can be moved around.
     let mesh = match mesh {
         MeshSource::File(p) => {
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            if (ext == "obj" || ext == "glb") && p.parent() != Some(dir) {
+            if (ext == "obj" || ext == "glb" || ext == "fbx") && p.parent() != Some(dir) {
                 let dst = dir.join(format!("mesh.{ext}"));
                 std::fs::copy(p, &dst).with_context(|| format!("copying mesh {}", p.display()))?;
                 MeshSource::File(PathBuf::from(format!("mesh.{ext}")))
@@ -87,7 +104,7 @@ pub fn save_project(dir: &Path, engine: &Engine, doc: &Document, mesh: &MeshSour
         }
         GrayImage::from_raw(n, n, px.mask).context("mask")?.save(base.with_extension("mask.png"))?;
     }
-    let pf = ProjectFile { version: PROJECT_VERSION, resolution: n, mesh, layers: doc.layers.clone(), next_id: doc.next_id };
+    let pf = ProjectFile { version: PROJECT_VERSION, resolution: n, mesh, layers: doc.layers.clone(), next_id: doc.next_id, export: export.cloned() };
     std::fs::write(dir.join("project.json"), serde_json::to_string_pretty(&pf)?)?;
     Ok(())
 }
@@ -133,7 +150,7 @@ pub fn load_project(dir: &Path) -> Result<LoadedProject> {
         layers: pf.layers,
         next_id: pf.next_id,
     };
-    Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels })
+    Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels, export: pf.export })
 }
 
 /// Which channel an imported image fills.
