@@ -5,6 +5,7 @@ edition = "2021"
 description = "Open-source GPU 3D texture painter"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/QuietTR55/texforge"
+default-run = "texforge"
 
 [lib]
 name = "texforge"

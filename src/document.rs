@@ -10,6 +10,9 @@ pub enum LayerKind {
     Paint,
     /// Uniform material, shaped by its mask and an optional generator.
     Fill,
+    /// Adjusts the layers below (hue, saturation, brightness, contrast, roughness,
+    /// metallic), shaped by its mask and an optional generator.
+    Adjustment,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,11 +52,19 @@ pub enum MaskGenerator {
     Top,
     /// 3D noise in object space.
     Noise,
+    /// Object height, bottom to top, for fades and dust gradients.
+    Gradient,
 }
 
 impl MaskGenerator {
-    pub const ALL: [MaskGenerator; 5] =
-        [MaskGenerator::None, MaskGenerator::Edges, MaskGenerator::Cavity, MaskGenerator::Top, MaskGenerator::Noise];
+    pub const ALL: [MaskGenerator; 6] = [
+        MaskGenerator::None,
+        MaskGenerator::Edges,
+        MaskGenerator::Cavity,
+        MaskGenerator::Top,
+        MaskGenerator::Noise,
+        MaskGenerator::Gradient,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             MaskGenerator::None => "None",
@@ -61,6 +72,7 @@ impl MaskGenerator {
             MaskGenerator::Cavity => "Cavity (dirt)",
             MaskGenerator::Top => "Top (dust)",
             MaskGenerator::Noise => "Noise",
+            MaskGenerator::Gradient => "Gradient (height)",
         }
     }
     pub fn index(self) -> u32 {
@@ -102,6 +114,30 @@ impl Default for GeneratorParams {
     }
 }
 
+/// Settings of an adjustment layer. Neutral values leave the layers below unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Adjustments {
+    /// Hue rotation in turns (−0.5..0.5).
+    pub hue: f32,
+    /// Saturation multiplier (1 = unchanged).
+    pub saturation: f32,
+    /// Brightness (HSV value) multiplier (1 = unchanged).
+    pub brightness: f32,
+    /// Contrast around mid-gray (1 = unchanged).
+    pub contrast: f32,
+    /// Added to roughness.
+    pub roughness: f32,
+    /// Added to metallic.
+    pub metallic: f32,
+}
+
+impl Default for Adjustments {
+    fn default() -> Self {
+        Adjustments { hue: 0.0, saturation: 1.0, brightness: 1.0, contrast: 1.0, roughness: 0.0, metallic: 0.0 }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
     pub id: LayerId,
@@ -114,6 +150,16 @@ pub struct Layer {
     pub height_add: bool,
     pub fill: Material,
     pub generator: GeneratorParams,
+    /// Used by adjustment layers. Older project files don't have it.
+    #[serde(default)]
+    pub adjust: Adjustments,
+}
+
+impl Layer {
+    /// Fill and adjustment layers have no pixels of their own, only a mask.
+    pub fn is_mask_only(&self) -> bool {
+        self.kind != LayerKind::Paint
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +187,26 @@ pub struct Brush {
     pub spacing: f32,
     /// Fades the brush on surfaces turned away from the camera.
     pub angle_fade: f32,
+    /// Mirror strokes across the object's X, Y and Z symmetry planes.
+    pub symmetry: [bool; 3],
+    /// Brush alpha rotation, in degrees.
+    pub angle: f32,
+    /// Turn the alpha along the stroke direction (added to `angle`).
+    pub follow_stroke: bool,
+    /// Random rotation per dab, 0..1 (1 = any angle).
+    pub angle_jitter: f32,
+    /// Random size per dab, 0..1 (1 = down to zero).
+    pub size_jitter: f32,
+    /// Random offset per dab, in brush radii.
+    pub scatter: f32,
     pub material: Material,
+}
+
+impl Brush {
+    /// Symmetry axes as bits: 1 = X, 2 = Y, 4 = Z.
+    pub fn symmetry_bits(&self) -> u32 {
+        self.symmetry.iter().enumerate().map(|(i, &on)| (on as u32) << i).sum()
+    }
 }
 
 impl Default for Brush {
@@ -153,6 +218,12 @@ impl Default for Brush {
             opacity: 1.0,
             spacing: 0.15,
             angle_fade: 0.25,
+            symmetry: [false; 3],
+            angle: 0.0,
+            follow_stroke: false,
+            angle_jitter: 0.0,
+            size_jitter: 0.0,
+            scatter: 0.0,
             material: Material { color: [0.72, 0.12, 0.1], roughness: 0.4, metallic: 0.0, height: 0.6, enabled: [true, true, true, false] },
         }
     }
@@ -242,6 +313,7 @@ impl Document {
             name: match kind {
                 LayerKind::Paint => format!("Paint {n}"),
                 LayerKind::Fill => format!("Fill {n}"),
+                LayerKind::Adjustment => format!("Adjustment {n}"),
             },
             kind,
             visible: true,
@@ -250,6 +322,7 @@ impl Document {
             height_add: false,
             fill: Material::default(),
             generator: GeneratorParams::default(),
+            adjust: Adjustments::default(),
         }
     }
 

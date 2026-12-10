@@ -37,6 +37,20 @@ fn vs_mesh(v: MeshIn) -> VOut {
     return o;
 }
 
+// Wireframe overlay: mesh edges as lines, pulled slightly towards the camera so they win
+// the depth test against the surface they lie on.
+@vertex
+fn vs_wire(v: MeshIn) -> @builtin(position) vec4<f32> {
+    var clip = cam.view_proj * vec4<f32>(v.pos, 1.0);
+    clip.z = clip.z - 0.0004 * clip.w;
+    return clip;
+}
+
+@fragment
+fn fs_wire() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 0.55);
+}
+
 fn rotate_y(d: vec3<f32>, a: f32) -> vec3<f32> {
     let c = cos(a);
     let s = sin(a);
@@ -109,16 +123,29 @@ fn gray(v: f32) -> vec4<f32> {
     return vec4<f32>(l, 1.0);
 }
 
+fn clamp_len(v: vec2<f32>, m: f32) -> vec2<f32> {
+    let l = length(v);
+    return select(v, v * (m / l), l > m);
+}
+
 @fragment
 fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
     let res = cam.params.z;
-    let t = 1.0 / res;
-    let s0 = textureSample(mat0, samp, i.uv);
-    let s1 = textureSample(mat1, samp, i.uv);
-    let hl = textureSample(mat1, samp, i.uv - vec2<f32>(t, 0.0)).z;
-    let hr = textureSample(mat1, samp, i.uv + vec2<f32>(t, 0.0)).z;
-    let hu = textureSample(mat1, samp, i.uv - vec2<f32>(0.0, t)).z;
-    let hd = textureSample(mat1, samp, i.uv + vec2<f32>(0.0, t)).z;
+    // Height differences are taken one *sampled* texel apart: when the material is seen
+    // from far away (a coarser mip), the step widens and the slope is scaled back to
+    // per-texel units, so bumps keep their strength instead of flattening out.
+    // Pixel quads that straddle a UV seam see huge derivatives; clamping them keeps those
+    // pixels from jumping to a tiny mip (a visible line along the seam).
+    let gx = clamp_len(dpdx(i.uv), 16.0 / res);
+    let gy = clamp_len(dpdy(i.uv), 16.0 / res);
+    let t = clamp(max(length(gx), length(gy)), 1.0 / res, 4.0 / res);
+    let slope_scale = 1.0 / (t * res);
+    let s0 = textureSampleGrad(mat0, samp, i.uv, gx, gy);
+    let s1 = textureSampleGrad(mat1, samp, i.uv, gx, gy);
+    let hl = textureSampleGrad(mat1, samp, i.uv - vec2<f32>(t, 0.0), gx, gy).z;
+    let hr = textureSampleGrad(mat1, samp, i.uv + vec2<f32>(t, 0.0), gx, gy).z;
+    let hu = textureSampleGrad(mat1, samp, i.uv - vec2<f32>(0.0, t), gx, gy).z;
+    let hd = textureSampleGrad(mat1, samp, i.uv + vec2<f32>(0.0, t), gx, gy).z;
     let curv_tex = textureSample(bake1, samp, i.uv).w;
 
     let n_geo = normalize(i.normal);
@@ -126,8 +153,8 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
     tangent = normalize(tangent + vec3<f32>(1e-6));
     let bitangent = cross(n_geo, tangent) * i.tangent.w; // +V (image down)
     let k = cam.params.y * res / 20.0;
-    let dhdu = (hr - hl) * 0.5;
-    let dhdv = (hd - hu) * 0.5;
+    let dhdu = (hr - hl) * 0.5 * slope_scale;
+    let dhdv = (hd - hu) * 0.5 * slope_scale;
     let n = normalize(n_geo - k * (dhdu * tangent + dhdv * bitangent));
 
     let mode = u32(cam.params.x + 0.5);

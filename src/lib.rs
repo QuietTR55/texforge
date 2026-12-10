@@ -3,6 +3,7 @@
 /// Re-exported so the app, the engine and egui all share one wgpu version.
 pub use eframe::egui_wgpu::wgpu;
 
+pub mod alpha;
 pub mod camera;
 pub mod document;
 pub mod engine;

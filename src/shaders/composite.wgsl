@@ -5,10 +5,46 @@ struct LayerUniform {
     fill_color: vec4<f32>,  // sRGB rgb, a = color enabled
     fill_vals: vec4<f32>,   // roughness, metallic, height, _
     fill_en: vec4<f32>,     // roughness, metallic, height enabled
-    params: vec4<f32>,      // kind (0 paint, 1 fill), blend mode, opacity, height_add
+    params: vec4<f32>,      // kind (0 paint, 1 fill, 2 adjustment), blend mode, opacity, height_add
     gen: vec4<f32>,         // mode, level, contrast, invert
     gen2: vec4<f32>,        // noise scale, noise amount
+    adj: vec4<f32>,         // hue shift (turns), saturation, brightness, contrast
+    adj2: vec4<f32>,        // roughness offset, metallic offset
 };
+
+fn rgb_to_hsv(c: vec3<f32>) -> vec3<f32> {
+    let mx = max(c.r, max(c.g, c.b));
+    let mn = min(c.r, min(c.g, c.b));
+    let d = mx - mn;
+    var h = 0.0;
+    if (d > 1e-5) {
+        if (mx == c.r) {
+            h = (c.g - c.b) / d;
+        } else if (mx == c.g) {
+            h = 2.0 + (c.b - c.r) / d;
+        } else {
+            h = 4.0 + (c.r - c.g) / d;
+        }
+        h = fract(h / 6.0);
+    }
+    let s = select(0.0, d / mx, mx > 1e-5);
+    return vec3<f32>(h, s, mx);
+}
+
+fn hsv_to_rgb(c: vec3<f32>) -> vec3<f32> {
+    let k = vec3<f32>(5.0, 3.0, 1.0);
+    let p = (k + c.x * 6.0) % vec3<f32>(6.0);
+    return c.z - c.z * c.y * clamp(min(p, 4.0 - p), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn adjust_color(c: vec3<f32>) -> vec3<f32> {
+    var hsv = rgb_to_hsv(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)));
+    hsv.x = fract(hsv.x + lu.adj.x + 1.0);
+    hsv.y = clamp(hsv.y * lu.adj.y, 0.0, 1.0);
+    hsv.z = hsv.z * lu.adj.z;
+    let rgb = hsv_to_rgb(hsv);
+    return clamp((rgb - 0.5) * lu.adj.w + 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
+}
 
 @group(0) @binding(0) var<uniform> lu: LayerUniform;
 @group(0) @binding(1) var prev0: texture_2d<f32>;
@@ -47,6 +83,7 @@ fn generator(p: vec2<i32>) -> f32 {
         case 1u: { feature = clamp((b1.w - 0.5) * 2.0, 0.0, 1.0); }
         case 2u: { feature = clamp((0.5 - b1.w) * 2.0, 0.0, 1.0); }
         case 3u: { feature = clamp(b1.y, 0.0, 1.0); }
+        case 5u: { feature = clamp(b0.y * 0.5 + 0.5, 0.0, 1.0); }
         default: { feature = noise; }
     }
     if (mode != 4u) {
@@ -99,6 +136,15 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> CompOut {
     }
 
     var o: CompOut;
+    if (lu.params.x > 1.5) {
+        // Adjustment: change what's below, as far as the mask (and generator) reach.
+        mask = mask * generator(p);
+        o.o0 = vec4<f32>(mix(c0.rgb, adjust_color(c0.rgb), mask), 1.0);
+        let ar = clamp(c1.x + lu.adj2.x, 0.0, 1.0);
+        let am = clamp(c1.y + lu.adj2.y, 0.0, 1.0);
+        o.o1 = vec4<f32>(mix(c1.x, ar, mask), mix(c1.y, am, mask), c1.z, 1.0);
+        return o;
+    }
     let blended = blend_color(u32(lu.params.y + 0.5), c0.rgb, col);
     o.o0 = vec4<f32>(mix(c0.rgb, blended, col_a * mask), 1.0);
     let r = mix(c1.x, rough, rough_a * mask);

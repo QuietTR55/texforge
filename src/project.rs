@@ -1,6 +1,6 @@
 //! Project files: a folder with `project.json`, the mesh and one PNG per layer texture.
 
-use crate::document::{Document, Layer, LayerId, LayerKind};
+use crate::document::{Document, Layer, LayerId};
 use crate::engine::{Engine, LayerPixels};
 use crate::mesh::Mesh;
 use anyhow::{bail, Context, Result};
@@ -32,6 +32,10 @@ pub fn builtin_mesh(name: &str) -> Result<Mesh> {
         _ => bail!("unknown built-in mesh '{name}'"),
     }
 }
+
+/// Version written into `project.json`. Bump it when the format changes, and teach
+/// `load_project` to upgrade older files.
+pub const PROJECT_VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 struct ProjectFile {
@@ -72,7 +76,7 @@ pub fn save_project(dir: &Path, engine: &Engine, doc: &Document, mesh: &MeshSour
     for layer in &doc.layers {
         let Some(px) = engine.read_layer(layer.id) else { continue };
         let base = dir.join(format!("layer_{}", layer.id));
-        if layer.kind == LayerKind::Paint {
+        if !layer.is_mask_only() {
             RgbaImage::from_raw(n, n, px.a).context("layer a")?.save(base.with_extension("a.png"))?;
             RgbaImage::from_raw(n, n, px.b).context("layer b")?.save(base.with_extension("b.png"))?;
             let hf: &[f16] = bytemuck::cast_slice(&px.h);
@@ -83,15 +87,27 @@ pub fn save_project(dir: &Path, engine: &Engine, doc: &Document, mesh: &MeshSour
         }
         GrayImage::from_raw(n, n, px.mask).context("mask")?.save(base.with_extension("mask.png"))?;
     }
-    let pf = ProjectFile { version: 1, resolution: n, mesh, layers: doc.layers.clone(), next_id: doc.next_id };
+    let pf = ProjectFile { version: PROJECT_VERSION, resolution: n, mesh, layers: doc.layers.clone(), next_id: doc.next_id };
     std::fs::write(dir.join("project.json"), serde_json::to_string_pretty(&pf)?)?;
     Ok(())
 }
 
 pub fn load_project(dir: &Path) -> Result<LoadedProject> {
-    let pf: ProjectFile = serde_json::from_str(
-        &std::fs::read_to_string(dir.join("project.json")).context("project.json not found in folder")?,
-    )?;
+    let text = std::fs::read_to_string(dir.join("project.json")).context("project.json not found in folder")?;
+    // Check the version before the rest, so a newer project gets a clear message rather than
+    // a parse error about some field.
+    #[derive(Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    let v: Version = serde_json::from_str(&text).context("project.json has no version")?;
+    if v.version > PROJECT_VERSION {
+        bail!(
+            "this project was saved by a newer TexForge (format {}, this build reads up to {PROJECT_VERSION})",
+            v.version
+        );
+    }
+    let pf: ProjectFile = serde_json::from_str(&text).context("reading project.json")?;
     let mesh_source = match pf.mesh {
         MeshSource::File(p) if p.is_relative() => MeshSource::File(dir.join(p)),
         m => m,
@@ -103,7 +119,7 @@ pub fn load_project(dir: &Path) -> Result<LoadedProject> {
         let base = dir.join(format!("layer_{}", layer.id));
         let mask = image::open(base.with_extension("mask.png"))?.to_luma8();
         let mut px = LayerPixels { size: n, a: Vec::new(), b: Vec::new(), h: Vec::new(), mask: mask.into_raw() };
-        if layer.kind == LayerKind::Paint {
+        if !layer.is_mask_only() {
             px.a = image::open(base.with_extension("a.png"))?.to_rgba8().into_raw();
             px.b = image::open(base.with_extension("b.png"))?.to_rgba8().into_raw();
             let h = image::open(base.with_extension("h.png"))?.to_luma_alpha16().into_raw();
@@ -118,4 +134,59 @@ pub fn load_project(dir: &Path) -> Result<LoadedProject> {
         next_id: pf.next_id,
     };
     Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels })
+}
+
+/// Which channel an imported image fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportChannel {
+    BaseColor,
+    Roughness,
+    Metallic,
+    Height,
+}
+
+impl ImportChannel {
+    pub const ALL: [ImportChannel; 4] =
+        [ImportChannel::BaseColor, ImportChannel::Roughness, ImportChannel::Metallic, ImportChannel::Height];
+    pub fn label(self) -> &'static str {
+        match self {
+            ImportChannel::BaseColor => "Base color",
+            ImportChannel::Roughness => "Roughness",
+            ImportChannel::Metallic => "Metallic",
+            ImportChannel::Height => "Height",
+        }
+    }
+}
+
+/// Turns an existing texture map into paint-layer pixels at `res`×`res`: the chosen channel
+/// is fully opaque, every other channel is left empty (transparent). Grayscale maps use
+/// luminance; base color keeps the image's alpha.
+pub fn import_map(path: &Path, channel: ImportChannel, res: u32) -> Result<LayerPixels> {
+    let img = image::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let img = if img.width() != res || img.height() != res {
+        img.resize_exact(res, res, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let n = (res * res) as usize;
+    let mut a = vec![0u8; n * 4];
+    let mut b = vec![0u8; n * 4];
+    let mut h = vec![f16::ZERO; n * 2];
+    match channel {
+        ImportChannel::BaseColor => a = img.to_rgba8().into_raw(),
+        ImportChannel::Roughness | ImportChannel::Metallic => {
+            let (v, a_) = if channel == ImportChannel::Roughness { (0, 2) } else { (1, 3) };
+            for (i, l) in img.to_luma8().into_raw().into_iter().enumerate() {
+                b[i * 4 + v] = l;
+                b[i * 4 + a_] = 255;
+            }
+        }
+        ImportChannel::Height => {
+            for (i, l) in img.to_luma16().into_raw().into_iter().enumerate() {
+                h[i * 2] = f16::from_f32(l as f32 / 65535.0);
+                h[i * 2 + 1] = f16::ONE;
+            }
+        }
+    }
+    Ok(LayerPixels { size: res, a, b, h: bytemuck::cast_slice(&h).to_vec(), mask: vec![255; n] })
 }

@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: clippy + tests (software Vulkan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install lavapipe (software Vulkan) and windowing headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers libvulkan1 vulkan-tools \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libgtk-3-dev
+      - name: Clippy
+        run: cargo clippy --release --all-targets -- -D warnings
+      - name: Tests
+        # GPU tests skip silently without an adapter; on CI that would hide regressions.
+        run: |
+          cargo test --release -- --nocapture 2>&1 | tee test.log
+          test "${PIPESTATUS[0]}" -eq 0
+          if grep -q "no GPU adapter, skipping" test.log; then
+            echo "::error::GPU tests were skipped: no Vulkan adapter found"
+            exit 1
+          fi
+      - name: Headless demo
+        run: cargo run --release --bin texforge-headless out/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: headless-demo
+          path: out/
+
+  build:
+    name: build (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --all-targets

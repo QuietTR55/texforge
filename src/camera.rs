@@ -1,6 +1,6 @@
 use glam::{Mat4, Vec3};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrbitCamera {
     pub yaw: f32,
     pub pitch: f32,
@@ -39,6 +39,16 @@ impl OrbitCamera {
         proj * view
     }
 
+    /// World-space ray (origin, unit direction) through a viewport pixel.
+    pub fn ray(&self, x: f32, y: f32, width: f32, height: f32) -> (Vec3, Vec3) {
+        let inv = self.view_proj(width / height.max(1.0)).inverse();
+        let ndc_x = x / width * 2.0 - 1.0;
+        let ndc_y = 1.0 - y / height * 2.0;
+        let near = inv.project_point3(Vec3::new(ndc_x, ndc_y, 0.0));
+        let far = inv.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
+        (near, (far - near).normalize())
+    }
+
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         self.yaw -= dx * 0.008;
         self.pitch = (self.pitch + dy * 0.008).clamp(-1.55, 1.55);
@@ -56,6 +66,17 @@ impl OrbitCamera {
 
     pub fn zoom(&mut self, scroll: f32) {
         self.distance = (self.distance * (-scroll * 0.0015).exp()).clamp(0.05, 100.0);
+    }
+
+    /// Snaps to an axis view, keeping distance and target. `axis`: 0 = front (+Z),
+    /// 1 = right (+X), 2 = top (+Y); `opposite` looks from the other side.
+    pub fn axis_view(&mut self, axis: usize, opposite: bool) {
+        let flip = if opposite { std::f32::consts::PI } else { 0.0 };
+        match axis {
+            0 => (self.yaw, self.pitch) = (flip, 0.0),
+            1 => (self.yaw, self.pitch) = (std::f32::consts::FRAC_PI_2 + flip, 0.0),
+            _ => (self.yaw, self.pitch) = (0.0, if opposite { -1.55 } else { 1.55 }),
+        }
     }
 
     pub fn frame(&mut self) {

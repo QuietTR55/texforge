@@ -23,7 +23,9 @@ pub const FMT_VIEWPORT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrg
 const FMT_DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 pub const MAX_DABS: usize = 128;
-const MAX_UNDO: usize = 32;
+const MAX_UNDO: usize = 64;
+/// Default cap on GPU memory held by undo history.
+pub const DEFAULT_UNDO_BUDGET: u64 = 1536 << 20;
 const DILATE_RADIUS: u8 = 12;
 
 const SHADER_COMMON: &str = include_str!("shaders/common.wgsl");
@@ -38,7 +40,11 @@ struct PaintUniform {
     cam_pos: [f32; 4],
     viewport: [f32; 4],
     params: [f32; 4],
+    /// x: 1 if a brush alpha is set, y: its size in texels
+    alpha: [f32; 4],
     dabs: [[f32; 4]; MAX_DABS],
+    /// Per dab: x = rotation in radians
+    dabs2: [[f32; 4]; MAX_DABS],
 }
 
 #[repr(C)]
@@ -59,6 +65,8 @@ struct LayerUniform {
     params: [f32; 4],
     gen: [f32; 4],
     gen2: [f32; 4],
+    adj: [f32; 4],
+    adj2: [f32; 4],
 }
 
 #[repr(C)]
@@ -92,6 +100,35 @@ const LAYER_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
     .union(wgpu::TextureUsages::COPY_SRC)
     .union(wgpu::TextureUsages::COPY_DST);
 
+/// A square texture with a full mip chain. Its `view` covers every level (for sampling).
+fn create_mip_tex(device: &wgpu::Device, label: &str, size: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> Tex {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        mip_level_count: size.ilog2() + 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Tex { texture, view, format, width: size, height: size }
+}
+
+/// One view per mip level, for rendering into each level.
+fn mip_views(tex: &Tex) -> Vec<wgpu::TextureView> {
+    (0..tex.texture.mip_level_count())
+        .map(|level| {
+            tex.texture.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
 fn create_tex(device: &wgpu::Device, label: &str, w: u32, h: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> Tex {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
@@ -115,6 +152,19 @@ pub struct LayerGpu {
     uniform: wgpu::Buffer,
 }
 
+impl Tex {
+    /// GPU memory of the top level.
+    pub fn bytes(&self) -> u64 {
+        self.width as u64 * self.height as u64 * self.format.block_copy_size(None).unwrap_or(4) as u64
+    }
+}
+
+impl LayerGpu {
+    pub fn bytes(&self) -> u64 {
+        self.a.bytes() + self.b.bytes() + self.h.bytes() + self.mask.bytes()
+    }
+}
+
 /// Raw pixels of one layer, used for saving/loading projects.
 pub struct LayerPixels {
     pub size: u32,
@@ -134,6 +184,16 @@ struct Snapshot {
     textures: Vec<Tex>,
 }
 
+impl UndoEntry {
+    /// GPU memory this step keeps alive.
+    fn bytes(&self) -> u64 {
+        match self {
+            UndoEntry::Pixels(s) => s.textures.iter().map(Tex::bytes).sum(),
+            UndoEntry::Layers { stash, .. } => stash.values().map(LayerGpu::bytes).sum(),
+        }
+    }
+}
+
 /// One step of undo history. Applying an entry swaps its contents with the live state, so
 /// the same entry then serves as the redo (or undo) step.
 enum UndoEntry {
@@ -144,13 +204,15 @@ enum UndoEntry {
     Layers { layers: Vec<Layer>, selected: Option<LayerId>, stash: HashMap<LayerId, LayerGpu> },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Dab {
     /// Viewport pixel coordinates.
     pub x: f32,
     pub y: f32,
     pub radius: f32,
     pub strength: f32,
+    /// Rotation of the brush alpha, in radians (no effect without an alpha).
+    pub angle: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -159,11 +221,13 @@ pub struct ViewSettings {
     pub normal_strength: f32,
     pub exposure: f32,
     pub env_rotation: f32,
+    /// Draw mesh edges over the surface.
+    pub wireframe: bool,
 }
 
 impl Default for ViewSettings {
     fn default() -> Self {
-        ViewSettings { mode: ViewMode::Material, normal_strength: 1.0, exposure: 1.0, env_rotation: 0.0 }
+        ViewSettings { mode: ViewMode::Material, normal_strength: 1.0, exposure: 1.0, env_rotation: 0.0, wireframe: false }
     }
 }
 
@@ -182,6 +246,9 @@ struct MeshGpu {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
     index_count: u32,
+    /// Unique triangle edges as a line list, for the wireframe overlay.
+    edge_buf: wgpu::Buffer,
+    edge_count: u32,
 }
 
 struct Pipelines {
@@ -191,7 +258,9 @@ struct Pipelines {
     apply_mask: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
     dilate: wgpu::RenderPipeline,
+    mip: wgpu::RenderPipeline,
     vp_mesh: wgpu::RenderPipeline,
+    vp_wire: wgpu::RenderPipeline,
     vp_background: wgpu::RenderPipeline,
     blit_module: wgpu::ShaderModule,
     blit_layout: wgpu::PipelineLayout,
@@ -204,6 +273,7 @@ struct Layouts {
     apply: wgpu::BindGroupLayout,
     composite: wgpu::BindGroupLayout,
     dilate: wgpu::BindGroupLayout,
+    mip: wgpu::BindGroupLayout,
     viewport: wgpu::BindGroupLayout,
     blit: wgpu::BindGroupLayout,
 }
@@ -217,6 +287,8 @@ pub struct Engine {
     layouts: Layouts,
     pipes: Pipelines,
     linear_sampler: wgpu::Sampler,
+    /// Trilinear + anisotropic, for the viewport's material lookups.
+    mip_sampler: wgpu::Sampler,
 
     bake0: Tex,
     bake1: Tex,
@@ -224,8 +296,13 @@ pub struct Engine {
     accum: [[Tex; 2]; 2],
     pub mat0: Tex,
     pub mat1: Tex,
+    /// One single-level view per mip of `mat0` / `mat1`, to render the mip chain into.
+    mat_mips: [Vec<wgpu::TextureView>; 2],
     stroke_mask: Tex,
     dummy: [Tex; 3],
+    /// R8 stamp with mips; 1×1 white when the brush has no alpha.
+    brush_alpha: Tex,
+    has_brush_alpha: bool,
 
     pub layers: HashMap<LayerId, LayerGpu>,
 
@@ -245,6 +322,12 @@ pub struct Engine {
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
     pub composite_dirty: bool,
+    /// Most GPU memory (bytes) the undo + redo history may hold. The oldest steps are
+    /// dropped past it; the newest step is always kept.
+    pub undo_budget: u64,
+    /// Bumped by every change to the project's content (strokes, layer changes, undo/redo,
+    /// mesh or resolution changes). Compare with a saved value to detect unsaved work.
+    pub revision: u64,
 }
 
 // --------------------------------------------------------------------------------------------
@@ -341,6 +424,10 @@ struct PipeDesc<'a> {
 }
 
 fn make_pipeline(device: &wgpu::Device, d: PipeDesc) -> wgpu::RenderPipeline {
+    make_pipeline_with(device, d, wgpu::PrimitiveTopology::TriangleList)
+}
+
+fn make_pipeline_with(device: &wgpu::Device, d: PipeDesc, topology: wgpu::PrimitiveTopology) -> wgpu::RenderPipeline {
     let vbufs = [Some(vertex_layout())];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(d.label),
@@ -352,7 +439,7 @@ fn make_pipeline(device: &wgpu::Device, d: PipeDesc) -> wgpu::RenderPipeline {
             buffers: if d.mesh { &vbufs } else { &[] },
         },
         primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
+            topology,
             cull_mode: None,
             ..Default::default()
         },
@@ -426,7 +513,7 @@ impl Engine {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, mesh: Mesh, res: u32) -> Engine {
         let layouts = Layouts {
             empty: bgl(&device, "empty", &[]),
-            dab: bgl(&device, "dab", &[Bind::Uniform, Bind::TexDepth]),
+            dab: bgl(&device, "dab", &[Bind::Uniform, Bind::TexDepth, Bind::TexFilter, Bind::Sampler]),
             apply: bgl(&device, "apply", &[Bind::Uniform, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad]),
             composite: bgl(
                 &device,
@@ -444,6 +531,7 @@ impl Engine {
                 ],
             ),
             dilate: bgl(&device, "dilate", &[Bind::TexLoad, Bind::TexLoad, Bind::TexUint]),
+            mip: bgl(&device, "mip", &[Bind::TexLoad]),
             viewport: bgl(
                 &device,
                 "viewport",
@@ -459,12 +547,14 @@ impl Engine {
         let m_dil = shader(&device, "dilate", include_str!("shaders/dilate.wgsl"));
         let m_vp = shader(&device, "viewport", include_str!("shaders/viewport.wgsl"));
         let m_blit = shader(&device, "blit", include_str!("shaders/blit.wgsl"));
+        let m_mip = shader(&device, "mip", include_str!("shaders/mip.wgsl"));
 
         let l_empty = layout(&device, &layouts.empty);
         let l_dab = layout(&device, &layouts.dab);
         let l_apply = layout(&device, &layouts.apply);
         let l_comp = layout(&device, &layouts.composite);
         let l_dil = layout(&device, &layouts.dilate);
+        let l_mip = layout(&device, &layouts.mip);
         let l_vp = layout(&device, &layouts.viewport);
         let l_blit = layout(&device, &layouts.blit);
 
@@ -546,6 +636,16 @@ impl Engine {
                 targets: &[target(FMT_MAT), target(FMT_MAT)],
                 depth: None,
             }),
+            mip: make_pipeline(&device, PipeDesc {
+                label: "mip",
+                layout: &l_mip,
+                module: &m_mip,
+                vs: "vs_fullscreen",
+                fs: "fs_downsample",
+                mesh: false,
+                targets: &[target(FMT_MAT)],
+                depth: None,
+            }),
             vp_mesh: make_pipeline(&device, PipeDesc {
                 label: "viewport_mesh",
                 layout: &l_vp,
@@ -556,6 +656,24 @@ impl Engine {
                 targets: &[target(FMT_VIEWPORT)],
                 depth: Some(depth_test(true, wgpu::CompareFunction::Less)),
             }),
+            vp_wire: make_pipeline_with(
+                &device,
+                PipeDesc {
+                    label: "viewport_wire",
+                    layout: &l_vp,
+                    module: &m_vp,
+                    vs: "vs_wire",
+                    fs: "fs_wire",
+                    mesh: true,
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: FMT_VIEWPORT,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    depth: Some(depth_test(false, wgpu::CompareFunction::LessEqual)),
+                },
+                wgpu::PrimitiveTopology::LineList,
+            ),
             vp_background: make_pipeline(&device, PipeDesc {
                 label: "viewport_bg",
                 layout: &l_vp,
@@ -579,6 +697,16 @@ impl Engine {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let mip_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("trilinear"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
 
         let ubuf = |label: &str, size: usize| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -599,8 +727,16 @@ impl Engine {
             create_tex(&device, "dummy_h", 1, 1, FMT_H, LAYER_USAGE),
         ];
 
+        let brush_alpha = create_tex(&device, "brush_alpha", 1, 1, FMT_MASK, LAYER_USAGE);
+        queue.write_texture(
+            brush_alpha.texture.as_image_copy(),
+            &[255],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(1), rows_per_image: None },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
         let mesh_gpu = Self::upload_mesh(&device, &mesh);
         let rt = Self::create_res_targets(&device, res);
+        let mat_mips = [mip_views(&rt.4), mip_views(&rt.5)];
 
         let mut engine = Engine {
             device,
@@ -611,14 +747,18 @@ impl Engine {
             layouts,
             pipes,
             linear_sampler,
+            mip_sampler,
             bake0: rt.0,
             bake1: rt.1,
             nearest: rt.2,
             accum: rt.3,
             mat0: rt.4,
             mat1: rt.5,
+            mat_mips,
             stroke_mask: rt.6,
             dummy,
+            brush_alpha,
+            has_brush_alpha: false,
             layers: HashMap::new(),
             vp_color: None,
             vp_ui_view: None,
@@ -633,6 +773,8 @@ impl Engine {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             composite_dirty: true,
+            undo_budget: DEFAULT_UNDO_BUDGET,
+            revision: 0,
         };
         engine.prepare_blit_pipelines();
         engine.bake();
@@ -640,7 +782,22 @@ impl Engine {
     }
 
     fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> MeshGpu {
+        let mut seen = HashSet::new();
+        let mut edges: Vec<u32> = Vec::new();
+        for t in mesh.indices.as_chunks::<3>().0 {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                if seen.insert((a.min(b), a.max(b))) {
+                    edges.extend([a, b]);
+                }
+            }
+        }
         MeshGpu {
+            edge_buf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("edges"),
+                contents: bytemuck::cast_slice(&edges),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            edge_count: edges.len() as u32,
             vbuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("vertices"),
                 contents: bytemuck::cast_slice(&mesh.vertices),
@@ -665,8 +822,8 @@ impl Engine {
             create_tex(device, "bake1", res, res, FMT_BAKE, rt_rb),
             create_tex(device, "nearest", res, res, FMT_NEAREST, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST),
             [[acc("accum_a0"), acc("accum_a1")], [acc("accum_b0"), acc("accum_b1")]],
-            create_tex(device, "mat0", res, res, FMT_MAT, rt_rb),
-            create_tex(device, "mat1", res, res, FMT_MAT, rt_rb),
+            create_mip_tex(device, "mat0", res, FMT_MAT, rt_rb),
+            create_mip_tex(device, "mat1", res, FMT_MAT, rt_rb),
             create_tex(device, "stroke", res, res, FMT_STROKE, rt),
         )
     }
@@ -679,6 +836,7 @@ impl Engine {
         self.mesh_gpu = Self::upload_mesh(&self.device, &mesh);
         self.mesh = mesh;
         self.bake();
+        self.revision += 1;
     }
 
     /// Bakes object-space position/normal/curvature into UV space and rebuilds the
@@ -738,7 +896,7 @@ impl Engine {
                 create_tex(d, "layer_b", w, w, FMT_B, LAYER_USAGE),
                 create_tex(d, "layer_h", w, w, FMT_H, LAYER_USAGE),
             ),
-            LayerKind::Fill => (
+            LayerKind::Fill | LayerKind::Adjustment => (
                 create_tex(d, "fill_a", 1, 1, FMT_A, LAYER_USAGE),
                 create_tex(d, "fill_b", 1, 1, FMT_B, LAYER_USAGE),
                 create_tex(d, "fill_h", 1, 1, FMT_H, LAYER_USAGE),
@@ -788,9 +946,9 @@ impl Engine {
             }
         }
         for id in keep {
-            if !self.layers.contains_key(&id) {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.layers.entry(id) {
                 if let Some(gpu) = stash.remove(&id) {
-                    self.layers.insert(id, gpu);
+                    e.insert(gpu);
                 }
             }
         }
@@ -842,11 +1000,28 @@ impl Engine {
     }
 
     fn push_undo(&mut self, entry: UndoEntry) {
+        self.revision += 1;
         self.undo_stack.push(entry);
-        if self.undo_stack.len() > MAX_UNDO {
-            self.undo_stack.remove(0);
-        }
         self.redo_stack.clear();
+        self.trim_history();
+    }
+
+    /// Drops the oldest undo steps until the history fits `MAX_UNDO` and `undo_budget`.
+    pub fn trim_history(&mut self) {
+        let mut total = self.history_bytes();
+        let mut drop = 0;
+        while self.undo_stack.len() - drop > 1
+            && (self.undo_stack.len() - drop > MAX_UNDO || total > self.undo_budget)
+        {
+            total -= self.undo_stack[drop].bytes();
+            drop += 1;
+        }
+        self.undo_stack.drain(..drop);
+    }
+
+    /// GPU memory held by undo and redo history.
+    pub fn history_bytes(&self) -> u64 {
+        self.undo_stack.iter().chain(&self.redo_stack).map(UndoEntry::bytes).sum()
     }
 
     /// Fills or inverts a layer mask (undoable). `value`: Some(v) fills, None inverts.
@@ -889,6 +1064,41 @@ impl Engine {
         true
     }
 
+    /// Sets the stamp that shapes every dab, or goes back to the round brush with `None`.
+    pub fn set_brush_alpha(&mut self, alpha: Option<&crate::alpha::BrushAlpha>) {
+        let Some(alpha) = alpha else {
+            self.has_brush_alpha = false;
+            return;
+        };
+        let mips = alpha.mips();
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("brush_alpha"),
+            size: wgpu::Extent3d { width: alpha.size, height: alpha.size, depth_or_array_layers: 1 },
+            mip_level_count: mips.len() as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FMT_MASK,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (level, (size, px)) in mips.iter().enumerate() {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                px,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(*size), rows_per_image: None },
+                wgpu::Extent3d { width: *size, height: *size, depth_or_array_layers: 1 },
+            );
+        }
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.brush_alpha = Tex { texture, view, format: FMT_MASK, width: alpha.size, height: alpha.size };
+        self.has_brush_alpha = true;
+    }
+
     pub fn is_stroking(&self) -> bool {
         self.stroke.is_some()
     }
@@ -904,12 +1114,19 @@ impl Engine {
             u.view_proj = view.view_proj.to_cols_array_2d();
             u.cam_pos = [view.eye.x, view.eye.y, view.eye.z, 1.0];
             u.viewport = [view.width as f32, view.height as f32, view.near, view.far];
-            u.params = [brush.hardness, brush.angle_fade, 0.0, 0.0];
+            u.params = [brush.hardness, brush.angle_fade, brush.symmetry_bits() as f32, 0.0];
+            u.alpha = [self.has_brush_alpha as u32 as f32, self.brush_alpha.width as f32, 0.0, 0.0];
             for (i, d) in chunk.iter().enumerate() {
                 u.dabs[i] = [d.x, d.y, d.radius, d.strength];
+                u.dabs2[i] = [d.angle, 0.0, 0.0, 0.0];
             }
             self.queue.write_buffer(&self.paint_buf, 0, bytemuck::bytes_of(&u));
-            let bg = bind_group(&self.device, &self.layouts.dab, &[Res::Buf(&self.paint_buf), Res::View(&vp_depth.view)]);
+            let bg = bind_group(&self.device, &self.layouts.dab, &[
+                Res::Buf(&self.paint_buf),
+                Res::View(&vp_depth.view),
+                Res::View(&self.brush_alpha.view),
+                Res::Samp(&self.mip_sampler),
+            ]);
             let mut enc = self.device.create_command_encoder(&Default::default());
             {
                 let mut pass = begin_pass(&mut enc, "dabs", &[color_attachment(&self.stroke_mask.view, None)], None);
@@ -1013,6 +1230,7 @@ impl Engine {
     pub fn undo(&mut self, doc: &mut Document) -> bool {
         while let Some(mut e) = self.undo_stack.pop() {
             if self.swap_entry(&mut e, doc) {
+                self.revision += 1;
                 self.redo_stack.push(e);
                 return true;
             }
@@ -1023,6 +1241,7 @@ impl Engine {
     pub fn redo(&mut self, doc: &mut Document) -> bool {
         while let Some(mut e) = self.redo_stack.pop() {
             if self.swap_entry(&mut e, doc) {
+                self.revision += 1;
                 self.undo_stack.push(e);
                 return true;
             }
@@ -1089,12 +1308,21 @@ impl Engine {
             let mut pass = begin_pass(
                 &mut enc,
                 "dilate",
-                &[color_attachment(&self.mat0.view, None), color_attachment(&self.mat1.view, None)],
+                &[color_attachment(&self.mat_mips[0][0], None), color_attachment(&self.mat_mips[1][0], None)],
                 None,
             );
             pass.set_pipeline(&self.pipes.dilate);
             pass.set_bind_group(0, &bg, &[]);
             pass.draw(0..3, 0..1);
+        }
+        for views in &self.mat_mips {
+            for pair in views.windows(2) {
+                let bg = bind_group(&self.device, &self.layouts.mip, &[Res::View(&pair[0])]);
+                let mut pass = begin_pass(&mut enc, "mip", &[color_attachment(&pair[1], None)], None);
+                pass.set_pipeline(&self.pipes.mip);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
         self.queue.submit([enc.finish()]);
         self.composite_dirty = false;
@@ -1151,7 +1379,7 @@ impl Engine {
         self.queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&u));
         let bg = bind_group(&self.device, &self.layouts.viewport, &[
             Res::Buf(&self.camera_buf),
-            Res::Samp(&self.linear_sampler),
+            Res::Samp(&self.mip_sampler),
             Res::View(&self.mat0.view),
             Res::View(&self.mat1.view),
             Res::View(&self.bake1.view),
@@ -1177,6 +1405,11 @@ impl Engine {
             pass.set_vertex_buffer(0, self.mesh_gpu.vbuf.slice(..));
             pass.set_index_buffer(self.mesh_gpu.ibuf.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.mesh_gpu.index_count, 0, 0..1);
+            if settings.wireframe && self.mesh_gpu.edge_count > 0 {
+                pass.set_pipeline(&self.pipes.vp_wire);
+                pass.set_index_buffer(self.mesh_gpu.edge_buf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.mesh_gpu.edge_count, 0, 0..1);
+            }
         }
         self.queue.submit([enc.finish()]);
         // Painting must not use a camera that changed mid-stroke.
@@ -1234,36 +1467,57 @@ impl Engine {
         self.blit_pipeline(FMT_MASK, "fs_invert");
     }
 
-    /// Changes texture resolution, resampling every layer.
+    /// A copy of `src` resampled to `res`×`res`. 1×1 textures (fill-layer placeholders) are
+    /// returned as plain copies, since they hold no pixels.
+    fn resampled(&self, src: &Tex, res: u32) -> Tex {
+        let size = if src.width == 1 { 1 } else { res };
+        let t = create_tex(&self.device, "resampled", size, size, src.format, LAYER_USAGE);
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        if size == 1 {
+            copy_tex(&mut enc, src, &t);
+        } else {
+            self.blit(&mut enc, src, &t, "fs_resample");
+        }
+        self.queue.submit([enc.finish()]);
+        t
+    }
+
+    fn resample_layer(&self, l: &mut LayerGpu, res: u32) {
+        l.a = self.resampled(&l.a, res);
+        l.b = self.resampled(&l.b, res);
+        l.h = self.resampled(&l.h, res);
+        l.mask = self.resampled(&l.mask, res);
+    }
+
+    /// Changes texture resolution, resampling every layer and every layer snapshot in the
+    /// undo history, so the history survives the change.
     pub fn set_resolution(&mut self, res: u32) {
         if res == self.res {
             return;
         }
+        self.end_stroke();
         self.prepare_blit_pipelines();
-        let ids: Vec<LayerId> = self.layers.keys().copied().collect();
-        for id in ids {
-            let mut fresh = Vec::new();
-            {
-                let l = &self.layers[&id];
-                let paint = l.a.width > 1;
-                let srcs: Vec<&Tex> = if paint { vec![&l.a, &l.b, &l.h, &l.mask] } else { vec![&l.mask] };
-                for s in srcs {
-                    let t = create_tex(&self.device, "resampled", res, res, s.format, LAYER_USAGE);
-                    let mut enc = self.device.create_command_encoder(&Default::default());
-                    self.blit(&mut enc, s, &t, "fs_resample");
-                    self.queue.submit([enc.finish()]);
-                    fresh.push(t);
+        let mut layers = std::mem::take(&mut self.layers);
+        for l in layers.values_mut() {
+            self.resample_layer(l, res);
+        }
+        self.layers = layers;
+        let mut stacks = [std::mem::take(&mut self.undo_stack), std::mem::take(&mut self.redo_stack)];
+        for entry in stacks.iter_mut().flatten() {
+            match entry {
+                UndoEntry::Pixels(snap) => {
+                    for t in snap.textures.iter_mut() {
+                        *t = self.resampled(t, res);
+                    }
+                }
+                UndoEntry::Layers { stash, .. } => {
+                    for l in stash.values_mut() {
+                        self.resample_layer(l, res);
+                    }
                 }
             }
-            let l = self.layers.get_mut(&id).unwrap();
-            let mut it = fresh.into_iter();
-            if l.a.width > 1 {
-                l.a = it.next().unwrap();
-                l.b = it.next().unwrap();
-                l.h = it.next().unwrap();
-            }
-            l.mask = it.next().unwrap();
         }
+        [self.undo_stack, self.redo_stack] = stacks;
         self.res = res;
         let rt = Self::create_res_targets(&self.device, res);
         self.bake0 = rt.0;
@@ -1272,10 +1526,11 @@ impl Engine {
         self.accum = rt.3;
         self.mat0 = rt.4;
         self.mat1 = rt.5;
+        self.mat_mips = [mip_views(&self.mat0), mip_views(&self.mat1)];
         self.stroke_mask = rt.6;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
         self.bake();
+        self.trim_history();
+        self.revision += 1;
     }
 
     // ----------------------------------------------------------------------------------------
@@ -1326,6 +1581,51 @@ impl Engine {
         );
     }
 
+    /// One texel of a texture's top mip level, as raw bytes.
+    fn read_texel(&self, tex: &Tex, x: u32, y: u32) -> Vec<u8> {
+        let bpp = tex.format.block_copy_size(None).unwrap_or(4);
+        let row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("texel"),
+            size: row as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: x.min(tex.width - 1), y: y.min(tex.height - 1), z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+            },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |r| r.expect("map failed"));
+        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll failed");
+        let out = slice.get_mapped_range().expect("mapped range")[..bpp as usize].to_vec();
+        buf.unmap();
+        out
+    }
+
+    /// The composited material at a UV coordinate: (sRGB color, roughness, metallic, height).
+    /// Composite first if the layers changed.
+    pub fn sample_material(&self, uv: [f32; 2]) -> ([f32; 3], f32, f32, f32) {
+        let n = self.res as f32;
+        let (x, y) = ((uv[0] * n).clamp(0.0, n - 1.0) as u32, (uv[1] * n).clamp(0.0, n - 1.0) as u32);
+        let a = self.read_texel(&self.mat0, x, y);
+        let b = self.read_texel(&self.mat1, x, y);
+        let a: &[half::f16] = bytemuck::cast_slice(&a);
+        let b: &[half::f16] = bytemuck::cast_slice(&b);
+        ([a[0].to_f32(), a[1].to_f32(), a[2].to_f32()], b[0].to_f32(), b[1].to_f32(), b[2].to_f32())
+    }
+
     /// Final (dilated) material: (base color rgba f16, rough/metal/height f16).
     pub fn read_material(&self) -> (Vec<half::f16>, Vec<half::f16>) {
         let a = self.read_texture(&self.mat0);
@@ -1372,13 +1672,19 @@ fn layer_uniform(layer: &Layer) -> LayerUniform {
         fill_vals: [f.roughness, f.metallic, f.height, 0.0],
         fill_en: [en(f.enabled[1]), en(f.enabled[2]), en(f.enabled[3]), 0.0],
         params: [
-            if layer.kind == LayerKind::Paint { 0.0 } else { 1.0 },
+            match layer.kind {
+                LayerKind::Paint => 0.0,
+                LayerKind::Fill => 1.0,
+                LayerKind::Adjustment => 2.0,
+            },
             layer.blend.index() as f32,
             layer.opacity,
             en(layer.height_add),
         ],
         gen: [g.mode.index() as f32, g.level, g.contrast, en(g.invert)],
         gen2: [g.noise_scale, g.noise_amount, 0.0, 0.0],
+        adj: [layer.adjust.hue, layer.adjust.saturation, layer.adjust.brightness, layer.adjust.contrast],
+        adj2: [layer.adjust.roughness, layer.adjust.metallic, 0.0, 0.0],
     }
 }
 

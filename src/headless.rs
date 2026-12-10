@@ -31,7 +31,7 @@ fn line(a: (f32, f32), b: (f32, f32), brush: &Brush) -> Vec<Dab> {
     (0..n)
         .map(|i| {
             let t = i as f32 / (n - 1).max(1) as f32;
-            Dab { x: a.0 + (b.0 - a.0) * t, y: a.1 + (b.1 - a.1) * t, radius: brush.radius, strength: brush.flow }
+            Dab { x: a.0 + (b.0 - a.0) * t, y: a.1 + (b.1 - a.1) * t, radius: brush.radius, strength: brush.flow, angle: 0.0 }
         })
         .collect()
 }
@@ -97,10 +97,12 @@ fn main() -> Result<()> {
     save_viewport(&engine, &out.join("01_fills.png"))?;
 
     // Gold stroke with raised height, painted across two visible faces.
-    let mut brush = Brush::default();
-    brush.radius = 28.0;
-    brush.hardness = 0.6;
-    brush.material = Material { color: [1.0, 0.77, 0.34], roughness: 0.22, metallic: 1.0, height: 0.75, enabled: [true, true, true, true] };
+    let brush = Brush {
+        radius: 28.0,
+        hardness: 0.6,
+        material: Material { color: [1.0, 0.77, 0.34], roughness: 0.22, metallic: 1.0, height: 0.75, enabled: [true, true, true, true] },
+        ..Brush::default()
+    };
     let t = Instant::now();
     let dabs = line((300.0, 300.0), (680.0, 420.0), &brush);
     paint(&mut engine, pid, PaintTarget::Content, &dabs, &brush, Tool::Paint);
@@ -196,9 +198,8 @@ fn main() -> Result<()> {
     let lid = l.id;
     e3.add_layer(&l);
     d3.layers.push(l);
-    let mut cam3 = OrbitCamera::default();
-    cam3.yaw = -std::f32::consts::PI * 0.5; // look at the UV seam (-X side)
-    cam3.pitch = 0.0;
+    // Look at the UV seam (-X side).
+    let cam3 = OrbitCamera { yaw: -std::f32::consts::PI * 0.5, pitch: 0.0, ..OrbitCamera::default() };
     e3.composite(&d3);
     e3.render_viewport(&cam3, W, H, &view);
     let b = Brush { radius: 50.0, hardness: 0.7, material: Material { color: [0.1, 0.4, 0.9], ..brush.material }, ..brush };
@@ -207,6 +208,47 @@ fn main() -> Result<()> {
     e3.composite(&d3);
     e3.render_viewport(&cam3, W, H, &view);
     save_viewport(&e3, &out.join("07_sphere_seam.png"))?;
+
+    // Brush alphas, rotation following the stroke, and X symmetry on the sphere's front.
+    let cam4 = OrbitCamera { yaw: 0.0, pitch: 0.25, ..OrbitCamera::default() };
+    let l = d3.new_layer(LayerKind::Paint);
+    let lid4 = l.id;
+    e3.add_layer(&l);
+    d3.layers.push(l);
+    e3.render_viewport(&cam4, W, H, &view);
+    let mut rng = texforge::alpha::Rng(7);
+    let mut stamped = |alpha: &str, from: (f32, f32), to: (f32, f32), color: [f32; 3], jitter: bool| {
+        e3.set_brush_alpha(texforge::alpha::BrushAlpha::builtin(alpha).as_ref());
+        let b = Brush {
+            radius: 34.0,
+            spacing: if jitter { 0.9 } else { 0.35 },
+            symmetry: [true, false, false],
+            material: Material { color, ..brush.material },
+            ..brush
+        };
+        let dir = (to.1 - from.1).atan2(to.0 - from.0);
+        let dabs: Vec<Dab> = line(from, to, &b)
+            .into_iter()
+            .map(|d| {
+                if jitter {
+                    let r = d.radius * (1.0 - 0.5 * rng.unit());
+                    Dab { radius: r, angle: rng.signed() * std::f32::consts::PI, x: d.x + rng.signed() * 20.0, y: d.y + rng.signed() * 20.0, ..d }
+                } else {
+                    Dab { angle: dir, ..d }
+                }
+            })
+            .collect();
+        paint(&mut e3, lid4, PaintTarget::Content, &dabs, &b, Tool::Paint);
+    };
+    stamped("Square", (520.0, 200.0), (640.0, 300.0), [0.9, 0.85, 0.2], false);
+    stamped("Spatter", (520.0, 380.0), (660.0, 420.0), [0.85, 0.1, 0.1], true);
+    stamped("Scratches", (540.0, 500.0), (640.0, 520.0), [0.05, 0.05, 0.05], true);
+    e3.set_brush_alpha(None);
+    e3.composite(&d3);
+    e3.render_viewport(&cam4, W, H, &view);
+    save_viewport(&e3, &out.join("08_alphas_symmetry.png"))?;
+    e3.render_viewport(&cam4, W, H, &ViewSettings { wireframe: true, ..view });
+    save_viewport(&e3, &out.join("09_wireframe.png"))?;
 
     println!("done");
     Ok(())

@@ -3,25 +3,70 @@
 use eframe::egui::{self, Color32, Key, Modifiers, Pos2, RichText, Sense, Stroke, Vec2};
 use eframe::egui_wgpu;
 use std::path::PathBuf;
+use texforge::alpha::{BrushAlpha, Rng, BUILTIN};
 use texforge::camera::OrbitCamera;
 use texforge::document::*;
 use texforge::engine::{Dab, Engine, ViewSettings};
-use texforge::export::{export_textures, ExportSettings};
-use texforge::project::{load_project, save_project, MeshSource};
+use texforge::export::{export_textures, ExportSettings, FileFormat, MapKind, Preset};
+use texforge::project::{import_map, load_project, save_project, ImportChannel, MeshSource};
 use texforge::wgpu;
 
 const RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
+
+/// An action that throws away the current project, held back while the user decides what
+/// to do with unsaved changes.
+#[derive(Clone, Debug)]
+enum Discarding {
+    NewFromFile,
+    New(MeshSource),
+    Open,
+    OpenPath(PathBuf),
+    Quit,
+}
+
+const RECENT_KEY: &str = "recent_projects";
+const UNDO_BUDGET_KEY: &str = "undo_budget_mb";
+/// Unsaved work is copied to the recovery folder this often (while not painting).
+const AUTOSAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Where autosaves go: a project folder inside the app's storage directory.
+fn recovery_dir() -> Option<PathBuf> {
+    eframe::storage_dir("TexForge").map(|d| d.join("recovery.tfproj"))
+}
+
+/// Remembers which project an autosave belongs to, so recovery can reattach it.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct RecoveryInfo {
+    project_path: Option<PathBuf>,
+}
+const MAX_RECENT: usize = 8;
+
+fn is_project_dir(p: &std::path::Path) -> bool {
+    p.is_dir() && p.join("project.json").is_file()
+}
+
+fn is_mesh_file(p: &std::path::Path) -> bool {
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    p.is_file() && matches!(ext.as_str(), "obj" | "gltf" | "glb")
+}
+
 
 pub struct TexForgeApp {
     engine: Engine,
     render_state: egui_wgpu::RenderState,
     doc: Document,
     brush: Brush,
+    brush_alpha: Option<BrushAlpha>,
+    rng: Rng,
     tool: Tool,
     target: PaintTarget,
     cam: OrbitCamera,
     view: ViewSettings,
     export: ExportSettings,
+    export_preset: Preset,
+    show_export: bool,
+    /// Last folder exported to; the export window offers it again.
+    export_dir: Option<PathBuf>,
     mesh_source: MeshSource,
     project_path: Option<PathBuf>,
 
@@ -29,16 +74,43 @@ pub struct TexForgeApp {
     vp_generation: u64,
 
     painting: bool,
+    /// Eyedropper armed: the next click in the viewport picks the material under it.
+    picking: bool,
     last_pointer: Option<Pos2>,
+    /// Where the last stroke ended (viewport pixels) and the camera it was painted with, for
+    /// Shift+click straight lines.
+    last_stroke_end: Option<(Pos2, OrbitCamera)>,
+    /// Lazy mouse: the brush trails the cursor by this many points (0 = off).
+    lazy_radius: f32,
+    /// Lazy mouse: where the brush is, in points.
+    lazy_pos: Option<Pos2>,
     next_dab_in: f32,
     pending_dabs: Vec<Dab>,
     /// Layer stack and selection from before a property edit that is still in progress
     /// (a slider drag, typing a name). It becomes one undo step once the edit ends.
     layer_edit: Option<(Vec<Layer>, Option<LayerId>)>,
+    /// Focus the layer name field on the next frame (after a double-click on a layer).
+    focus_layer_name: bool,
+    /// Layer being dragged in the layer list, by its index in `doc.layers`.
+    dragging_layer: Option<usize>,
 
     status: String,
     gpu_name: String,
     show_help: bool,
+
+    /// `engine.revision` when the project was last saved, opened or created.
+    saved_revision: u64,
+    /// Waiting on the unsaved-changes dialog.
+    confirm: Option<Discarding>,
+    /// Set once the user agreed to quit, so the next close request goes through.
+    allow_close: bool,
+    window_title: String,
+    /// `engine.revision` at the last autosave, and when it happened.
+    autosaved: (u64, std::time::Instant),
+    /// An autosave from a session that didn't close cleanly, waiting for the user's choice.
+    recovery_offer: Option<PathBuf>,
+    /// Most recent first.
+    recent: Vec<PathBuf>,
 }
 
 impl TexForgeApp {
@@ -56,25 +128,47 @@ impl TexForgeApp {
             render_state: rs,
             doc: Document::default(),
             brush: Brush::default(),
+            brush_alpha: None,
+            rng: Rng(0x2545_F491_4F6C_DD1D),
             tool: Tool::Paint,
             target: PaintTarget::Content,
             cam: OrbitCamera::default(),
             view: ViewSettings::default(),
             export: ExportSettings::default(),
+            export_preset: Preset::AllMaps,
+            show_export: false,
+            export_dir: None,
             mesh_source,
             project_path: None,
             vp_tex: None,
             vp_generation: 0,
             painting: false,
+            picking: false,
             last_pointer: None,
+            last_stroke_end: None,
+            lazy_radius: 0.0,
+            lazy_pos: None,
             next_dab_in: 0.0,
             pending_dabs: Vec::new(),
             layer_edit: None,
+            focus_layer_name: false,
+            dragging_layer: None,
             status: "Ready. Left-drag to paint · Right-drag orbit · Middle-drag pan · Scroll zoom".into(),
             gpu_name: format!("{} ({:?})", info.name, info.backend),
             show_help: false,
+            saved_revision: 0,
+            confirm: None,
+            allow_close: false,
+            window_title: String::new(),
+            autosaved: (0, std::time::Instant::now()),
+            recovery_offer: recovery_dir().filter(|d| is_project_dir(d)),
+            recent: cc.storage.and_then(|s| eframe::get_value(s, RECENT_KEY)).unwrap_or_default(),
         };
+        if let Some(mb) = cc.storage.and_then(|s| eframe::get_value::<u64>(s, UNDO_BUDGET_KEY)) {
+            app.engine.undo_budget = mb << 20;
+        }
         app.default_layers();
+        app.mark_saved();
         Ok(app)
     }
 
@@ -92,6 +186,88 @@ impl TexForgeApp {
 
     // ------------------------------------------------------------------------------------
     // Actions
+
+    fn is_dirty(&self) -> bool {
+        self.engine.revision != self.saved_revision || self.layer_edit.as_ref().is_some_and(|(b, _)| *b != self.doc.layers)
+    }
+
+    fn mark_saved(&mut self) {
+        self.saved_revision = self.engine.revision;
+    }
+
+    /// Runs `action` now if nothing would be lost, otherwise asks first.
+    fn request(&mut self, action: Discarding) {
+        self.commit_layer_edit();
+        if self.is_dirty() {
+            self.confirm = Some(action);
+        } else {
+            self.run_discarding(action);
+        }
+    }
+
+    fn run_discarding(&mut self, action: Discarding) {
+        match action {
+            Discarding::NewFromFile => {
+                if let Some(p) = Self::pick_mesh() {
+                    self.new_project(MeshSource::File(p));
+                }
+            }
+            Discarding::New(src) => self.new_project(src),
+            Discarding::Open => {
+                if let Some(dir) = rfd::FileDialog::new().set_title("Open a .tfproj folder").pick_folder() {
+                    self.open_project(dir);
+                }
+            }
+            Discarding::OpenPath(dir) => self.open_project(dir),
+            Discarding::Quit => self.allow_close = true,
+        }
+    }
+
+    fn confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.confirm.clone() else { return };
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("unsaved")).show(ctx, |ui| {
+            ui.set_max_width(340.0);
+            ui.heading("Unsaved changes");
+            ui.add_space(4.0);
+            ui.label("The current project has changes that haven't been saved.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    choice = Some(1);
+                }
+                if ui.button("Discard").clicked() {
+                    choice = Some(2);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    choice = Some(0);
+                }
+            });
+        });
+        match choice {
+            Some(1) => {
+                self.confirm = None;
+                self.save(false);
+                if !self.is_dirty() {
+                    self.finish_discarding(ctx, action);
+                }
+            }
+            Some(2) => {
+                self.confirm = None;
+                self.finish_discarding(ctx, action);
+            }
+            Some(_) => self.confirm = None,
+            None => {}
+        }
+    }
+
+    fn finish_discarding(&mut self, ctx: &egui::Context, action: Discarding) {
+        let quit = matches!(action, Discarding::Quit);
+        self.run_discarding(action);
+        if quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
 
     /// Turns a finished property edit into an undo step. Call before anything else that
     /// touches the history, so steps stay in the order they happened.
@@ -117,6 +293,34 @@ impl TexForgeApp {
         self.doc.selected = Some(layer.id);
         self.doc.layers.insert(idx, layer);
         self.engine.record_layers(&self.doc, before, sel);
+    }
+
+    /// Adds a paint layer holding an image file in one channel.
+    fn import_layer(&mut self, channel: ImportChannel) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title(format!("Import {} map", channel.label().to_lowercase()))
+            .add_filter("Image", &["png", "jpg", "jpeg", "tga"])
+            .pick_file()
+        else {
+            return;
+        };
+        let px = match import_map(&path, channel, self.engine.res) {
+            Ok(px) => px,
+            Err(e) => {
+                self.status = format!("Import failed: {e:#}");
+                return;
+            }
+        };
+        let (before, sel) = self.layers_before();
+        let mut layer = self.doc.new_layer(LayerKind::Paint);
+        layer.name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(layer.name);
+        self.engine.add_layer(&layer);
+        self.engine.write_layer(layer.id, &px);
+        let idx = self.doc.selected.and_then(|id| self.doc.index_of(id)).map(|i| i + 1).unwrap_or(self.doc.layers.len());
+        self.doc.selected = Some(layer.id);
+        self.doc.layers.insert(idx, layer);
+        self.engine.record_layers(&self.doc, before, sel);
+        self.status = format!("Imported {} as {}", path.display(), channel.label().to_lowercase());
     }
 
     fn duplicate_layer(&mut self) {
@@ -174,6 +378,7 @@ impl TexForgeApp {
                 self.mesh_source = source;
                 self.project_path = None;
                 self.cam = OrbitCamera::default();
+                self.mark_saved();
             }
             Err(e) => self.status = format!("Could not load mesh: {e:#}"),
         }
@@ -196,6 +401,7 @@ impl TexForgeApp {
     }
 
     fn save(&mut self, save_as: bool) {
+        self.commit_layer_edit();
         let path = match (&self.project_path, save_as) {
             (Some(p), false) => Some(p.clone()),
             _ => rfd::FileDialog::new()
@@ -207,14 +413,110 @@ impl TexForgeApp {
         match save_project(&path, &self.engine, &self.doc, &self.mesh_source) {
             Ok(()) => {
                 self.status = format!("Saved {}", path.display());
+                self.remember_recent(&path);
+                // Single-file meshes were copied into the project: use that copy from now on.
+                if let MeshSource::File(p) = &self.mesh_source {
+                    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                    let copy = path.join(format!("mesh.{ext}"));
+                    if copy.is_file() {
+                        self.mesh_source = MeshSource::File(copy);
+                    }
+                }
                 self.project_path = Some(path);
+                self.mark_saved();
             }
             Err(e) => self.status = format!("Save failed: {e:#}"),
         }
     }
 
-    fn open_project(&mut self) {
-        let Some(dir) = rfd::FileDialog::new().set_title("Open a .tfproj folder").pick_folder() else { return };
+    fn remember_recent(&mut self, dir: &std::path::Path) {
+        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if recovery_dir().and_then(|r| std::fs::canonicalize(r).ok()).is_some_and(|r| r == dir) {
+            return;
+        }
+        self.recent.retain(|p| *p != dir);
+        self.recent.insert(0, dir);
+        self.recent.truncate(MAX_RECENT);
+    }
+
+    /// Copies unsaved work to the recovery folder every few minutes, between strokes.
+    fn autosave(&mut self) {
+        if self.painting || self.layer_edit.is_some() || self.recovery_offer.is_some() {
+            return;
+        }
+        let rev = self.engine.revision;
+        if rev == self.autosaved.0 || self.autosaved.1.elapsed() < AUTOSAVE_EVERY {
+            return;
+        }
+        self.autosaved = (rev, std::time::Instant::now());
+        let Some(dir) = recovery_dir() else { return };
+        if !self.is_dirty() {
+            return;
+        }
+        // Write a fresh copy next to the old one, then swap: the mesh may live in the old
+        // copy (after a recovery), and a crash mid-save must not lose both.
+        let tmp = dir.with_extension("tmp");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let info = RecoveryInfo { project_path: self.project_path.clone() };
+        let res = save_project(&tmp, &self.engine, &self.doc, &self.mesh_source)
+            .and_then(|_| Ok(std::fs::write(tmp.join("recovery.json"), serde_json::to_string(&info)?)?))
+            .and_then(|_| {
+                let _ = std::fs::remove_dir_all(&dir);
+                Ok(std::fs::rename(&tmp, &dir)?)
+            });
+        match res {
+            Ok(()) => log::info!("autosaved to {}", dir.display()),
+            Err(e) => self.status = format!("Autosave failed: {e:#}"),
+        }
+    }
+
+    /// Nothing unsaved is left, so an autosave would only be stale.
+    fn clear_recovery() {
+        if let Some(dir) = recovery_dir() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn recovery_window(&mut self, ctx: &egui::Context) {
+        let Some(dir) = self.recovery_offer.clone() else { return };
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("recovery")).show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            ui.heading("Recover unsaved work?");
+            ui.add_space(4.0);
+            ui.label("TexForge didn't close cleanly last time. An autosave of the unsaved project was found.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Recover").clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("Discard").clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        match choice {
+            Some(true) => {
+                self.recovery_offer = None;
+                let info: RecoveryInfo = std::fs::read_to_string(dir.join("recovery.json"))
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                self.open_project(dir);
+                // It's the original project, with changes not yet saved to it.
+                self.project_path = info.project_path;
+                self.saved_revision = self.engine.revision.wrapping_sub(1);
+                self.status = "Recovered the autosave. Save to keep it.".into();
+            }
+            Some(false) => {
+                self.recovery_offer = None;
+                Self::clear_recovery();
+            }
+            None => {}
+        }
+    }
+
+    fn open_project(&mut self, dir: PathBuf) {
         match load_project(&dir) {
             Ok(p) => {
                 self.layer_edit = None;
@@ -230,22 +532,30 @@ impl TexForgeApp {
                 self.doc = p.doc;
                 self.mesh_source = p.mesh_source;
                 self.status = format!("Opened {}", dir.display());
+                self.remember_recent(&dir);
                 self.project_path = Some(dir);
                 self.cam = OrbitCamera::default();
+                self.mark_saved();
             }
-            Err(e) => self.status = format!("Open failed: {e:#}"),
+            Err(e) => {
+                self.status = format!("Open failed: {e:#}");
+                self.recent.retain(|p| *p != dir);
+            }
         }
     }
 
-    fn export_textures(&mut self) {
-        let Some(dir) = rfd::FileDialog::new().set_title("Export textures to…").pick_folder() else { return };
+    fn export_textures(&mut self, dir: PathBuf) {
         self.export.normal_strength = self.view.normal_strength;
         if self.engine.composite_dirty {
             self.engine.composite(&self.doc);
         }
         let name = self.engine.mesh.name.replace(' ', "_");
         match export_textures(&self.engine, &dir, &name, &self.export) {
-            Ok(files) => self.status = format!("Exported {} maps to {}", files.len(), dir.display()),
+            Ok(files) => {
+                self.status = format!("Exported {} maps to {}", files.len(), dir.display());
+                self.export_dir = Some(dir);
+                self.show_export = false;
+            }
             Err(e) => self.status = format!("Export failed: {e:#}"),
         }
     }
@@ -253,7 +563,7 @@ impl TexForgeApp {
     fn set_resolution(&mut self, r: u32) {
         self.commit_layer_edit();
         self.engine.set_resolution(r);
-        self.status = format!("Texture resolution {r}×{r} (undo history cleared)");
+        self.status = format!("Texture resolution {r}×{r}");
     }
 
     // ------------------------------------------------------------------------------------
@@ -282,7 +592,7 @@ impl TexForgeApp {
             self.save(false);
         }
         if export {
-            self.export_textures();
+            self.show_export = true;
         }
         ctx.input(|i| {
             if i.key_pressed(Key::OpenBracket) {
@@ -293,6 +603,10 @@ impl TexForgeApp {
             }
             if i.key_pressed(Key::B) {
                 self.tool = Tool::Paint;
+                self.picking = false;
+            }
+            if i.key_pressed(Key::I) {
+                self.picking = !self.picking;
             }
             if i.key_pressed(Key::E) && !i.modifiers.command {
                 self.tool = Tool::Erase;
@@ -306,19 +620,52 @@ impl TexForgeApp {
             if i.key_pressed(Key::F) {
                 self.cam.frame();
             }
+            if i.key_pressed(Key::W) {
+                self.view.wireframe = !self.view.wireframe;
+            }
+            for (key, axis) in [(Key::Num1, 0), (Key::Num3, 1), (Key::Num7, 2)] {
+                if i.key_pressed(key) {
+                    self.cam.axis_view(axis, i.modifiers.command);
+                }
+            }
             if i.key_pressed(Key::F1) {
                 self.show_help = !self.show_help;
             }
         });
     }
 
+    /// Eyedropper: copies the material under a viewport pixel into the brush. Only values
+    /// change; which channels the brush paints stays as it was.
+    fn pick_material(&mut self, p: Pos2, width: f32, height: f32) {
+        self.picking = false;
+        let (origin, dir) = self.cam.ray(p.x, p.y, width, height);
+        let Some(hit) = self.engine.mesh.raycast(origin, dir) else {
+            self.status = "Nothing to pick there".into();
+            return;
+        };
+        if self.engine.composite_dirty {
+            self.engine.composite(&self.doc);
+        }
+        let (color, rough, metal, height) = self.engine.sample_material(hit.uv);
+        let m = &mut self.brush.material;
+        m.color = color.map(|c| c.clamp(0.0, 1.0));
+        m.roughness = rough.clamp(0.0, 1.0);
+        m.metallic = metal.clamp(0.0, 1.0);
+        m.height = height.clamp(0.0, 1.0);
+        self.status = format!(
+            "Picked color #{:02X}{:02X}{:02X}, roughness {rough:.2}, metallic {metal:.2}",
+            (m.color[0] * 255.0).round() as u8,
+            (m.color[1] * 255.0).round() as u8,
+            (m.color[2] * 255.0).round() as u8,
+        );
+    }
+
     fn queue_dabs_to(&mut self, p: Pos2, ppp: f32) {
         let radius = self.brush.radius * ppp;
         let step = (radius * self.brush.spacing).max(1.0);
-        let dab = |p: Pos2| Dab { x: p.x, y: p.y, radius, strength: self.brush.flow };
         match self.last_pointer {
             None => {
-                self.pending_dabs.push(dab(p));
+                self.push_dab(p, radius, Vec2::X);
                 self.next_dab_in = step;
             }
             Some(from) => {
@@ -328,7 +675,7 @@ impl TexForgeApp {
                     let dir = d / len;
                     let mut t = self.next_dab_in;
                     while t <= len {
-                        self.pending_dabs.push(dab(from + dir * t));
+                        self.push_dab(from + dir * t, radius, dir);
                         t += step;
                     }
                     self.next_dab_in = t - len;
@@ -336,6 +683,52 @@ impl TexForgeApp {
             }
         }
         self.last_pointer = Some(p);
+    }
+
+    /// Queues one dab, with the brush's rotation, jitter and scatter applied.
+    fn push_dab(&mut self, p: Pos2, radius: f32, dir: Vec2) {
+        let b = self.brush;
+        let mut angle = b.angle.to_radians();
+        if b.follow_stroke {
+            angle += dir.y.atan2(dir.x);
+        }
+        angle += self.rng.signed() * b.angle_jitter * std::f32::consts::PI;
+        let radius = radius * (1.0 - b.size_jitter * self.rng.unit());
+        let offset = Vec2::new(self.rng.signed(), self.rng.signed()) * b.scatter * radius;
+        self.pending_dabs.push(Dab { x: p.x + offset.x, y: p.y + offset.y, radius, strength: b.flow, angle });
+    }
+
+    fn set_brush_alpha(&mut self, alpha: Option<BrushAlpha>) {
+        self.engine.set_brush_alpha(alpha.as_ref());
+        self.brush_alpha = alpha;
+    }
+
+    fn alpha_editor(&mut self, ui: &mut egui::Ui) {
+        let current = self.brush_alpha.as_ref().map(|a| a.name.clone()).unwrap_or_else(|| "Round (none)".into());
+        let mut pick: Option<Option<BrushAlpha>> = None;
+        egui::ComboBox::from_id_salt("alpha").selected_text(current).show_ui(ui, |ui| {
+            if ui.selectable_label(self.brush_alpha.is_none(), "Round (none)").clicked() {
+                pick = Some(None);
+            }
+            for name in BUILTIN {
+                let on = self.brush_alpha.as_ref().is_some_and(|a| a.name == name);
+                if ui.selectable_label(on, name).clicked() {
+                    pick = Some(BrushAlpha::builtin(name));
+                }
+            }
+            ui.separator();
+            if ui.button("Load image…").clicked() {
+                if let Some(path) = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg", "tga"]).pick_file() {
+                    match BrushAlpha::load(&path) {
+                        Ok(a) => pick = Some(Some(a)),
+                        Err(e) => self.status = format!("Could not load alpha: {e:#}"),
+                    }
+                }
+            }
+        });
+        if let Some(a) = pick {
+            self.set_brush_alpha(a);
+        }
     }
 
     // ------------------------------------------------------------------------------------
@@ -346,17 +739,15 @@ impl TexForgeApp {
             ui.menu_button("File", |ui| {
                 ui.menu_button("New project", |ui| {
                     if ui.button("From mesh file…").clicked() {
-                        if let Some(p) = Self::pick_mesh() {
-                            self.new_project(MeshSource::File(p));
-                        }
+                        self.request(Discarding::NewFromFile);
                         ui.close();
                     }
                     if ui.button("Rounded cube").clicked() {
-                        self.new_project(MeshSource::Builtin("cube".into()));
+                        self.request(Discarding::New(MeshSource::Builtin("cube".into())));
                         ui.close();
                     }
                     if ui.button("Sphere").clicked() {
-                        self.new_project(MeshSource::Builtin("sphere".into()));
+                        self.request(Discarding::New(MeshSource::Builtin("sphere".into())));
                         ui.close();
                     }
                 });
@@ -368,9 +759,29 @@ impl TexForgeApp {
                 }
                 ui.separator();
                 if ui.button("Open project…").clicked() {
-                    self.open_project();
+                    self.request(Discarding::Open);
                     ui.close();
                 }
+                ui.add_enabled_ui(!self.recent.is_empty(), |ui| {
+                    ui.menu_button("Open recent", |ui| {
+                        let mut pick = None;
+                        for p in &self.recent {
+                            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            if ui.button(name).on_hover_text(p.display().to_string()).clicked() {
+                                pick = Some(p.clone());
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Clear list").clicked() {
+                            self.recent.clear();
+                            ui.close();
+                        }
+                        if let Some(p) = pick {
+                            self.request(Discarding::OpenPath(p));
+                            ui.close();
+                        }
+                    });
+                });
                 if ui.button("Save project        Ctrl+S").clicked() {
                     self.save(false);
                     ui.close();
@@ -381,10 +792,9 @@ impl TexForgeApp {
                 }
                 ui.separator();
                 if ui.button("Export textures…    Ctrl+E").clicked() {
-                    self.export_textures();
+                    self.show_export = true;
                     ui.close();
                 }
-                ui.checkbox(&mut self.export.directx_normal, "DirectX normal map (Unreal)");
             });
             ui.menu_button("Edit", |ui| {
                 let (u, r) = self.engine.undo_len();
@@ -395,6 +805,16 @@ impl TexForgeApp {
                 if ui.add_enabled(r > 0, egui::Button::new("Redo   Ctrl+Shift+Z")).clicked() {
                     self.redo();
                     ui.close();
+                }
+                ui.separator();
+                ui.label("Undo memory (GPU)");
+                let mut mb = (self.engine.undo_budget >> 20) as u32;
+                let resp = ui.add(egui::Slider::new(&mut mb, 256..=8192).logarithmic(true).suffix(" MB"));
+                if resp.changed() {
+                    self.engine.undo_budget = (mb as u64) << 20;
+                }
+                if resp.drag_stopped() || resp.lost_focus() {
+                    self.engine.trim_history();
                 }
             });
             ui.menu_button("Texture", |ui| {
@@ -476,12 +896,14 @@ impl TexForgeApp {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tool, Tool::Paint, "Paint (B)");
             ui.selectable_value(&mut self.tool, Tool::Erase, "Erase (E)");
+            ui.toggle_value(&mut self.picking, "Pick (I)")
+                .on_hover_text("Click the model to copy its color, roughness and metallic into the brush");
         });
-        let is_fill = self.doc.selected_layer().map(|l| l.kind == LayerKind::Fill).unwrap_or(false);
+        let is_fill = self.doc.selected_layer().is_some_and(Layer::is_mask_only);
         ui.horizontal(|ui| {
             ui.label("Target:");
             if is_fill {
-                ui.label(RichText::new("Mask (fill layers only have a mask)").weak());
+                ui.label(RichText::new("Mask (fill and adjustment layers only have a mask)").weak());
             } else {
                 ui.selectable_value(&mut self.target, PaintTarget::Content, "Content");
                 ui.selectable_value(&mut self.target, PaintTarget::Mask, "Mask (M)");
@@ -508,6 +930,36 @@ impl TexForgeApp {
             ui.add(egui::Slider::new(&mut self.brush.angle_fade, 0.0..=1.0))
                 .on_hover_text("Fades paint on surfaces turned away from the camera");
             ui.end_row();
+            ui.label("Alpha");
+            self.alpha_editor(ui);
+            ui.end_row();
+            ui.label("Rotation");
+            ui.horizontal(|ui| {
+                ui.add(egui::Slider::new(&mut self.brush.angle, -180.0..=180.0).suffix("°"));
+                ui.checkbox(&mut self.brush.follow_stroke, "Follow").on_hover_text("Turn the alpha along the stroke");
+            });
+            ui.end_row();
+            ui.label("Angle jitter");
+            ui.add(egui::Slider::new(&mut self.brush.angle_jitter, 0.0..=1.0));
+            ui.end_row();
+            ui.label("Size jitter");
+            ui.add(egui::Slider::new(&mut self.brush.size_jitter, 0.0..=1.0));
+            ui.end_row();
+            ui.label("Scatter");
+            ui.add(egui::Slider::new(&mut self.brush.scatter, 0.0..=2.0)).on_hover_text("Random offset per dab, in brush radii");
+            ui.end_row();
+            ui.label("Lazy mouse");
+            ui.add(egui::Slider::new(&mut self.lazy_radius, 0.0..=200.0).suffix(" px"))
+                .on_hover_text("The brush trails the cursor on a string of this length, for smooth lines");
+            ui.end_row();
+            ui.label("Symmetry");
+            ui.horizontal(|ui| {
+                for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                    ui.toggle_value(&mut self.brush.symmetry[i], *axis)
+                        .on_hover_text(format!("Mirror strokes across the {axis} symmetry plane"));
+                }
+            });
+            ui.end_row();
         });
         ui.separator();
         if is_fill || self.target == PaintTarget::Mask {
@@ -527,6 +979,19 @@ impl TexForgeApp {
             if ui.button("+ Fill").clicked() {
                 self.add_layer(LayerKind::Fill);
             }
+            if ui.button("+ Adjust").on_hover_text("Adjust the layers below: hue, saturation, brightness, contrast…").clicked() {
+                self.add_layer(LayerKind::Adjustment);
+            }
+            ui.menu_button("Import", |ui| {
+                for c in ImportChannel::ALL {
+                    if ui.button(format!("{} map…", c.label())).clicked() {
+                        self.import_layer(c);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("New paint layer from an image file");
             if ui.button("Duplicate").clicked() {
                 self.duplicate_layer();
             }
@@ -544,54 +1009,147 @@ impl TexForgeApp {
         let before = self.doc.layers.clone();
         let selected_before = self.doc.selected;
         let mut mask_action = None;
+        let mut solo = None;
+        let mut drop_at = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("layer_list").max_height(260.0).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                // Row rects top to bottom, with each row's index in `doc.layers`, to work out
+                // where a dragged layer lands.
+                let mut rows: Vec<(usize, egui::Rect)> = Vec::new();
                 for i in (0..self.doc.layers.len()).rev() {
                     let selected = self.doc.selected == Some(self.doc.layers[i].id);
-                    ui.horizontal(|ui| {
+                    let row = ui.horizontal(|ui| {
                         let l = &mut self.doc.layers[i];
-                        ui.checkbox(&mut l.visible, "");
+                        let eye = ui.checkbox(&mut l.visible, "").on_hover_text("Visible (Alt+click: solo)");
+                        if eye.clicked() && ui.input(|inp| inp.modifiers.alt) {
+                            l.visible = !l.visible; // undo the plain toggle; solo decides
+                            solo = Some(i);
+                        }
                         let tag = match l.kind {
                             LayerKind::Paint => "paint",
                             LayerKind::Fill if l.generator.mode != MaskGenerator::None => "fill · gen",
                             LayerKind::Fill => "fill",
+                            LayerKind::Adjustment if l.generator.mode != MaskGenerator::None => "adjust · gen",
+                            LayerKind::Adjustment => "adjust",
                         };
-                        if ui.selectable_label(selected, l.name.as_str()).clicked() {
+                        let name = ui
+                            .add(egui::Button::selectable(selected, l.name.as_str()).sense(Sense::click_and_drag()))
+                            .on_hover_text("Click to select · double-click to rename · drag to reorder");
+                        if name.clicked() || name.drag_started() {
                             self.doc.selected = Some(l.id);
+                        }
+                        if name.double_clicked() {
+                            self.focus_layer_name = true;
+                        }
+                        if name.drag_started() {
+                            self.dragging_layer = Some(i);
                         }
                         ui.label(RichText::new(tag).small().weak());
                     });
+                    rows.push((i, row.response.rect));
+                }
+                if let Some(from) = self.dragging_layer {
+                    let pointer = ui.input(|inp| inp.pointer.interact_pos());
+                    // Insertion slot = number of rows (from the top) whose center is above the
+                    // pointer; the list is drawn top layer first.
+                    if let Some(p) = pointer {
+                        let slot = rows.iter().filter(|(_, r)| r.center().y < p.y).count();
+                        let y = match rows.get(slot) {
+                            Some((_, r)) => r.top() - 1.0,
+                            None => rows.last().map(|(_, r)| r.bottom() + 1.0).unwrap_or(p.y),
+                        };
+                        let x = ui.min_rect().x_range();
+                        ui.painter().hline(x, y, Stroke::new(2.0, ui.visuals().selection.bg_fill));
+                        if ui.input(|inp| inp.pointer.any_released()) {
+                            // Slot counted from the top → index in bottom-to-top order.
+                            let to = self.doc.layers.len() - slot;
+                            drop_at = Some((from, to));
+                        }
+                    }
+                    if !ui.input(|inp| inp.pointer.any_down()) {
+                        self.dragging_layer = None;
+                    }
                 }
             });
         });
+        if let Some(i) = solo {
+            let others_hidden = self.doc.layers.iter().enumerate().all(|(j, l)| j == i || !l.visible);
+            for (j, l) in self.doc.layers.iter_mut().enumerate() {
+                l.visible = j == i || others_hidden;
+            }
+        }
+        if let Some((from, to)) = drop_at {
+            self.dragging_layer = None;
+            // `to` is an insertion point in the list before removal.
+            let to = if to > from { to - 1 } else { to };
+            if to != from && to < self.doc.layers.len() {
+                let layer = self.doc.layers.remove(from);
+                self.doc.layers.insert(to, layer);
+            }
+        }
 
         if let Some(id) = self.doc.selected {
             if let Some(layer) = self.doc.layer_mut(id) {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label("Name");
-                    ui.text_edit_singleline(&mut layer.name);
+                    let r = ui.text_edit_singleline(&mut layer.name);
+                    if std::mem::take(&mut self.focus_layer_name) {
+                        r.request_focus();
+                    }
                 });
                 egui::Grid::new("layer_props").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                     ui.label("Opacity");
                     ui.add(egui::Slider::new(&mut layer.opacity, 0.0..=1.0));
                     ui.end_row();
-                    ui.label("Color blend");
-                    egui::ComboBox::from_id_salt("blend").selected_text(layer.blend.label()).show_ui(ui, |ui| {
-                        for b in BlendMode::ALL {
-                            ui.selectable_value(&mut layer.blend, b, b.label());
-                        }
-                    });
-                    ui.end_row();
-                    ui.label("Height");
-                    ui.checkbox(&mut layer.height_add, "Add to layers below");
-                    ui.end_row();
+                    if layer.kind != LayerKind::Adjustment {
+                        ui.label("Color blend");
+                        egui::ComboBox::from_id_salt("blend").selected_text(layer.blend.label()).show_ui(ui, |ui| {
+                            for b in BlendMode::ALL {
+                                ui.selectable_value(&mut layer.blend, b, b.label());
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Height");
+                        ui.checkbox(&mut layer.height_add, "Add to layers below");
+                        ui.end_row();
+                    }
                 });
-                if layer.kind == LayerKind::Fill {
+                if layer.kind == LayerKind::Adjustment {
                     ui.separator();
-                    ui.label("Fill");
-                    Self::material_editor(ui, &mut layer.fill, "fill_mat");
+                    ui.label("Adjust layers below");
+                    let a = &mut layer.adjust;
+                    egui::Grid::new("adjust_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                        ui.label("Hue");
+                        ui.add(egui::Slider::new(&mut a.hue, -0.5..=0.5));
+                        ui.end_row();
+                        ui.label("Saturation");
+                        ui.add(egui::Slider::new(&mut a.saturation, 0.0..=2.0));
+                        ui.end_row();
+                        ui.label("Brightness");
+                        ui.add(egui::Slider::new(&mut a.brightness, 0.0..=2.0));
+                        ui.end_row();
+                        ui.label("Contrast");
+                        ui.add(egui::Slider::new(&mut a.contrast, 0.0..=2.0));
+                        ui.end_row();
+                        ui.label("Roughness");
+                        ui.add(egui::Slider::new(&mut a.roughness, -1.0..=1.0));
+                        ui.end_row();
+                        ui.label("Metallic");
+                        ui.add(egui::Slider::new(&mut a.metallic, -1.0..=1.0));
+                        ui.end_row();
+                    });
+                    if ui.button("Reset").clicked() {
+                        *a = Adjustments::default();
+                    }
+                }
+                if layer.is_mask_only() {
+                    if layer.kind == LayerKind::Fill {
+                        ui.separator();
+                        ui.label("Fill");
+                        Self::material_editor(ui, &mut layer.fill, "fill_mat");
+                    }
                     ui.separator();
                     ui.label("Mask generator");
                     let g = &mut layer.generator;
@@ -655,10 +1213,13 @@ impl TexForgeApp {
                 ui.add(egui::Slider::new(&mut self.view.exposure, 0.2..=3.0));
                 ui.end_row();
                 ui.label("Environment");
-                ui.add(egui::Slider::new(&mut self.view.env_rotation, -3.14159..=3.14159).text("rotation"));
+                ui.add(egui::Slider::new(&mut self.view.env_rotation, -std::f32::consts::PI..=std::f32::consts::PI).text("rotation"));
                 ui.end_row();
                 ui.label("Height → normal");
                 ui.add(egui::Slider::new(&mut self.view.normal_strength, 0.0..=4.0));
+                ui.end_row();
+                ui.label("Wireframe");
+                ui.checkbox(&mut self.view.wireframe, "Show mesh edges (W)");
                 ui.end_row();
             });
         });
@@ -687,25 +1248,46 @@ impl TexForgeApp {
         // Painting
         let to_px = |p: Pos2| Pos2::new((p.x - rect.min.x) * ppp, (p.y - rect.min.y) * ppp);
         let hover_pos = pointer.hover_pos().filter(|p| rect.contains(*p));
-        if !self.painting && !alt && pointer.primary_pressed() && hover_pos.is_some() && resp.hovered() {
+        let shift = ctx.input(|i| i.modifiers.shift);
+        let press_pos = hover_pos.filter(|_| !self.painting && !alt && pointer.primary_pressed() && resp.hovered());
+        if let (true, Some(p)) = (self.picking, press_pos) {
+            self.pick_material(to_px(p), px_w as f32, px_h as f32);
+        } else if let Some(press_pos) = press_pos {
             if let Some(id) = self.doc.selected {
-                let is_fill = self.doc.layer(id).map(|l| l.kind == LayerKind::Fill).unwrap_or(false);
+                let is_fill = self.doc.layer(id).is_some_and(Layer::is_mask_only);
                 let target = if is_fill { PaintTarget::Mask } else { self.target };
                 self.commit_layer_edit();
                 if self.engine.begin_stroke(id, target) {
                     self.painting = true;
                     self.last_pointer = None;
-                    self.queue_dabs_to(to_px(hover_pos.unwrap()), ppp);
+                    self.lazy_pos = Some(press_pos);
+                    // Shift+click draws a straight line from where the last stroke ended,
+                    // as long as the view hasn't moved since.
+                    if let Some((end, _)) = self.last_stroke_end.filter(|(_, c)| shift && *c == self.cam) {
+                        self.queue_dabs_to(end, ppp);
+                    }
+                    self.queue_dabs_to(to_px(press_pos), ppp);
                 }
             } else {
                 self.status = "Select or add a layer first".into();
             }
         } else if self.painting {
             if let Some(p) = pointer.latest_pos() {
-                self.queue_dabs_to(to_px(p), ppp);
+                let brush_pos = match self.lazy_pos {
+                    Some(lp) if self.lazy_radius > 0.0 => {
+                        let d = p - lp;
+                        let len = d.length();
+                        let np = if len > self.lazy_radius { lp + d * ((len - self.lazy_radius) / len) } else { lp };
+                        self.lazy_pos = Some(np);
+                        np
+                    }
+                    _ => p,
+                };
+                self.queue_dabs_to(to_px(brush_pos), ppp);
             }
             if !pointer.primary_down() {
                 self.painting = false;
+                self.last_stroke_end = self.last_pointer.map(|p| (p, self.cam));
             }
         }
         if !self.pending_dabs.is_empty() {
@@ -738,8 +1320,16 @@ impl TexForgeApp {
         }
 
         // Brush cursor
-        if let Some(p) = hover_pos {
-            if !resp.dragged_by(egui::PointerButton::Secondary) {
+        if let (true, Some(lp), Some(p)) = (self.painting && self.lazy_radius > 0.0, self.lazy_pos, hover_pos) {
+            painter.line_segment([lp, p], Stroke::new(1.0, Color32::from_white_alpha(90)));
+        }
+        let brush_pos = if self.painting && self.lazy_radius > 0.0 { self.lazy_pos } else { hover_pos };
+        if let Some(p) = brush_pos {
+            if self.picking {
+                painter.circle_stroke(p, 6.0, Stroke::new(1.5, Color32::WHITE));
+                painter.circle_stroke(p, 7.5, Stroke::new(1.0, Color32::BLACK));
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            } else if !resp.dragged_by(egui::PointerButton::Secondary) {
                 let col = match self.tool {
                     Tool::Paint => Color32::from_white_alpha(200),
                     Tool::Erase => Color32::from_rgb(255, 120, 120),
@@ -751,7 +1341,7 @@ impl TexForgeApp {
         }
         let layer_name = self.doc.selected_layer().map(|l| l.name.clone()).unwrap_or_else(|| "no layer".into());
         let on_mask = self.target == PaintTarget::Mask
-            || self.doc.selected_layer().map(|l| l.kind == LayerKind::Fill).unwrap_or(false);
+            || self.doc.selected_layer().is_some_and(Layer::is_mask_only);
         let target = if on_mask { " · mask" } else { "" };
         painter.text(
             rect.left_top() + Vec2::new(10.0, 8.0),
@@ -765,19 +1355,100 @@ impl TexForgeApp {
         }
     }
 
+    fn export_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_export;
+        let mut go = None;
+        egui::Window::new("Export textures").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            egui::Grid::new("export_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("Preset");
+                let before = self.export_preset;
+                egui::ComboBox::from_id_salt("export_preset").selected_text(self.export_preset.label()).show_ui(ui, |ui| {
+                    for p in Preset::ALL {
+                        ui.selectable_value(&mut self.export_preset, p, p.label());
+                    }
+                });
+                if self.export_preset != before {
+                    self.export_preset.apply(&mut self.export);
+                }
+                ui.end_row();
+                ui.label("Maps");
+                ui.vertical(|ui| {
+                    for m in MapKind::ALL {
+                        let mut on = self.export.maps.contains(&m);
+                        if ui.checkbox(&mut on, m.label()).changed() {
+                            if on {
+                                self.export.maps.push(m);
+                                self.export.maps.sort_by_key(|k| MapKind::ALL.iter().position(|x| x == k));
+                            } else {
+                                self.export.maps.retain(|k| *k != m);
+                            }
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("Normal map");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.export.directx_normal, false, "OpenGL (Y+)");
+                    ui.radio_value(&mut self.export.directx_normal, true, "DirectX (Y−)");
+                });
+                ui.end_row();
+                ui.label("Format");
+                ui.horizontal(|ui| {
+                    for f in FileFormat::ALL {
+                        ui.radio_value(&mut self.export.format, f, f.label());
+                    }
+                });
+                ui.end_row();
+                ui.label("Size");
+                let label = |s: Option<u32>| match s {
+                    None => format!("Project ({0}×{0})", self.engine.res),
+                    Some(r) => format!("{r}×{r}"),
+                };
+                egui::ComboBox::from_id_salt("export_size").selected_text(label(self.export.size)).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.export.size, None, label(None));
+                    for r in [256, 512, 1024, 2048, 4096] {
+                        ui.selectable_value(&mut self.export.size, Some(r), label(Some(r)));
+                    }
+                });
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let ok = !self.export.maps.is_empty();
+                if let Some(dir) = self.export_dir.clone() {
+                    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    if ui.add_enabled(ok, egui::Button::new(format!("Export to {name}"))).on_hover_text(dir.display().to_string()).clicked() {
+                        go = Some(dir);
+                    }
+                }
+                if ui.add_enabled(ok, egui::Button::new("Export to folder…")).clicked() {
+                    go = rfd::FileDialog::new().set_title("Export textures to…").pick_folder();
+                }
+            });
+        });
+        self.show_export = open && self.show_export;
+        if let Some(dir) = go {
+            self.export_textures(dir);
+        }
+    }
+
     fn help_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_help;
         egui::Window::new("Controls").open(&mut open).resizable(false).show(ctx, |ui| {
             egui::Grid::new("help").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
                 for (k, v) in [
                     ("Left drag", "Paint"),
+                    ("Shift + click", "Straight line from the last stroke"),
                     ("Right drag / Alt+Left drag", "Orbit"),
                     ("Middle drag", "Pan"),
                     ("Scroll", "Zoom"),
                     ("[  ]", "Brush size"),
                     ("B / E", "Paint / Erase"),
+                    ("I", "Pick material from the model"),
                     ("M", "Toggle content / mask"),
                     ("F", "Frame mesh"),
+                    ("W", "Toggle wireframe"),
+                    ("1 / 3 / 7", "Front / right / top view (Ctrl: opposite side)"),
                     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / Redo"),
                     ("Ctrl+S", "Save project"),
                     ("Ctrl+E", "Export textures"),
@@ -792,10 +1463,77 @@ impl TexForgeApp {
     }
 }
 
+impl TexForgeApp {
+    /// A mesh file dropped on the window starts a new project on it; a `.tfproj` folder
+    /// opens. Other files are ignored with a status message.
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        let Some(p) = dropped.into_iter().next() else { return };
+        if is_project_dir(&p) {
+            self.request(Discarding::OpenPath(p));
+        } else if is_mesh_file(&p) {
+            self.request(Discarding::New(MeshSource::File(p)));
+        } else {
+            self.status = format!("Can't open {}: drop an .obj/.gltf/.glb mesh or a .tfproj folder", p.display());
+        }
+    }
+
+    fn drop_overlay(&self, ctx: &egui::Context) {
+        if ctx.input(|i| i.raw.hovered_files.is_empty()) {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
+        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(160));
+        painter.text(
+            screen.center(),
+            egui::Align2::CENTER_CENTER,
+            "Drop a mesh to start a new project, or a .tfproj folder to open it",
+            egui::FontId::proportional(20.0),
+            Color32::WHITE,
+        );
+    }
+}
+
 impl eframe::App for TexForgeApp {
+    fn on_exit(&mut self) {
+        // Closing normally: either everything was saved or the user chose to discard it.
+        Self::clear_recovery();
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, RECENT_KEY, &self.recent);
+        eframe::set_value(storage, UNDO_BUDGET_KEY, &(self.engine.undo_budget >> 20));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.shortcuts(&ctx);
+        if self.confirm.is_none() && self.recovery_offer.is_none() {
+            self.handle_dropped_files(&ctx);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            self.commit_layer_edit();
+            if self.is_dirty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm = Some(Discarding::Quit);
+            }
+        }
+        let title = format!(
+            "{}{} — TexForge",
+            if self.is_dirty() { "● " } else { "" },
+            self.project_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Untitled".into())
+        );
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+        if self.confirm.is_none() && self.recovery_offer.is_none() {
+            self.shortcuts(&ctx);
+        }
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -804,10 +1542,11 @@ impl eframe::App for TexForgeApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!(
-                            "{} · {} tris · {}² · undo {u}/{r} · {}",
+                            "{} · {} tris · {}² · undo {u}/{r} ({} MB) · {}",
                             self.engine.mesh.name,
                             self.engine.mesh.triangle_count(),
                             self.engine.res,
+                            self.engine.history_bytes() >> 20,
                             self.gpu_name
                         ))
                         .small()
@@ -826,6 +1565,11 @@ impl eframe::App for TexForgeApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport(ui));
         self.help_window(&ctx);
+        self.export_window(&ctx);
+        self.confirm_window(&ctx);
+        self.recovery_window(&ctx);
+        self.autosave();
+        self.drop_overlay(&ctx);
         // A property edit ends when the mouse is up and no text field has focus, so one
         // slider drag or one rename is one undo step.
         if self.layer_edit.is_some() && !ctx.input(|i| i.pointer.any_down()) && !ctx.egui_wants_keyboard_input() {

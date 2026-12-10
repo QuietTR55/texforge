@@ -26,9 +26,54 @@ pub struct Mesh {
     pub indices: Vec<u32>,
 }
 
+/// Where a ray hits a mesh.
+#[derive(Clone, Copy, Debug)]
+pub struct RayHit {
+    pub distance: f32,
+    pub pos: [f32; 3],
+    pub uv: [f32; 2],
+    pub triangle: usize,
+}
+
 impl Mesh {
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
+    }
+
+    /// Closest intersection of the ray `origin + t * dir` (t > 0) with the mesh, both sides
+    /// of each triangle counted (Möller–Trumbore).
+    pub fn raycast(&self, origin: Vec3, dir: Vec3) -> Option<RayHit> {
+        let mut best: Option<RayHit> = None;
+        for (ti, t) in self.indices.as_chunks::<3>().0.iter().enumerate() {
+            let [a, b, c] = t.map(|k| &self.vertices[k as usize]);
+            let p0 = Vec3::from(a.pos);
+            let e1 = Vec3::from(b.pos) - p0;
+            let e2 = Vec3::from(c.pos) - p0;
+            let pv = dir.cross(e2);
+            let det = e1.dot(pv);
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let inv = 1.0 / det;
+            let tv = origin - p0;
+            let u = tv.dot(pv) * inv;
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let qv = tv.cross(e1);
+            let v = dir.dot(qv) * inv;
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let dist = e2.dot(qv) * inv;
+            if dist <= 0.0 || best.is_some_and(|h| h.distance <= dist) {
+                continue;
+            }
+            let w = 1.0 - u - v;
+            let uv = Vec2::from(a.uv) * w + Vec2::from(b.uv) * u + Vec2::from(c.uv) * v;
+            best = Some(RayHit { distance: dist, pos: (origin + dir * dist).into(), uv: uv.into(), triangle: ti });
+        }
+        best
     }
 
     /// Loads OBJ, glTF or GLB. All sub-meshes are merged into one texture set.
@@ -83,7 +128,7 @@ impl Mesh {
 
     pub fn compute_smooth_normals(&mut self) {
         let mut acc = vec![Vec3::ZERO; self.vertices.len()];
-        for t in self.indices.chunks_exact(3) {
+        for t in self.indices.as_chunks::<3>().0 {
             let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
             let pa = Vec3::from(self.vertices[a].pos);
             let n = (Vec3::from(self.vertices[b].pos) - pa)
@@ -101,7 +146,7 @@ impl Mesh {
         let n = self.vertices.len();
         let mut tan = vec![Vec3::ZERO; n];
         let mut bit = vec![Vec3::ZERO; n];
-        for t in self.indices.chunks_exact(3) {
+        for t in self.indices.as_chunks::<3>().0 {
             let i = [t[0] as usize, t[1] as usize, t[2] as usize];
             let p: [Vec3; 3] = i.map(|k| Vec3::from(self.vertices[k].pos));
             let w: [Vec2; 3] = i.map(|k| Vec2::from(self.vertices[k].uv));
@@ -164,7 +209,7 @@ impl Mesh {
         let wn = wpos.len();
         let mut sum = vec![0.0f32; wn];
         let mut cnt = vec![0u32; wn];
-        for t in self.indices.chunks_exact(3) {
+        for t in self.indices.as_chunks::<3>().0 {
             for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
                 let (a, b) = (weld[a as usize] as usize, weld[b as usize] as usize);
                 if a == b {

@@ -12,12 +12,16 @@ struct PaintUniform {
     view_proj: mat4x4<f32>,
     cam_pos: vec4<f32>,
     viewport: vec4<f32>,   // width, height, near, far
-    params: vec4<f32>,     // hardness, angle_fade, _, _
-    dabs: array<vec4<f32>, 128>, // x, y (pixels), radius (pixels), strength
+    params: vec4<f32>,     // hardness, angle_fade, symmetry axes (bits), _
+    alpha: vec4<f32>,      // brush alpha enabled, alpha size (texels), _, _
+    dabs: array<vec4<f32>, 128>,  // x, y (pixels), radius (pixels), strength
+    dabs2: array<vec4<f32>, 128>, // rotation (radians), _, _, _
 };
 
 @group(0) @binding(0) var<uniform> pu: PaintUniform;
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
+@group(0) @binding(2) var brush_alpha: texture_2d<f32>;
+@group(0) @binding(3) var alpha_samp: sampler;
 
 struct DabOut {
     @builtin(position) clip: vec4<f32>,
@@ -40,21 +44,39 @@ fn linear_depth(d: f32, n: f32, f: f32) -> f32 {
     return n * f / (f - d * (f - n));
 }
 
-@fragment
-fn fs_dab(i: DabOut) -> @location(0) vec4<f32> {
-    let dab = pu.dabs[i.dab];
-    let clip = pu.view_proj * vec4<f32>(i.world, 1.0);
+// Brush coverage of one surface point (0 when outside the brush, hidden or back-facing).
+fn coverage(world: vec3<f32>, normal: vec3<f32>, dab: vec4<f32>, angle: f32) -> f32 {
+    let clip = pu.view_proj * vec4<f32>(world, 1.0);
     if (clip.w <= 0.0) {
-        discard;
+        return 0.0;
     }
     let ndc = clip.xyz / clip.w;
     if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0) {
-        discard;
+        return 0.0;
     }
     let sp = vec2<f32>((ndc.x * 0.5 + 0.5) * pu.viewport.x, (0.5 - ndc.y * 0.5) * pu.viewport.y);
-    let dist = distance(sp, dab.xy) / max(dab.z, 0.5);
-    if (dist >= 1.0) {
-        discard;
+    let radius = max(dab.z, 0.5);
+    let dist = distance(sp, dab.xy) / radius;
+    let use_alpha = pu.alpha.x > 0.5;
+    // With an alpha the stamp is a rotated square (its image corners reach past the
+    // circle); without one it's the round brush.
+    var shape = 1.0;
+    if (use_alpha) {
+        let d = (sp - dab.xy) / radius;
+        let c = cos(angle);
+        let s = sin(angle);
+        let local = vec2<f32>(c * d.x + s * d.y, -s * d.x + c * d.y);
+        if (abs(local.x) >= 1.0 || abs(local.y) >= 1.0) {
+            return 0.0;
+        }
+        // One stamp texel per screen pixel picks the mip level.
+        let lod = max(log2(pu.alpha.y / (2.0 * radius)), 0.0);
+        shape = textureSampleLevel(brush_alpha, alpha_samp, local * 0.5 + 0.5, lod).r;
+        if (shape <= 0.0) {
+            return 0.0;
+        }
+    } else if (dist >= 1.0) {
+        return 0.0;
     }
     // Visibility: compare with what the camera actually sees.
     let max_px = vec2<i32>(pu.viewport.xy) - vec2<i32>(1, 1);
@@ -63,17 +85,44 @@ fn fs_dab(i: DabOut) -> @location(0) vec4<f32> {
     let lin_scene = linear_depth(sd, pu.viewport.z, pu.viewport.w);
     let lin_frag = linear_depth(ndc.z, pu.viewport.z, pu.viewport.w);
     if (lin_frag > lin_scene * 1.01 + 0.002) {
-        discard;
+        return 0.0;
     }
-    let view_dir = normalize(pu.cam_pos.xyz - i.world);
-    let facing = dot(normalize(i.normal), view_dir);
+    let view_dir = normalize(pu.cam_pos.xyz - world);
+    let facing = dot(normalize(normal), view_dir);
     if (facing <= 0.0) {
-        discard;
+        return 0.0;
     }
     let fade = smoothstep(0.0, max(pu.params.y, 0.001), facing);
     let h = clamp(pu.params.x, 0.0, 0.999);
-    let falloff = 1.0 - smoothstep(h, 1.0, dist);
-    let a = clamp(falloff * dab.w * fade, 0.0, 1.0);
-    return vec4<f32>(a, a, a, a);
+    var falloff = 1.0 - smoothstep(h, 1.0, dist);
+    if (use_alpha) {
+        falloff = shape;
+    }
+    return clamp(falloff * dab.w * fade, 0.0, 1.0);
 }
 
+@fragment
+fn fs_dab(i: DabOut) -> @location(0) vec4<f32> {
+    let dab = pu.dabs[i.dab];
+    let angle = pu.dabs2[i.dab].x;
+    // Symmetry: params.z holds a bit per mirrored axis (1 = X, 2 = Y, 4 = Z). A texel is
+    // painted when any of its mirror images is under the brush, so the stroke appears on
+    // every side of the object's symmetry planes.
+    let axes = u32(pu.params.z + 0.5);
+    var a = 0.0;
+    for (var m = 0u; m < 8u; m = m + 1u) {
+        if ((m & axes) != m) {
+            continue;
+        }
+        let s = vec3<f32>(
+            select(1.0, -1.0, (m & 1u) != 0u),
+            select(1.0, -1.0, (m & 2u) != 0u),
+            select(1.0, -1.0, (m & 4u) != 0u),
+        );
+        a = max(a, coverage(i.world * s, i.normal * s, dab, angle));
+    }
+    if (a <= 0.0) {
+        discard;
+    }
+    return vec4<f32>(a, a, a, a);
+}
