@@ -1,47 +1,181 @@
-//! Binary FBX (7.x) mesh import through the pure-Rust `fbxcel` tree parser.
+//! FBX 7.x mesh import, binary and ASCII.
 //!
-//! Reads every `Geometry` that is attached to a `Model`, triangulates its polygons (fans),
-//! reads normals and UVs (all mapping modes the exporters use) and applies the node
-//! transforms (`Lcl Translation/Rotation/Scaling`, pre/post rotation, rotation order) up the
-//! parent chain. ASCII FBX is not supported. Everything is merged into one mesh like OBJ/glTF;
-//! `Mesh::load` normalizes scale and computes tangents and curvature afterwards.
+//! Both formats are first turned into the same intermediate `Node` tree (`from_binary` for the
+//! `fbxcel` reader, `fbx_ascii::parse` for text). The extraction below walks that tree and reads
+//! every `Geometry` attached to a `Model`: polygons are triangulated as fans, normals and UVs are
+//! read in the usual mapping modes, and the full FBX transform chain is applied per model:
+//! `World = ParentWorld * T * Roff * Rp * Rpre * R * Rpost^-1 * Rp^-1 * Soff * Sp * S * Sp^-1`,
+//! with the geometric transform (`GeometricTranslation/Rotation/Scaling`) applied to the
+//! geometry only. Axis conversion follows `UpAxis`/`FrontAxis`/`CoordAxis` (with signs).
+//! Everything is merged into one mesh like OBJ/glTF; `Mesh::load` normalizes scale and computes
+//! tangents and curvature afterwards.
 
+use crate::fbx_ascii;
 use crate::mesh::{Mesh, Vertex};
 use anyhow::{anyhow, bail, Context, Result};
 use fbxcel::low::v7400::AttributeValue;
 use fbxcel::tree::any::AnyTree;
-use fbxcel::tree::v7400::{NodeHandle, Tree};
+use fbxcel::tree::v7400::NodeHandle;
 use glam::{Mat3, Mat4, Vec3};
 use std::collections::HashMap;
-use std::io::BufReader;
 use std::path::Path;
 
-/// Loads the geometry of a binary FBX file. The returned mesh is not finalized yet.
+const BINARY_MAGIC: &[u8] = b"Kaydara FBX Binary  \x00";
+
+/// One FBX node, format independent. `props` are the comma-separated values after the `name:`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Node {
+    pub name: String,
+    pub props: Vec<Prop>,
+    pub children: Vec<Node>,
+}
+
+/// One property value. Binary FBX and ASCII FBX map onto the same variants.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Prop {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    ArrI(Vec<i64>),
+    ArrF(Vec<f32>),
+    /// Anything else (binary blobs, bool arrays). Kept so property positions stay stable.
+    Other,
+}
+
+impl Node {
+    pub fn child(&self, name: &str) -> Option<&Node> {
+        self.children.iter().find(|c| c.name == name)
+    }
+
+    pub fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> + 'a {
+        self.children.iter().filter(move |c| c.name == name)
+    }
+
+    fn str_at(&self, i: usize) -> Option<&str> {
+        match self.props.get(i)? {
+            Prop::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn num_at(&self, i: usize) -> Option<f64> {
+        match self.props.get(i)? {
+            Prop::Int(x) => Some(*x as f64),
+            Prop::Float(x) => Some(*x),
+            _ => None,
+        }
+    }
+
+    /// Three numbers starting at property `i` (the value columns of a `P:` property).
+    fn vec3_at(&self, i: usize) -> Option<Vec3> {
+        Some(Vec3::new(self.num_at(i)? as f32, self.num_at(i + 1)? as f32, self.num_at(i + 2)? as f32))
+    }
+
+    /// The first property as a float array; accepts either array kind.
+    fn floats(&self) -> Vec<f32> {
+        match self.props.first() {
+            Some(Prop::ArrF(v)) => v.clone(),
+            Some(Prop::ArrI(v)) => v.iter().map(|x| *x as f32).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn ints(&self) -> Vec<i32> {
+        match self.props.first() {
+            Some(Prop::ArrI(v)) => v.iter().map(|x| *x as i32).collect(),
+            Some(Prop::ArrF(v)) => v.iter().map(|x| *x as i32).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The `P:` entries of this node's `Properties70` block, keyed by property name.
+    fn properties70(&self) -> HashMap<&str, &Node> {
+        let mut out = HashMap::new();
+        if let Some(props) = self.child("Properties70") {
+            for p in props.children_named("P") {
+                if let Some(name) = p.str_at(0) {
+                    out.insert(name, p);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Loads an FBX file (binary or ASCII). The returned mesh is not finalized yet.
 pub fn load_fbx(path: &Path) -> Result<Mesh> {
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let tree = match AnyTree::from_seekable_reader(BufReader::new(file))
-        .map_err(|e| anyhow!("reading {} as binary FBX: {e}", path.display()))?
-    {
-        AnyTree::V7400(_, tree, _) => tree,
-        _ => bail!("unsupported FBX version (only 7.x binary files are supported)"),
+    let bytes = std::fs::read(path).with_context(|| format!("opening {}", path.display()))?;
+    let root = if bytes.starts_with(BINARY_MAGIC) {
+        from_binary(&bytes).map_err(|e| anyhow!("reading {} as binary FBX: {e:#}", path.display()))?
+    } else {
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|e| anyhow!("{} is neither binary FBX nor ASCII FBX (not text at byte {})", path.display(), e.valid_up_to()))?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let root = fbx_ascii::parse(text).map_err(|e| anyhow!("reading {}: {e:#}", path.display()))?;
+        check_ascii_version(&root)?;
+        root
     };
-    mesh_from_tree(&tree)
+    mesh_from_tree(&root)
+}
+
+/// Parses binary FBX into the shared tree.
+fn from_binary(bytes: &[u8]) -> Result<Node> {
+    let tree = match AnyTree::from_seekable_reader(std::io::Cursor::new(bytes)).map_err(|e| anyhow!("{e}"))? {
+        AnyTree::V7400(_, tree, _) => tree,
+        _ => bail!("unsupported FBX version (only 7.x files are supported)"),
+    };
+    let root = tree.root();
+    Ok(Node { name: String::new(), props: Vec::new(), children: root.children().map(convert_binary).collect() })
+}
+
+fn convert_binary(n: NodeHandle) -> Node {
+    let props = n
+        .attributes()
+        .iter()
+        .map(|a| match a {
+            AttributeValue::Bool(b) => Prop::Bool(*b),
+            AttributeValue::I16(x) => Prop::Int(*x as i64),
+            AttributeValue::I32(x) => Prop::Int(*x as i64),
+            AttributeValue::I64(x) => Prop::Int(*x),
+            AttributeValue::F32(x) => Prop::Float(*x as f64),
+            AttributeValue::F64(x) => Prop::Float(*x),
+            AttributeValue::String(s) => Prop::Str(s.clone()),
+            AttributeValue::ArrI32(v) => Prop::ArrI(v.iter().map(|x| *x as i64).collect()),
+            AttributeValue::ArrI64(v) => Prop::ArrI(v.clone()),
+            AttributeValue::ArrF32(v) => Prop::ArrF(v.clone()),
+            AttributeValue::ArrF64(v) => Prop::ArrF(v.iter().map(|x| *x as f32).collect()),
+            _ => Prop::Other,
+        })
+        .collect();
+    Node { name: n.name().to_string(), props, children: n.children().map(convert_binary).collect() }
+}
+
+/// ASCII FBX 6 uses a different layout (`Properties60`, inline lists) that this loader does not read.
+fn check_ascii_version(root: &Node) -> Result<()> {
+    let version = root
+        .child("FBXHeaderExtension")
+        .and_then(|h| h.child("FBXVersion"))
+        .and_then(|v| v.num_at(0));
+    match version {
+        Some(v) if v < 7000.0 => bail!("FBX 6 ASCII is not supported, re-export as FBX 7 (FBXVersion {v})"),
+        _ => Ok(()),
+    }
 }
 
 /// Builds a mesh from a parsed FBX tree (split out so tests can build trees in memory).
-pub fn mesh_from_tree(tree: &Tree) -> Result<Mesh> {
-    let root = tree.root();
-    let objects = root.first_child_by_name("Objects").context("FBX has no Objects section")?;
+pub fn mesh_from_tree(root: &Node) -> Result<Mesh> {
+    let objects = root.child("Objects").context("FBX has no Objects section")?;
 
     let mut models: HashMap<i64, Model> = HashMap::new();
-    let mut geometries: HashMap<i64, NodeHandle> = HashMap::new();
-    for n in objects.children() {
-        let Some(id) = n.attributes().first().and_then(|a| a.get_i64()) else { continue };
-        match n.name() {
+    let mut geometries: HashMap<i64, &Node> = HashMap::new();
+    for n in &objects.children {
+        let Some(id) = n.num_at(0).map(|x| x as i64) else { continue };
+        match n.name.as_str() {
             "Model" => {
                 models.insert(id, Model::read(n));
             }
-            "Geometry" if n.attributes().get(2).and_then(|a| a.get_string()) == Some("Mesh") => {
+            "Geometry" if n.str_at(2) == Some("Mesh") => {
                 geometries.insert(id, n);
             }
             _ => {}
@@ -49,15 +183,13 @@ pub fn mesh_from_tree(tree: &Tree) -> Result<Mesh> {
     }
     // Connections: "OO", child, parent.
     let mut geo_model: HashMap<i64, Vec<i64>> = HashMap::new();
-    if let Some(conns) = root.first_child_by_name("Connections") {
-        for c in conns.children_by_name("C") {
-            let a = c.attributes();
-            if a.first().and_then(|v| v.get_string()) != Some("OO") {
+    if let Some(conns) = root.child("Connections") {
+        for c in conns.children_named("C") {
+            if c.str_at(0) != Some("OO") {
                 continue;
             }
-            let (Some(child), Some(parent)) = (a.get(1).and_then(|v| v.get_i64()), a.get(2).and_then(|v| v.get_i64())) else {
-                continue;
-            };
+            let (Some(child), Some(parent)) = (c.num_at(1), c.num_at(2)) else { continue };
+            let (child, parent) = (child as i64, parent as i64);
             if geometries.contains_key(&child) && models.contains_key(&parent) {
                 geo_model.entry(child).or_default().push(parent);
             } else if let (true, true) = (models.contains_key(&child), models.contains_key(&parent)) {
@@ -67,7 +199,7 @@ pub fn mesh_from_tree(tree: &Tree) -> Result<Mesh> {
             }
         }
     }
-    let up = up_axis_fix(root);
+    let up = axis_fix(root);
 
     let mut vertices: Vec<Vertex> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
@@ -85,7 +217,8 @@ pub fn mesh_from_tree(tree: &Tree) -> Result<Mesh> {
             continue;
         }
         for owner in owners {
-            let world = up * world_matrix(&models, owner);
+            // Geometric transform first (geometry only), then the model's world transform.
+            let world = up * world_matrix(&models, owner) * models[&owner].geo;
             let nmat = Mat3::from_mat4(world).inverse().transpose();
             let mut cache: HashMap<(u32, i64, i64), u32> = HashMap::new();
             if geo.normals.is_none() {
@@ -137,55 +270,53 @@ pub fn mesh_from_tree(tree: &Tree) -> Result<Mesh> {
 // Scene graph
 
 struct Model {
+    /// `T * Roff * Rp * Rpre * R * Rpost^-1 * Rp^-1 * Soff * Sp * S * Sp^-1`.
     local: Mat4,
+    /// `GeometricTranslation * GeometricRotation * GeometricScaling`, geometry only.
+    geo: Mat4,
     parent: Option<i64>,
 }
 
 impl Model {
-    fn read(n: NodeHandle) -> Model {
-        let (mut t, mut r, mut s) = (Vec3::ZERO, Vec3::ZERO, Vec3::ONE);
-        let (mut pre, mut post) = (Vec3::ZERO, Vec3::ZERO);
+    fn read(n: &Node) -> Model {
+        let props = n.properties70();
         let mut order = 0;
-        if let Some(props) = n.first_child_by_name("Properties70") {
-            for p in props.children_by_name("P") {
-                let a = p.attributes();
-                let Some(name) = a.first().and_then(|v| v.get_string()) else { continue };
-                let vec3 = || -> Option<Vec3> {
-                    Some(Vec3::new(num(a.get(4)?)? as f32, num(a.get(5)?)? as f32, num(a.get(6)?)? as f32))
-                };
-                match name {
-                    "Lcl Translation" => t = vec3().unwrap_or(t),
-                    "Lcl Rotation" => r = vec3().unwrap_or(r),
-                    "Lcl Scaling" => s = vec3().unwrap_or(s),
-                    "PreRotation" => pre = vec3().unwrap_or(pre),
-                    "PostRotation" => post = vec3().unwrap_or(post),
-                    "RotationOrder" => order = a.get(4).and_then(num).unwrap_or(0.0) as i32,
-                    _ => {}
-                }
-            }
+        if let Some(p) = props.get("RotationOrder") {
+            order = p.num_at(4).unwrap_or(0.0) as i32;
         }
-        // Lcl = T * Rpre * R * Rpost^-1 * S (rotation/scaling pivots and offsets are ignored).
-        let local = Mat4::from_translation(t)
+        let vec = |name: &str, default: Vec3| props.get(name).and_then(|p| p.vec3_at(4)).unwrap_or(default);
+        let t = vec("Lcl Translation", Vec3::ZERO);
+        let r = vec("Lcl Rotation", Vec3::ZERO);
+        let s = vec("Lcl Scaling", Vec3::ONE);
+        let pre = vec("PreRotation", Vec3::ZERO);
+        let post = vec("PostRotation", Vec3::ZERO);
+        let roff = vec("RotationOffset", Vec3::ZERO);
+        let rp = vec("RotationPivot", Vec3::ZERO);
+        let soff = vec("ScalingOffset", Vec3::ZERO);
+        let sp = vec("ScalingPivot", Vec3::ZERO);
+        let gt = vec("GeometricTranslation", Vec3::ZERO);
+        let gr = vec("GeometricRotation", Vec3::ZERO);
+        let gs = vec("GeometricScaling", Vec3::ONE);
+
+        let tr = Mat4::from_translation;
+        let local = tr(t)
+            * tr(roff)
+            * tr(rp)
             * euler(pre, 0)
             * euler(r, order)
             * euler(post, 0).inverse()
-            * Mat4::from_scale(s);
-        Model { local, parent: None }
+            * tr(-rp)
+            * tr(soff)
+            * tr(sp)
+            * Mat4::from_scale(s)
+            * tr(-sp);
+        let geo = tr(gt) * euler(gr, 0) * Mat4::from_scale(gs);
+        Model { local, geo, parent: None }
     }
 }
 
-fn num(v: &AttributeValue) -> Option<f64> {
-    match v {
-        AttributeValue::F64(x) => Some(*x),
-        AttributeValue::F32(x) => Some(*x as f64),
-        AttributeValue::I32(x) => Some(*x as f64),
-        AttributeValue::I64(x) => Some(*x as f64),
-        AttributeValue::I16(x) => Some(*x as f64),
-        _ => None,
-    }
-}
-
-/// Euler angles in degrees. FBX rotation order `XYZ` applies X first.
+/// Euler angles in degrees. `order` is the FBX `RotationOrder` enum (0 = XYZ, ...).
+/// FBX rotation order `XYZ` applies X first.
 fn euler(deg: Vec3, order: i32) -> Mat4 {
     let r = deg * (std::f32::consts::PI / 180.0);
     let axis = |a: usize| match a {
@@ -216,31 +347,37 @@ fn world_matrix(models: &HashMap<i64, Model>, id: i64) -> Mat4 {
     m
 }
 
-/// FBX files with Z up (Blender's raw export, 3ds Max) are rotated to Y up.
-fn up_axis_fix(root: NodeHandle) -> Mat4 {
-    let mut up = 1.0;
-    let mut sign = 1.0;
-    if let Some(props) = root.first_child_by_name("GlobalSettings").and_then(|g| g.first_child_by_name("Properties70")) {
-        for p in props.children_by_name("P") {
-            let a = p.attributes();
-            match a.first().and_then(|v| v.get_string()) {
-                Some("UpAxis") => up = a.get(4).and_then(num).unwrap_or(1.0),
-                Some("UpAxisSign") => sign = a.get(4).and_then(num).unwrap_or(1.0),
-                _ => {}
-            }
-        }
+/// Maps the file's coordinate frame (`CoordAxis`, `UpAxis`, `FrontAxis` with their signs) onto
+/// Y up. The file's three axes form the basis B = [right, up, front]; the matrix is B^T, which
+/// takes right to +X, up to +Y and front to +Z. A left-handed basis gives a mirror, which the
+/// winding flip in `mesh_from_tree` handles. Missing or duplicate axes fall back to Y up / Z front.
+fn axis_fix(root: &Node) -> Mat4 {
+    let props = root
+        .child("GlobalSettings")
+        .map(|g| g.properties70())
+        .unwrap_or_default();
+    let get = |name: &str, default: f64| props.get(name).and_then(|p| p.num_at(4)).unwrap_or(default);
+    let (up_i, up_s) = (get("UpAxis", 1.0) as i64, get("UpAxisSign", 1.0));
+    let (fr_i, fr_s) = (get("FrontAxis", 2.0) as i64, get("FrontAxisSign", 1.0));
+    let (co_i, co_s) = (get("CoordAxis", 0.0) as i64, get("CoordAxisSign", 1.0));
+    if (up_i, fr_i, co_i) == (1, 2, 0) && up_s > 0.0 && fr_s > 0.0 && co_s > 0.0 {
+        return Mat4::IDENTITY;
     }
-    let s = if sign < 0.0 { -1.0 } else { 1.0 };
-    match up as i32 {
-        // Z up: (x, y, z) -> (x, z, -y)
-        2 => Mat4::from_cols(
-            glam::Vec4::new(1.0, 0.0, 0.0, 0.0),
-            glam::Vec4::new(0.0, 0.0, -s, 0.0),
-            glam::Vec4::new(0.0, s, 0.0, 0.0),
-            glam::Vec4::W,
-        ),
-        _ => Mat4::IDENTITY,
-    }
+    let axis = |i: i64, s: f64| {
+        let unit = match i {
+            0 => Vec3::X,
+            1 => Vec3::Y,
+            _ => Vec3::Z,
+        };
+        if s < 0.0 { -unit } else { unit }
+    };
+    let right = axis(co_i, co_s);
+    let up = axis(up_i, up_s);
+    let distinct = co_i != up_i && fr_i != up_i && co_i != fr_i;
+    let front = if distinct { axis(fr_i, fr_s) } else { right.cross(up) };
+    let front = if front.length_squared() > 0.0 { front.normalize() } else { Vec3::Z };
+    let b = Mat3::from_cols(right, up, front);
+    Mat4::from_mat3(b.transpose())
 }
 
 // ------------------------------------------------------------------------------------------
@@ -312,43 +449,24 @@ impl Geo {
     }
 }
 
-fn floats(n: NodeHandle) -> Vec<f32> {
-    match n.attributes().first() {
-        Some(AttributeValue::ArrF64(v)) => v.iter().map(|x| *x as f32).collect(),
-        Some(AttributeValue::ArrF32(v)) => v.clone(),
-        _ => Vec::new(),
-    }
-}
-
-fn ints(n: NodeHandle) -> Vec<i32> {
-    match n.attributes().first() {
-        Some(AttributeValue::ArrI32(v)) => v.clone(),
-        Some(AttributeValue::ArrI64(v)) => v.iter().map(|x| *x as i32).collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn read_layer(n: NodeHandle, data_name: &str, index_name: &str, width: usize) -> Option<Layer> {
-    let mapping = match n.first_child_by_name("MappingInformationType")?.attributes().first()?.get_string()? {
+fn read_layer(n: &Node, data_name: &str, index_name: &str, width: usize) -> Option<Layer> {
+    let mapping = match n.child("MappingInformationType")?.str_at(0)? {
         "ByPolygonVertex" => Mapping::ByPolygonVertex,
         "ByVertice" | "ByVertex" | "ByControlPoint" => Mapping::ByVertex,
         "ByPolygon" => Mapping::ByPolygon,
         "AllSame" => Mapping::AllSame,
         _ => return None,
     };
-    let data = floats(n.first_child_by_name(data_name)?);
-    let indexed = n
-        .first_child_by_name("ReferenceInformationType")
-        .and_then(|r| r.attributes().first().and_then(|a| a.get_string()))
-        == Some("IndexToDirect");
-    let index = if indexed { n.first_child_by_name(index_name).map(ints).unwrap_or_default() } else { Vec::new() };
+    let data = n.child(data_name)?.floats();
+    let indexed = n.child("ReferenceInformationType").and_then(|r| r.str_at(0)) == Some("IndexToDirect");
+    let index = if indexed { n.child(index_name).map(|i| i.ints()).unwrap_or_default() } else { Vec::new() };
     Some(Layer { mapping, data, width, index })
 }
 
-fn read_geometry(n: NodeHandle) -> Result<Geo> {
-    let verts = floats(n.first_child_by_name("Vertices").context("geometry without Vertices")?);
+fn read_geometry(n: &Node) -> Result<Geo> {
+    let verts = n.child("Vertices").context("geometry without Vertices")?.floats();
     let positions: Vec<[f32; 3]> = verts.as_chunks::<3>().0.to_vec();
-    let raw = ints(n.first_child_by_name("PolygonVertexIndex").context("geometry without PolygonVertexIndex")?);
+    let raw = n.child("PolygonVertexIndex").context("geometry without PolygonVertexIndex")?.ints();
     let mut cp = Vec::with_capacity(raw.len());
     let mut triangles = Vec::new();
     let mut start = 0usize;
@@ -374,9 +492,7 @@ fn read_geometry(n: NodeHandle) -> Result<Geo> {
             poly += 1;
         }
     }
-    let normals = n
-        .first_child_by_name("LayerElementNormal")
-        .and_then(|l| read_layer(l, "Normals", "NormalsIndex", 3));
-    let uvs = n.first_child_by_name("LayerElementUV").and_then(|l| read_layer(l, "UV", "UVIndex", 2));
+    let normals = n.child("LayerElementNormal").and_then(|l| read_layer(l, "Normals", "NormalsIndex", 3));
+    let uvs = n.child("LayerElementUV").and_then(|l| read_layer(l, "UV", "UVIndex", 2));
     Ok(Geo { positions, cp, triangles, normals, uvs })
 }

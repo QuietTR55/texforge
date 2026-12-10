@@ -1,0 +1,57 @@
+; FBX 7.4.0 project file
+; Hand-written ASCII quad (XY plane, unit square) with pivots and offsets, used by tests/fbx_ascii.rs.
+; Model: RotationPivot (1,0,0), Lcl Rotation Z=90, PreRotation X=90, GeometricTranslation (0,0,2).
+; Expected world positions (before normalization): (1,-2,-1), (1,-2,0), (0,-2,0), (0,-2,-1).
+FBXHeaderExtension:  {
+    FBXHeaderVersion: 1003
+    FBXVersion: 7400
+}
+GlobalSettings:  {
+    Version: 1000
+    Properties70:  {
+        P: "UpAxis", "int", "Integer", "",1
+        P: "UpAxisSign", "int", "Integer", "",1
+        P: "FrontAxis", "int", "Integer", "",2
+        P: "FrontAxisSign", "int", "Integer", "",1
+        P: "CoordAxis", "int", "Integer", "",0
+        P: "CoordAxisSign", "int", "Integer", "",1
+    }
+}
+Objects:  {
+    Geometry: 1, "Geometry::Quad", "Mesh" {
+        Vertices: *12 {
+            a: 0,0,0, 1,0,0, 1,1,0, 0,1,0
+        }
+        PolygonVertexIndex: *4 {
+            a: 0,1,2,-4
+        }
+        GeometryVersion: 124
+        LayerElementUV: 0 {
+            Version: 101
+            Name: "UVMap"
+            MappingInformationType: "ByVertice"
+            ReferenceInformationType: "Direct"
+            UV: *8 {
+                a: 0,0,1,0,1,1,0,1
+            }
+        }
+    }
+    Model: 2, "Model::Pivoted", "Mesh" {
+        Version: 232
+        Properties70:  {
+            P: "RotationOrder", "enum", "", "",0
+            P: "PreRotation", "Vector3D", "Vector", "",90,0,0
+            P: "RotationPivot", "Vector3D", "Vector", "",1,0,0
+            P: "GeometricTranslation", "Vector3D", "Vector", "",0,0,2
+            P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+            P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,90
+            P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+        }
+        Shading: T
+        Culling: "CullingOff"
+    }
+}
+Connections:  {
+    C: "OO",1,2
+    C: "OO",2,0
+}
