@@ -16,6 +16,7 @@ mod smudge;
 mod io;
 pub use io::Padding;
 pub mod bake;
+pub mod hpbake;
 
 pub const FMT_A: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm; // color rgb + alpha
 pub const FMT_B: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm; // rough, metal, rough_a, metal_a
@@ -426,6 +427,8 @@ pub struct Engine {
     bakes: bake::Bakes,
     /// Color ID map: GPU texture, CPU copy and source (`engine/idmask.rs`).
     ids: idmask::IdState,
+    /// High-poly normal bake: the baked normal map and its background job.
+    pub hp: hpbake::HpState,
     /// Environment lighting, shadows and SSAO for the viewport (`engine/viewport.rs`).
     fx: ViewportFx,
     /// Smudge and blur brushes: pipelines, scratch textures (`engine/smudge.rs`).
@@ -663,6 +666,7 @@ impl Engine {
         let l_empty = layout(&device, &layouts.empty);
         let l_dab = layout(&device, &layouts.dab);
         let l_apply = layout(&device, &layouts.apply);
+        let hp = hpbake::HpState::new(&device, &queue);
         let bakes = bake::Bakes::new(&device, &queue, res);
         let ids = idmask::IdState::new(&device, res);
         let l_comp = layout2(&device, &layouts.composite, bakes.comp_layout());
@@ -905,6 +909,7 @@ impl Engine {
             lx,
             bakes,
             ids,
+            hp,
             fx,
         };
         engine.prepare_blit_pipelines();
@@ -969,6 +974,7 @@ impl Engine {
         self.set_highlight(None);
         self.fx.mesh_changed();
         self.bake();
+        self.hp_invalidate();
         self.bakes_invalidate();
         self.ids_rebuild();
         self.revision += 1;
@@ -1695,6 +1701,7 @@ impl Engine {
         self.stroke_mask = rt.6;
         self.lx.free_buffers();
         self.bake();
+        self.hp_invalidate();
         self.bakes_invalidate();
         self.ids_rebuild();
         self.trim_history();

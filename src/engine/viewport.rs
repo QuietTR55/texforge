@@ -767,7 +767,7 @@ impl Engine {
                 pass.draw(0..3, 0..1);
             }
         }
-        let vp_bg = self.bakes.viewport_group(&self.device, &self.ids.tex.view);
+        let vp_bg = self.bakes.viewport_group(&self.device, &self.ids.tex.view, self.hp.view());
         {
             let mut pass = begin_pass(
                 &mut enc,

@@ -586,6 +586,10 @@ impl TexForgeApp {
                 self.engine.set_mesh(p.mesh);
                 self.engine.set_baked(&p.bakes);
                 self.engine.set_id_data(&p.id);
+                if let Some((n, data, settings)) = p.hp_bake {
+                    self.engine.hp.settings = settings;
+                    self.engine.set_baked_normal(n, data);
+                }
                 if !p.bakes.is_empty() {
                     self.bake_ui.settings = self.engine.bake_settings();
                 }

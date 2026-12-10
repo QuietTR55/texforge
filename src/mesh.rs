@@ -32,6 +32,9 @@ pub struct Mesh {
     /// Material index of every triangle, from the file (OBJ `usemtl` groups, glTF primitive
     /// materials). Empty means every face is material 0. Used by the Color ID map.
     pub face_material: Vec<u32>,
+    /// (center, scale) applied to the positions at normalization: original = stored * scale
+    /// + center. Identity for meshes that were never normalized.
+    pub normalization: (Vec3, f32),
 }
 
 /// Data derived from the geometry once per mesh.
@@ -57,7 +60,7 @@ impl Mesh {
     /// Builds a mesh from raw geometry and its ray-cast hierarchy and face ids. Doesn't
     /// normalize the mesh or compute tangents and curvature (see `finalize`).
     pub fn new(name: impl Into<String>, vertices: Vec<Vertex>, indices: Vec<u32>) -> Mesh {
-        let mut m = Mesh { name: name.into(), vertices, indices, accel: None, face_material: Vec::new() };
+        let mut m = Mesh { name: name.into(), vertices, indices, accel: None, face_material: Vec::new(), normalization: (Vec3::ZERO, 1.0) };
         m.build_accel();
         m
     }
@@ -110,6 +113,27 @@ impl Mesh {
 
     /// Loads OBJ, glTF, GLB or binary FBX. All sub-meshes are merged into one texture set.
     pub fn load(path: &Path) -> Result<Mesh> {
+        let mut mesh = Self::load_raw(path)?;
+        mesh.finalize();
+        Ok(mesh)
+    }
+
+    /// Loads like `load`, but normalizes with the given (center, scale) instead of the mesh's
+    /// own bounds. Used for a high-poly mesh that must share the low-poly mesh's space.
+    pub fn load_with_transform(path: &Path, center: Vec3, scale: f32) -> Result<Mesh> {
+        let mut mesh = Self::load_raw(path)?;
+        let scale = scale.max(1e-9);
+        for v in &mut mesh.vertices {
+            v.pos = ((Vec3::from(v.pos) - center) / scale).into();
+        }
+        mesh.normalization = (center, scale);
+        mesh.compute_tangents();
+        mesh.compute_curvature();
+        mesh.build_accel();
+        Ok(mesh)
+    }
+
+    fn load_raw(path: &Path) -> Result<Mesh> {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -125,7 +149,6 @@ impl Mesh {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "mesh".into());
-        mesh.finalize();
         Ok(mesh)
     }
 
@@ -158,6 +181,7 @@ impl Mesh {
         for v in &mut self.vertices {
             v.pos = ((Vec3::from(v.pos) - center) / radius).into();
         }
+        self.normalization = (center, radius);
     }
 
     pub fn compute_smooth_normals(&mut self) {
@@ -325,7 +349,7 @@ impl Mesh {
                 }
             }
         }
-        let mut m = Mesh { name: "Rounded Cube".into(), vertices, indices, accel: None, face_material: Vec::new() };
+        let mut m = Mesh { name: "Rounded Cube".into(), vertices, indices, accel: None, face_material: Vec::new(), normalization: (Vec3::ZERO, 1.0) };
         m.finalize();
         m
     }
@@ -352,7 +376,7 @@ impl Mesh {
                 indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
             }
         }
-        let mut m = Mesh { name: "Sphere".into(), vertices, indices, accel: None, face_material: Vec::new() };
+        let mut m = Mesh { name: "Sphere".into(), vertices, indices, accel: None, face_material: Vec::new(), normalization: (Vec3::ZERO, 1.0) };
         m.finalize();
         m
     }
@@ -399,7 +423,7 @@ fn load_obj(path: &Path) -> Result<Mesh> {
     if vertices.is_empty() {
         bail!("OBJ contains no geometry");
     }
-    let mut m = Mesh { name: String::new(), vertices, indices, accel: None, face_material };
+    let mut m = Mesh { name: String::new(), vertices, indices, accel: None, face_material, normalization: (Vec3::ZERO, 1.0) };
     if missing_normals {
         m.compute_smooth_normals();
     }
@@ -472,7 +496,7 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
     if vertices.is_empty() {
         bail!("glTF contains no triangle geometry");
     }
-    let mut m = Mesh { name: String::new(), vertices, indices, accel: None, face_material };
+    let mut m = Mesh { name: String::new(), vertices, indices, accel: None, face_material, normalization: (Vec3::ZERO, 1.0) };
     if missing_normals {
         m.compute_smooth_normals();
     }

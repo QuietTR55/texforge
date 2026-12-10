@@ -81,6 +81,8 @@ pub struct LoadedProject {
     pub bakes: crate::engine::bake::BakedData,
     /// Color ID map source and image; empty for projects saved without them.
     pub id: crate::engine::idmask::IdData,
+    /// High-poly baked normal (see `hpbake`).
+    pub hp_bake: Option<crate::hpbake::BakedFile>,
 }
 
 impl LoadedProject {
@@ -172,6 +174,7 @@ pub fn save_project_with_export(
     std::fs::write(dir.join("project.json"), serde_json::to_string_pretty(&pf)?)?;
     crate::engine::bake::save_bakes(dir, engine)?;
     crate::engine::idmask::save_id_map(dir, engine)?;
+    crate::hpbake::save_baked(dir, n, engine.read_baked_normal().as_deref(), &engine.hp.settings)?;
     Ok(())
 }
 
@@ -228,7 +231,7 @@ pub fn load_project(dir: &Path) -> Result<LoadedProject> {
         layers: pf.layers,
         next_id: pf.next_id,
     };
-    Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels, images, export: pf.export, bakes: crate::engine::bake::load_bakes(dir), id: crate::engine::idmask::load_id_map(dir) })
+    Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels, images, export: pf.export, bakes: crate::engine::bake::load_bakes(dir), id: crate::engine::idmask::load_id_map(dir), hp_bake: crate::hpbake::load_baked(dir)? })
 }
 
 /// Which channel an imported image fills.
