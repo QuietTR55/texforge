@@ -220,6 +220,22 @@ fn main() -> anyhow::Result<()> {
             });
             engine.end_stroke();
 
+            // Paint on the top layer: the composite prefix cache (`engine/compcache.rs`) reuses
+            // everything below it, so this is the cheap case. Same frame as above.
+            let top = doc.layers[n - 1].id;
+            assert!(engine.begin_stroke(top, PaintTarget::Content));
+            let mut frame = 0usize;
+            measure(&mut rows, res, n, "stroke frame on top layer: dabs + composite + viewport", 3, 10, || {
+                frame += 1;
+                ms(|| {
+                    engine.stroke_dabs(&dabs_at(frame), &brush, Tool::Paint);
+                    engine.composite(&doc);
+                    engine.render_viewport(&cam, FRAME_W, FRAME_H, &base);
+                    sync(&device);
+                })
+            });
+            engine.end_stroke();
+
             measure(&mut rows, res, n, "composite only", 2, 10, || ms(|| {
                 engine.composite(&doc);
                 sync(&device);

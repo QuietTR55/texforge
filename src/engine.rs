@@ -13,6 +13,7 @@ use wgpu::util::DeviceExt;
 
 pub mod brush;
 mod smudge;
+mod compcache;
 mod io;
 pub use io::Padding;
 pub mod bake;
@@ -520,6 +521,8 @@ pub struct Engine {
     fx: ViewportFx,
     /// Smudge and blur brushes: pipelines, scratch textures (`engine/smudge.rs`).
     smudge: smudge::SmudgeState,
+    /// Composite prefix cache for strokes (`engine/compcache.rs`).
+    cc: compcache::CompCache,
     /// Layer-operation pipelines: mask bake, mask from alpha, rasterize (`engine/layerops.rs`).
     ops: layerops::OpsState,
 }
@@ -1007,6 +1010,7 @@ impl Engine {
             fill: Default::default(),
             ext: Default::default(),
             smudge: Default::default(),
+            cc: Default::default(),
             ops: Default::default(),
             uv,
             materials: Default::default(),
@@ -1070,7 +1074,8 @@ impl Engine {
     fn create_res_targets(device: &wgpu::Device, res: u32) -> (Tex, Tex, Tex, [[Tex; 3]; 2], Tex, Tex, Tex, Tex) {
         let rt = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let rt_rb = rt | wgpu::TextureUsages::COPY_SRC;
-        let acc = |l: &str| create_tex(device, l, res, res, FMT_MAT, rt);
+        let acc_usage = rt | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+        let acc = |l: &str| create_tex(device, l, res, res, FMT_MAT, acc_usage);
         (
             create_tex(device, "bake0", res, res, FMT_BAKE, rt_rb),
             create_tex(device, "bake1", res, res, FMT_BAKE, rt_rb | wgpu::TextureUsages::COPY_DST),
@@ -1337,6 +1342,7 @@ impl Engine {
         self.queue.submit([enc.finish()]);
         self.stroke = Some(Snapshot { layer: id, target, textures });
         self.smudge.reset();
+        self.cc_drop();
         true
     }
 
@@ -1526,6 +1532,7 @@ impl Engine {
 
     pub fn end_stroke(&mut self) {
         self.uv.stroke_uv = false;
+        self.cc_drop();
         if let Some(s) = self.stroke.take() {
             self.push_undo(UndoEntry::Pixels(s));
         }
@@ -1610,22 +1617,30 @@ impl Engine {
         self.resolve_fills(doc);
         self.prepare_layer_buffers(doc);
         let mut enc = self.device.create_command_encoder(&Default::default());
-        {
-            let _p = begin_pass(
-                &mut enc,
-                "accum_clear",
-                &[
-                    color_attachment(&self.accum[0][0].view, Some([0.5, 0.5, 0.5, 1.0])),
-                    color_attachment(&self.accum[0][1].view, Some([0.5, 0.0, 0.5, 1.0])),
-                    // No emissive, and opacity 1 (fully opaque) at the bottom of the stack.
-                    color_attachment(&self.accum[0][2].view, Some([0.0, 0.0, 0.0, 1.0])),
-                ],
-                None,
-            );
-        }
-        let mut cur = 0usize;
         // Members of a folder are composited by the folder (`composite_item`).
-        for layer in doc.layers.iter().filter(|l| l.visible && l.opacity > 0.0 && doc.folder_of(l).is_none()) {
+        let items: Vec<&Layer> = doc.layers.iter().filter(|l| l.visible && l.opacity > 0.0 && doc.folder_of(l).is_none()).collect();
+        // During a stroke the items below the painted one are reused from the prefix cache.
+        let (mut cur, start) = match self.cc_plan(doc, &items) {
+            Some((k, sig)) if self.cc_hit(&sig) => {
+                self.cc_restore(&mut enc);
+                (0, k)
+            }
+            Some((k, sig)) => {
+                self.clear_accum(&mut enc);
+                let mut cur = 0usize;
+                for layer in &items[..k] {
+                    cur = self.composite_item(&mut enc, doc, layer, cur);
+                }
+                self.cc_store(&mut enc, cur, sig);
+                (cur, k)
+            }
+            None => {
+                self.cc.clear();
+                self.clear_accum(&mut enc);
+                (0, 0)
+            }
+        };
+        for layer in &items[start..] {
             cur = self.composite_item(&mut enc, doc, layer, cur);
         }
         let bg = bind_group(&self.device, &self.layouts.dilate, &[
