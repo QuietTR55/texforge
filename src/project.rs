@@ -130,19 +130,14 @@ pub fn save_project_with_export(
         b => b.clone(),
     };
     let n = engine.res;
-    for layer in &doc.layers {
-        let Some(px) = engine.read_layer(layer.id) else { continue };
-        let base = dir.join(format!("layer_{}", layer.id));
-        if !layer.is_mask_only() {
-            RgbaImage::from_raw(n, n, px.a).context("layer a")?.save(base.with_extension("a.png"))?;
-            RgbaImage::from_raw(n, n, px.b).context("layer b")?.save(base.with_extension("b.png"))?;
-            let hf: &[f16] = bytemuck::cast_slice(&px.h);
-            let h16: Vec<u16> = hf.iter().map(|v| (v.to_f32().clamp(0.0, 1.0) * 65535.0 + 0.5) as u16).collect();
-            ImageBuffer::<LumaA<u16>, Vec<u16>>::from_raw(n, n, h16)
-                .context("layer h")?
-                .save(base.with_extension("h.png"))?;
-        }
-        GrayImage::from_raw(n, n, px.mask).context("mask")?.save(base.with_extension("mask.png"))?;
+    // The readback goes through the engine, one layer at a time. The PNG encoding of a few
+    // layers at once runs in parallel, so only that many readbacks are in memory.
+    for group in doc.layers.chunks(layer_threads()) {
+        let batch: Vec<(&Layer, LayerPixels)> = group.iter().filter_map(|l| engine.read_layer(l.id).map(|px| (l, px))).collect();
+        std::thread::scope(|s| {
+            let handles: Vec<_> = batch.into_iter().map(|(layer, px)| s.spawn(move || write_layer_pngs(dir, n, layer, px))).collect();
+            handles.into_iter().map(|h| h.join().expect("png encoder panicked")).collect::<Result<Vec<()>>>()
+        })?;
     }
     // Images used by fill layers are copied in, so the project is self-contained.
     let mut used: Vec<ImageId> = doc.layers.iter().flat_map(|l| l.sources.image_ids()).collect();
@@ -178,6 +173,42 @@ pub fn save_project_with_export(
     Ok(())
 }
 
+/// How many layers are encoded or decoded at once.
+fn layer_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |t| t.get()).clamp(1, 8)
+}
+
+/// Writes one layer's PNGs (color, roughness/metallic, height, mask).
+fn write_layer_pngs(dir: &Path, n: u32, layer: &Layer, px: LayerPixels) -> Result<()> {
+    let base = dir.join(format!("layer_{}", layer.id));
+    if !layer.is_mask_only() {
+        RgbaImage::from_raw(n, n, px.a).context("layer a")?.save(base.with_extension("a.png"))?;
+        RgbaImage::from_raw(n, n, px.b).context("layer b")?.save(base.with_extension("b.png"))?;
+        let hf: &[f16] = bytemuck::cast_slice(&px.h);
+        let h16: Vec<u16> = hf.iter().map(|v| (v.to_f32().clamp(0.0, 1.0) * 65535.0 + 0.5) as u16).collect();
+        ImageBuffer::<LumaA<u16>, Vec<u16>>::from_raw(n, n, h16)
+            .context("layer h")?
+            .save(base.with_extension("h.png"))?;
+    }
+    GrayImage::from_raw(n, n, px.mask).context("mask")?.save(base.with_extension("mask.png"))?;
+    Ok(())
+}
+
+/// Reads one layer's PNGs back (the inverse of `write_layer_pngs`).
+fn read_layer_pngs(dir: &Path, n: u32, layer: &Layer) -> Result<(LayerId, LayerPixels)> {
+    let base = dir.join(format!("layer_{}", layer.id));
+    let mask = image::open(base.with_extension("mask.png"))?.to_luma8();
+    let mut px = LayerPixels { size: n, a: Vec::new(), b: Vec::new(), h: Vec::new(), mask: mask.into_raw() };
+    if !layer.is_mask_only() {
+        px.a = image::open(base.with_extension("a.png"))?.to_rgba8().into_raw();
+        px.b = image::open(base.with_extension("b.png"))?.to_rgba8().into_raw();
+        let h = image::open(base.with_extension("h.png"))?.to_luma_alpha16().into_raw();
+        let hf: Vec<f16> = h.iter().map(|v| f16::from_f32(*v as f32 / 65535.0)).collect();
+        px.h = bytemuck::cast_slice(&hf).to_vec();
+    }
+    Ok((layer.id, px))
+}
+
 pub fn load_project(dir: &Path) -> Result<LoadedProject> {
     let text = std::fs::read_to_string(dir.join("project.json")).context("project.json not found in folder")?;
     // Check the version before the rest, so a newer project gets a clear message rather than
@@ -200,19 +231,14 @@ pub fn load_project(dir: &Path) -> Result<LoadedProject> {
     };
     let mesh = mesh_source.load()?;
     let n = pf.resolution;
+    // Decoding runs a few layers at once.
     let mut pixels = HashMap::new();
-    for layer in &pf.layers {
-        let base = dir.join(format!("layer_{}", layer.id));
-        let mask = image::open(base.with_extension("mask.png"))?.to_luma8();
-        let mut px = LayerPixels { size: n, a: Vec::new(), b: Vec::new(), h: Vec::new(), mask: mask.into_raw() };
-        if !layer.is_mask_only() {
-            px.a = image::open(base.with_extension("a.png"))?.to_rgba8().into_raw();
-            px.b = image::open(base.with_extension("b.png"))?.to_rgba8().into_raw();
-            let h = image::open(base.with_extension("h.png"))?.to_luma_alpha16().into_raw();
-            let hf: Vec<f16> = h.iter().map(|v| f16::from_f32(*v as f32 / 65535.0)).collect();
-            px.h = bytemuck::cast_slice(&hf).to_vec();
-        }
-        pixels.insert(layer.id, px);
+    for group in pf.layers.chunks(layer_threads()) {
+        let decoded = std::thread::scope(|s| {
+            let handles: Vec<_> = group.iter().map(|layer| s.spawn(move || read_layer_pngs(dir, n, layer))).collect();
+            handles.into_iter().map(|h| h.join().expect("png decoder panicked")).collect::<Result<Vec<_>>>()
+        })?;
+        pixels.extend(decoded);
     }
     let mut images = Vec::new();
     for img in &pf.images {

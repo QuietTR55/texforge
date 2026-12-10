@@ -19,11 +19,13 @@
 //! maps live in `Bakes::maps` (RGBA16F: R = AO, G = thickness, B / A = AO / thickness
 //! baked) and are bound at `@group(1)` of the composite and viewport passes.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use super::{
     begin_pass, bgl, bind_group, color_attachment, create_tex, shader, target, vertex_layout, Bind, Engine, Res, Tex,
     FMT_DEPTH, LAYER_USAGE,
 };
-use crate::document::{ColorSelectParams, GeneratorParams, Layer, MaskGenerator, WorldGenParams, COLOR_SELECT_MAX};
+use crate::document::{ColorSelectParams, GeneratorParams, Layer, LayerId, MaskGenerator, WorldGenParams, COLOR_SELECT_MAX};
 use crate::wgpu;
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -192,6 +194,18 @@ pub struct Bakes {
     /// Layout of `@group(2)` in the viewport pass: the maps, the color ID map (binding 1) and
     /// the high-poly baked normal (binding 2).
     vp_layout: wgpu::BindGroupLayout,
+    /// `@group(1)` per layer, reused across composites (`composite_group`). Interior
+    /// mutability because the composite passes hold `&Engine`. Cleared whenever the maps or
+    /// the color ID texture are recreated, since the bind groups point at them.
+    group_cache: RefCell<HashMap<LayerId, GroupEntry>>,
+}
+
+/// One cached composite `@group(1)`: its uniform buffer, the values last written to it and
+/// the bind group that reads it.
+struct GroupEntry {
+    buf: wgpu::Buffer,
+    uniform: GenUniform,
+    bind_group: wgpu::BindGroup,
 }
 
 fn flags_buf(device: &wgpu::Device, f: [f32; 4]) -> wgpu::Buffer {
@@ -207,7 +221,7 @@ impl Bakes {
         let comp_layout = bgl(device, "bake_maps_comp", &[Bind::TexFilter, Bind::Uniform, Bind::TexLoad]);
         let vp_layout = bgl(device, "bake_maps_vp", &[Bind::TexFilter, Bind::TexLoad, Bind::TexFilter]);
         let maps = Self::create_maps(device, queue, res);
-        Bakes { maps, ao_valid: false, th_valid: false, settings: BakeSettings::default(), job: None, pipes: None, comp_layout, vp_layout }
+        Bakes { maps, ao_valid: false, th_valid: false, settings: BakeSettings::default(), job: None, pipes: None, comp_layout, vp_layout, group_cache: RefCell::new(HashMap::new()) }
     }
 
     /// Maps at their defaults (AO = 1, thickness = 0, nothing baked).
@@ -236,19 +250,42 @@ impl Bakes {
     }
 
     /// `@group(1)` for one layer's composite pass: the baked maps, the layer's world-space
-    /// and color selection parameters, and the color ID map.
-    pub(super) fn composite_group(&self, device: &wgpu::Device, layer: &Layer, id_view: &wgpu::TextureView) -> wgpu::BindGroup {
+    /// and color selection parameters, and the color ID map. Cached per layer: the uniform
+    /// buffer is rewritten only when its values change, and the bind group is reused. The
+    /// cache is dropped by `clear_groups` (the maps and ID texture are recreated) and pruned
+    /// by `forget_layers`.
+    pub(super) fn composite_group(&self, device: &wgpu::Device, queue: &wgpu::Queue, layer: &Layer, id_view: &wgpu::TextureView) -> wgpu::BindGroup {
         let u = GenUniform::new(&layer.world, &layer.color_select);
+        let mut cache = self.group_cache.borrow_mut();
+        if let Some(e) = cache.get_mut(&layer.id) {
+            if bytemuck::bytes_of(&e.uniform) != bytemuck::bytes_of(&u) {
+                queue.write_buffer(&e.buf, 0, bytemuck::bytes_of(&u));
+                e.uniform = u;
+            }
+            return e.bind_group.clone();
+        }
         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("bake_gen"),
             contents: bytemuck::bytes_of(&u),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        bind_group(
+        let bind_group = bind_group(
             device,
             &self.comp_layout,
             &[Res::View(&self.maps.view), Res::Buf(&buf), Res::View(id_view)],
-        )
+        );
+        cache.insert(layer.id, GroupEntry { buf, uniform: u, bind_group: bind_group.clone() });
+        bind_group
+    }
+
+    /// Drops every cached composite group (their views are about to be replaced).
+    pub(super) fn clear_groups(&mut self) {
+        self.group_cache.get_mut().clear();
+    }
+
+    /// Drops the cached groups of layers that are no longer in the document.
+    pub(super) fn forget_layers(&mut self, live: &[Layer]) {
+        self.group_cache.get_mut().retain(|id, _| live.iter().any(|l| l.id == *id));
     }
 
     fn ensure_pipes(&mut self, device: &wgpu::Device) {
@@ -623,6 +660,7 @@ impl Engine {
         self.bakes.ao_valid = false;
         self.bakes.th_valid = false;
         self.bakes.maps = Bakes::create_maps(&self.device, &self.queue, self.res);
+        self.bakes.clear_groups();
     }
 }
 

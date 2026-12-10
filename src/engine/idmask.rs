@@ -101,6 +101,7 @@ impl Engine {
             wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
         );
         self.ids.cpu = px;
+        self.bakes.clear_groups();
         self.composite_dirty = true;
     }
 }

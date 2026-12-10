@@ -1508,7 +1508,7 @@ impl Engine {
             Res::View(&self.bake0.view),
             Res::View(&self.bake1.view),
         ]);
-        let bake_bg = self.bakes.composite_group(&self.device, layer, &self.ids.tex.view);
+        let bake_bg = self.bakes.composite_group(&self.device, &self.queue, layer, &self.ids.tex.view);
         let mut pass = begin_pass(enc, "composite", &[color_attachment(dst[0], None), color_attachment(dst[1], None)], None);
         pass.set_pipeline(&self.pipes.composite);
         pass.set_bind_group(0, &bg, &[]);
@@ -1640,24 +1640,24 @@ impl Engine {
 
     /// A copy of `src` resampled to `res`×`res`. 1×1 textures (fill-layer placeholders) are
     /// returned as plain copies, since they hold no pixels.
-    fn resampled(&self, src: &Tex, res: u32) -> Tex {
+    /// Records a resample of `src` to `res` (1x1 textures are copied) into `enc`. Every call
+    /// in one encoder must use the same `res`: the blit uniform holds a single size.
+    fn resampled_into(&self, enc: &mut wgpu::CommandEncoder, src: &Tex, res: u32) -> Tex {
         let size = if src.width == 1 { 1 } else { res };
         let t = create_tex(&self.device, "resampled", size, size, src.format, LAYER_USAGE);
-        let mut enc = self.device.create_command_encoder(&Default::default());
         if size == 1 {
-            copy_tex(&mut enc, src, &t);
+            copy_tex(enc, src, &t);
         } else {
-            self.blit(&mut enc, src, &t, "fs_resample");
+            self.blit(enc, src, &t, "fs_resample");
         }
-        self.queue.submit([enc.finish()]);
         t
     }
 
-    fn resample_layer(&self, l: &mut LayerGpu, res: u32) {
-        l.a = self.resampled(&l.a, res);
-        l.b = self.resampled(&l.b, res);
-        l.h = self.resampled(&l.h, res);
-        l.mask = self.resampled(&l.mask, res);
+    fn resample_layer(&self, enc: &mut wgpu::CommandEncoder, l: &mut LayerGpu, res: u32) {
+        l.a = self.resampled_into(enc, &l.a, res);
+        l.b = self.resampled_into(enc, &l.b, res);
+        l.h = self.resampled_into(enc, &l.h, res);
+        l.mask = self.resampled_into(enc, &l.mask, res);
     }
 
     /// Changes texture resolution, resampling every layer and every layer snapshot in the
@@ -1668,9 +1668,11 @@ impl Engine {
         }
         self.end_stroke();
         self.prepare_blit_pipelines();
+        // All resamples go into one submission (one size, so one blit uniform).
+        let mut enc = self.device.create_command_encoder(&Default::default());
         let mut layers = std::mem::take(&mut self.layers);
         for l in layers.values_mut() {
-            self.resample_layer(l, res);
+            self.resample_layer(&mut enc, l, res);
         }
         self.layers = layers;
         let mut stacks = [std::mem::take(&mut self.undo_stack), std::mem::take(&mut self.redo_stack)];
@@ -1678,16 +1680,18 @@ impl Engine {
             match entry {
                 UndoEntry::Pixels(snap) => {
                     for t in snap.textures.iter_mut() {
-                        *t = self.resampled(t, res);
+                        let new = self.resampled_into(&mut enc, t, res);
+                        *t = new;
                     }
                 }
                 UndoEntry::Layers { stash, .. } => {
                     for l in stash.values_mut() {
-                        self.resample_layer(l, res);
+                        self.resample_layer(&mut enc, l, res);
                     }
                 }
             }
         }
+        self.queue.submit([enc.finish()]);
         [self.undo_stack, self.redo_stack] = stacks;
         self.res = res;
         let rt = Self::create_res_targets(&self.device, res);
@@ -1705,6 +1709,8 @@ impl Engine {
         self.bakes_invalidate();
         self.ids_rebuild();
         self.trim_history();
+        // The new targets are empty until the next composite.
+        self.composite_dirty = true;
         self.revision += 1;
     }
 

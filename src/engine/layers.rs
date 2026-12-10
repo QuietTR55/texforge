@@ -110,6 +110,7 @@ impl Engine {
     pub(super) fn prepare_layer_buffers(&mut self, doc: &Document) {
         self.lx.thumbs_stale = true;
         self.lx.sync_locks(&doc.layers);
+        self.bakes.forget_layers(&doc.layers);
         let res = self.res;
         let d = &self.device;
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -160,7 +161,7 @@ impl Engine {
         layer: &Layer,
         dst: &[&wgpu::TextureView],
     ) {
-        let bake_bg = self.bakes.composite_group(&self.device, layer, &self.ids.tex.view);
+        let bake_bg = self.bakes.composite_group(&self.device, &self.queue, layer, &self.ids.tex.view);
         let colors: Vec<_> = dst.iter().map(|v| color_attachment(v, None)).collect();
         let mut pass = begin_pass(enc, label, &colors, None);
         pass.set_pipeline(pipe);
