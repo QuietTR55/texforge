@@ -1,0 +1,150 @@
+name: Release
+
+# Builds the editor and the export CLI for Linux, Windows and macOS.
+# A tag push (v*) also publishes a GitHub release with the archives and SHA256 checksums.
+# A manual run (workflow_dispatch) only builds the archives, as workflow artifacts.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-13
+            target: x86_64-apple-darwin
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install windowing headers (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libgtk-3-dev
+      - name: Build
+        run: cargo build --release --locked --bins
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $VERSION"
+            exit 1
+          fi
+          NAME="texforge-${VERSION}-${TARGET}"
+          STAGE="$RUNNER_TEMP/$NAME"
+          mkdir -p "$STAGE" dist
+          cp target/release/texforge target/release/texforge-export "$STAGE/"
+          cp README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "$STAGE/"
+          tar -C "$RUNNER_TEMP" -czf "dist/$NAME.$ARCHIVE" "$NAME"
+          (cd dist && shasum -a 256 "$NAME.$ARCHIVE" > "$NAME.$ARCHIVE.sha256")
+          cat "dist/$NAME.$ARCHIVE.sha256"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path Cargo.toml -Pattern '^version' | Select-Object -First 1).Line.Split('"')[1]
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            Write-Error "tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
+          }
+          $name = "texforge-$version-$env:TARGET"
+          $stage = Join-Path $env:RUNNER_TEMP $name
+          New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
+          Copy-Item target/release/texforge.exe, target/release/texforge-export.exe $stage
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, CHANGELOG.md $stage
+          Compress-Archive -Path $stage -DestinationPath "dist/$name.zip"
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Set-Content -Encoding ascii "dist/$name.zip.sha256"
+          Get-Content "dist/$name.zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: texforge-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          # The CHANGELOG section for this version, if there is one.
+          awk -v v="$VERSION" '
+            /^## \[/ { f = ($0 ~ "^## \\[" v "\\]") ; next }
+            f
+          ' CHANGELOG.md > notes.md
+          # Otherwise GitHub's generated notes.
+          if [ ! -s notes.md ]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+              -f tag_name="$GITHUB_REF_NAME" --jq .body > notes.md
+          fi
+          cat >> notes.md <<'NOTE'
+
+          ### macOS: unsigned builds
+
+          The macOS binaries are not signed or notarized, so Gatekeeper may refuse to run them.
+          Either right-click the file and choose **Open** once, or remove the quarantine flag
+          in the folder you extracted them to:
+
+          ```
+          xattr -d com.apple.quarantine texforge texforge-export
+          ```
+          NOTE
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "TexForge ${GITHUB_REF_NAME#v}" \
+            --notes-file notes.md
