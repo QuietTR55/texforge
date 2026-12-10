@@ -38,10 +38,11 @@ pub(super) struct LayerState {
 }
 
 impl LayerState {
-    pub(super) fn new(device: &wgpu::Device, comp_layout: &wgpu::BindGroupLayout) -> LayerState {
+    pub(super) fn new(device: &wgpu::Device, comp_layout: &wgpu::BindGroupLayout, bake_layout: &wgpu::BindGroupLayout) -> LayerState {
         let src = format!("{}\n{}", include_str!("../shaders/composite.wgsl"), include_str!("../shaders/layers.wgsl"));
         let module = shader(device, "layers", &src);
-        let l = layout(device, comp_layout);
+        // Group 1 holds the baked maps that `generator()` in composite.wgsl reads.
+        let l = layout2(device, comp_layout, bake_layout);
         let pipe = |label: &str, fs: &str, targets: &[Option<wgpu::ColorTargetState>]| {
             make_pipeline(device, PipeDesc { label, layout: &l, module: &module, vs: "vs_fullscreen", fs, mesh: false, targets, depth: None })
         };
@@ -131,12 +132,15 @@ impl Engine {
         label: &str,
         pipe: &wgpu::RenderPipeline,
         bg: &wgpu::BindGroup,
+        layer: &Layer,
         dst: &[&wgpu::TextureView],
     ) {
+        let bake_bg = self.bakes.composite_group(&self.device, layer);
         let colors: Vec<_> = dst.iter().map(|v| color_attachment(v, None)).collect();
         let mut pass = begin_pass(enc, label, &colors, None);
         pass.set_pipeline(pipe);
         pass.set_bind_group(0, bg, &[]);
+        pass.set_bind_group(1, &bake_bg, &[]);
         pass.draw(0..3, 0..1);
     }
 
@@ -171,7 +175,7 @@ impl Engine {
                 let (a, b) = (&self.dummy[0].view, &self.dummy[1].view);
                 let none = Inputs { prev: src, a, b, h: a, mask: &gpu.mask.view };
                 let bg = self.inputs_bind_group(&gpu.uniform, &none);
-                self.full_pass(enc, "group_begin", &self.lx.pipes.group_begin, &bg, &[&group[0][0].view, &group[0][1].view]);
+                self.full_pass(enc, "group_begin", &self.lx.pipes.group_begin, &bg, layer, &[&group[0][0].view, &group[0][1].view]);
                 let mut g = 0usize;
                 for m in members {
                     let Some(mgpu) = self.layers.get(&m.id) else { continue };
@@ -186,7 +190,7 @@ impl Engine {
                 }
                 let end = Inputs { prev: src, a: &group[g][0].view, b: &group[g][1].view, h: a, mask: &gpu.mask.view };
                 let bg = self.inputs_bind_group(&gpu.uniform, &end);
-                self.full_pass(enc, "group_end", &self.lx.pipes.group_end, &bg, &dst);
+                self.full_pass(enc, "group_end", &self.lx.pipes.group_end, &bg, layer, &dst);
                 nxt
             }
             LayerKind::Filter => {
@@ -206,10 +210,10 @@ impl Engine {
         self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&self.layer_uniform_for(layer)));
         let h = Inputs { prev: src, a: src[0], b: src[1], h: src[0], mask: &gpu.mask.view };
         let bg = self.inputs_bind_group(&gpu.uniform, &h);
-        self.full_pass(enc, "blur_h", &self.lx.pipes.blur_h, &bg, &[&scratch[0].view, &scratch[1].view]);
+        self.full_pass(enc, "blur_h", &self.lx.pipes.blur_h, &bg, layer, &[&scratch[0].view, &scratch[1].view]);
         let v = Inputs { prev: src, a: &scratch[0].view, b: &scratch[1].view, h: src[0], mask: &gpu.mask.view };
         let bg = self.inputs_bind_group(&gpu.uniform, &v);
-        self.full_pass(enc, "blur_v", &self.lx.pipes.blur_v, &bg, &dst);
+        self.full_pass(enc, "blur_v", &self.lx.pipes.blur_v, &bg, layer, &dst);
     }
 
     // ----------------------------------------------------------------------------------------
@@ -237,9 +241,9 @@ impl Engine {
             let inp = Inputs { prev: [d, d], a, b, h, mask: &gpu.mask.view };
             let bg = self.inputs_bind_group(&gpu.uniform, &inp);
             if matches!(l.kind, LayerKind::Paint | LayerKind::Fill) {
-                self.full_pass(&mut enc, "thumb_color", &self.lx.pipes.thumb_color, &bg, &[&th.color.view]);
+                self.full_pass(&mut enc, "thumb_color", &self.lx.pipes.thumb_color, &bg, l, &[&th.color.view]);
             }
-            self.full_pass(&mut enc, "thumb_mask", &self.lx.pipes.thumb_mask, &bg, &[&th.mask.view]);
+            self.full_pass(&mut enc, "thumb_mask", &self.lx.pipes.thumb_mask, &bg, l, &[&th.mask.view]);
         }
         self.queue.submit([enc.finish()]);
         self.lx.thumbs_stale = false;
@@ -317,10 +321,10 @@ impl Engine {
             let [sa, sb, sh] = self.content_views(s.id, sg);
             let ab = Inputs { prev: [&bg_.a.view, &bg_.b.view], a: sa, b: sb, h: &bg_.mask.view, mask: &sg.mask.view };
             let bind = self.inputs_bind_group(&ng.uniform, &ab);
-            self.full_pass(&mut enc, "merge_ab", &self.lx.pipes.merge_ab, &bind, &[&ng.a.view, &ng.b.view]);
+            self.full_pass(&mut enc, "merge_ab", &self.lx.pipes.merge_ab, &bind, &su, &[&ng.a.view, &ng.b.view]);
             let h = Inputs { prev: [&bg_.h.view, &bg_.h.view], a: sh, b: sh, h: &bg_.mask.view, mask: &sg.mask.view };
             let bind = self.inputs_bind_group(&ng.uniform, &h);
-            self.full_pass(&mut enc, "merge_h", &self.lx.pipes.merge_h, &bind, &[&ng.h.view]);
+            self.full_pass(&mut enc, "merge_h", &self.lx.pipes.merge_h, &bind, &su, &[&ng.h.view]);
             self.queue.submit([enc.finish()]);
         }
         let new_id = merged.id;
@@ -358,7 +362,7 @@ impl Engine {
             let d = &self.dummy;
             let inp = Inputs { a: &d[0].view, b: &d[1].view, h: &d[2].view, ..inp };
             let bind = self.inputs_bind_group(&ng.uniform, &inp);
-            self.full_pass(&mut enc, "flatten", &self.lx.pipes.flatten, &bind, &[&ng.a.view, &ng.b.view, &ng.h.view]);
+            self.full_pass(&mut enc, "flatten", &self.lx.pipes.flatten, &bind, &flat, &[&ng.a.view, &ng.b.view, &ng.h.view]);
             self.queue.submit([enc.finish()]);
         }
         let new_id = flat.id;

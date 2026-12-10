@@ -16,6 +16,7 @@ mod uvview;
 mod materials;
 mod export;
 mod layers;
+mod bake;
 
 const RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
 
@@ -131,6 +132,7 @@ pub struct TexForgeApp {
     materials: materials::MaterialsUi,
     /// Layer thumbnails registered with egui.
     thumb_tex: layers::ThumbTextures,
+    bake_ui: bake::BakeUi,
 }
 
 impl TexForgeApp {
@@ -189,6 +191,7 @@ impl TexForgeApp {
             uv: Default::default(),
             materials: Default::default(),
             thumb_tex: Default::default(),
+            bake_ui: bake::BakeUi::default(),
         };
         if let Some(mb) = cc.storage.and_then(|s| eframe::get_value::<u64>(s, UNDO_BUDGET_KEY)) {
             app.engine.undo_budget = mb << 20;
@@ -567,6 +570,10 @@ impl TexForgeApp {
                 }
                 self.engine.set_resolution(p.resolution);
                 self.engine.set_mesh(p.mesh);
+                self.engine.set_baked(&p.bakes);
+                if !p.bakes.is_empty() {
+                    self.bake_ui.settings = self.engine.bake_settings();
+                }
                 for l in &p.doc.layers {
                     self.engine.add_layer(l);
                     if let Some(px) = p.pixels.get(&l.id) {
@@ -866,6 +873,11 @@ impl TexForgeApp {
                         ui.close();
                     }
                 }
+                ui.separator();
+                if ui.button("Bake mesh maps…").clicked() {
+                    self.bake_ui.show = true;
+                    ui.close();
+                }
             });
             if ui.button("Materials").on_hover_text("Material presets and smart materials").clicked() {
                 self.materials.open = !self.materials.open;
@@ -1159,6 +1171,7 @@ impl TexForgeApp {
         }
 
         let folders = Self::folder_list(&self.doc);
+        let bake_status = self.engine.bake_status();
         if let Some(id) = self.doc.selected {
             if let Some(layer) = self.doc.layer_mut(id) {
                 ui.add_space(6.0);
@@ -1252,6 +1265,9 @@ impl TexForgeApp {
                             ui.checkbox(&mut g.invert, "");
                             ui.end_row();
                         });
+                        if Self::bake_generator_ui(ui, g.mode, &mut layer.world, &bake_status) {
+                            self.bake_ui.show = true;
+                        }
                     }
                 }
                 ui.separator();
@@ -1593,6 +1609,8 @@ impl eframe::App for TexForgeApp {
         self.help_window(&ctx);
         self.export_window(&ctx);
         self.materials_window(&ctx);
+        self.bake_window(&ctx);
+        self.bake_tick(&ctx);
         self.confirm_window(&ctx);
         self.recovery_window(&ctx);
         self.autosave();

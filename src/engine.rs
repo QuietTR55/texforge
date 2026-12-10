@@ -14,6 +14,7 @@ use wgpu::util::DeviceExt;
 pub mod brush;
 mod io;
 pub use io::Padding;
+pub mod bake;
 
 pub const FMT_A: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm; // color rgb + alpha
 pub const FMT_B: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm; // rough, metal, rough_a, metal_a
@@ -353,6 +354,8 @@ pub struct Engine {
     materials: materials::MaterialState,
     /// Folders, filters, locks, thumbnails (`engine/layers.rs`).
     lx: layers::LayerState,
+    /// Baked mesh maps (ambient occlusion, thickness) and the bake job; see `bake.rs`.
+    bakes: bake::Bakes,
 }
 
 // --------------------------------------------------------------------------------------------
@@ -493,6 +496,15 @@ fn layout(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout) -> wgpu::PipelineL
     })
 }
 
+/// Pipeline layout with a second bind group (the baked mesh maps, `@group(1)`).
+fn layout2(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout, bake_maps: &wgpu::BindGroupLayout) -> wgpu::PipelineLayout {
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(bgl), Some(bake_maps)],
+        immediate_size: 0,
+    })
+}
+
 fn color_attachment(view: &wgpu::TextureView, clear: Option<[f64; 4]>) -> Option<wgpu::RenderPassColorAttachment<'_>> {
     Some(wgpu::RenderPassColorAttachment {
         view,
@@ -577,10 +589,11 @@ impl Engine {
         let l_empty = layout(&device, &layouts.empty);
         let l_dab = layout(&device, &layouts.dab);
         let l_apply = layout(&device, &layouts.apply);
-        let l_comp = layout(&device, &layouts.composite);
+        let bakes = bake::Bakes::new(&device, &queue, res);
+        let l_comp = layout2(&device, &layouts.composite, bakes.comp_layout());
         let l_dil = layout(&device, &layouts.dilate);
         let l_mip = layout(&device, &layouts.mip);
-        let l_vp = layout(&device, &layouts.viewport);
+        let l_vp = layout2(&device, &layouts.viewport, bakes.vp_layout());
         let l_blit = layout(&device, &layouts.blit);
 
         let over_blend = wgpu::BlendComponent {
@@ -764,7 +777,7 @@ impl Engine {
         let mat_mips = [mip_views(&rt.4), mip_views(&rt.5)];
 
         let uv = uvview::UvState::new(&device);
-        let lx = layers::LayerState::new(&device, &layouts.composite);
+        let lx = layers::LayerState::new(&device, &layouts.composite, &bakes.comp_layout);
         let mut engine = Engine {
             device,
             queue,
@@ -807,6 +820,7 @@ impl Engine {
             uv,
             materials: Default::default(),
             lx,
+            bakes,
         };
         engine.prepare_blit_pipelines();
         engine.bake();
@@ -869,6 +883,7 @@ impl Engine {
         self.mesh = mesh;
         self.set_highlight(None);
         self.bake();
+        self.bakes_invalidate();
         self.revision += 1;
     }
 
@@ -1371,9 +1386,11 @@ impl Engine {
             Res::View(&self.bake0.view),
             Res::View(&self.bake1.view),
         ]);
+        let bake_bg = self.bakes.composite_group(&self.device, layer);
         let mut pass = begin_pass(enc, "composite", &[color_attachment(dst[0], None), color_attachment(dst[1], None)], None);
         pass.set_pipeline(&self.pipes.composite);
         pass.set_bind_group(0, &bg, &[]);
+        pass.set_bind_group(1, &bake_bg, &[]);
         pass.draw(0..3, 0..1);
     }
 
@@ -1448,6 +1465,7 @@ impl Engine {
                 }),
             );
             pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(1, self.bakes.viewport_group(), &[]);
             pass.set_pipeline(&self.pipes.vp_background);
             pass.draw(0..3, 0..1);
             pass.set_pipeline(&self.pipes.vp_mesh);
@@ -1578,6 +1596,7 @@ impl Engine {
         self.mat_mips = [mip_views(&self.mat0), mip_views(&self.mat1)];
         self.stroke_mask = rt.6;
         self.bake();
+        self.bakes_invalidate();
         self.trim_history();
         self.revision += 1;
     }
