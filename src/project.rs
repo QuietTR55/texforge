@@ -52,6 +52,8 @@ pub struct LoadedProject {
     pub resolution: u32,
     pub doc: Document,
     pub pixels: HashMap<LayerId, LayerPixels>,
+    /// Baked mesh maps (AO, thickness); empty for projects saved without them.
+    pub bakes: crate::engine::bake::BakedData,
 }
 
 pub fn save_project(dir: &Path, engine: &Engine, doc: &Document, mesh: &MeshSource) -> Result<()> {
@@ -89,6 +91,7 @@ pub fn save_project(dir: &Path, engine: &Engine, doc: &Document, mesh: &MeshSour
     }
     let pf = ProjectFile { version: PROJECT_VERSION, resolution: n, mesh, layers: doc.layers.clone(), next_id: doc.next_id };
     std::fs::write(dir.join("project.json"), serde_json::to_string_pretty(&pf)?)?;
+    crate::engine::bake::save_bakes(dir, engine)?;
     Ok(())
 }
 
@@ -133,7 +136,7 @@ pub fn load_project(dir: &Path) -> Result<LoadedProject> {
         layers: pf.layers,
         next_id: pf.next_id,
     };
-    Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels })
+    Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels, bakes: crate::engine::bake::load_bakes(dir) })
 }
 
 /// Which channel an imported image fills.

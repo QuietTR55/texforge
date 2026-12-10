@@ -13,6 +13,8 @@ struct Camera {
 @group(0) @binding(2) var mat0: texture_2d<f32>;
 @group(0) @binding(3) var mat1: texture_2d<f32>;
 @group(0) @binding(4) var bake1: texture_2d<f32>;
+// Baked mesh maps (bake.rs): r = ambient occlusion, b = AO has been baked.
+@group(1) @binding(0) var bake_maps: texture_2d<f32>;
 
 const PI: f32 = 3.14159265;
 
@@ -181,7 +183,10 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
     let nv = clamp(dot(n, v), 0.001, 1.0);
     let r = reflect(-v, n);
     let f0 = mix(vec3<f32>(0.04), base, metal);
-    let ao = 1.0 - 0.45 * clamp((0.5 - curv_tex) * 2.5, 0.0, 1.0);
+    var ao = 1.0 - 0.45 * clamp((0.5 - curv_tex) * 2.5, 0.0, 1.0);
+    // Baked AO (when there is one) replaces the curvature-based stand-in above.
+    let baked = textureSample(bake_maps, samp, i.uv);
+    ao = mix(ao, baked.x, baked.z);
 
     let diffuse = base * (1.0 - metal) * env_diffuse(n);
     let specular = env_specular(r, rough) * env_brdf(f0, rough, nv);

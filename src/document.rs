@@ -54,16 +54,31 @@ pub enum MaskGenerator {
     Noise,
     /// Object height, bottom to top, for fades and dust gradients.
     Gradient,
+    /// Baked ambient occlusion: occluded areas, for dirt (needs the AO bake).
+    AoDirt,
+    /// Baked thickness (needs the thickness bake).
+    Thickness,
+    /// Gradient along a world-space axis with an offset and a range.
+    WorldGradient,
+    /// Edge wear whose width is set in world units (curvature, weighted by baked AO).
+    EdgeWear,
+    /// Surfaces facing a world-space directional light.
+    Light,
 }
 
 impl MaskGenerator {
-    pub const ALL: [MaskGenerator; 6] = [
+    pub const ALL: [MaskGenerator; 11] = [
         MaskGenerator::None,
         MaskGenerator::Edges,
         MaskGenerator::Cavity,
         MaskGenerator::Top,
         MaskGenerator::Noise,
         MaskGenerator::Gradient,
+        MaskGenerator::AoDirt,
+        MaskGenerator::Thickness,
+        MaskGenerator::WorldGradient,
+        MaskGenerator::EdgeWear,
+        MaskGenerator::Light,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -73,6 +88,11 @@ impl MaskGenerator {
             MaskGenerator::Top => "Top (dust)",
             MaskGenerator::Noise => "Noise",
             MaskGenerator::Gradient => "Gradient (height)",
+            MaskGenerator::AoDirt => "AO dirt (baked)",
+            MaskGenerator::Thickness => "Thickness (baked)",
+            MaskGenerator::WorldGradient => "World gradient",
+            MaskGenerator::EdgeWear => "Edge wear (world width)",
+            MaskGenerator::Light => "Light (directional)",
         }
     }
     pub fn index(self) -> u32 {
@@ -95,6 +115,42 @@ pub struct Material {
 impl Default for Material {
     fn default() -> Self {
         Material { color: [0.8, 0.8, 0.8], roughness: 0.5, metallic: 0.0, height: 0.5, enabled: [true, true, true, false] }
+    }
+}
+
+/// Settings of the generators that work in world space or use baked mesh maps. Older
+/// project files don't have them.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorldGenParams {
+    /// World gradient: axis the gradient runs along (normalized by the shader).
+    pub axis: [f32; 3],
+    /// World gradient: distance from the offset to either end of the ramp, in world units
+    /// (the mesh has unit radius, so 1 spans a hemisphere).
+    pub axis_range: f32,
+    /// World gradient: position along the axis where the ramp is centered.
+    pub axis_offset: f32,
+    /// Light generator: direction towards the light.
+    pub light_dir: [f32; 3],
+    /// Light generator: wrap-around lighting, 0 = strict N·L.
+    pub light_wrap: f32,
+    /// Edge wear: width of the worn edge in world units.
+    pub edge_width: f32,
+    /// Edge wear: how much baked AO keeps occluded edges from wearing, 0..1.
+    pub ao_influence: f32,
+}
+
+impl Default for WorldGenParams {
+    fn default() -> Self {
+        WorldGenParams {
+            axis: [0.0, 1.0, 0.0],
+            axis_range: 1.0,
+            axis_offset: 0.0,
+            light_dir: [0.5, 0.8, 0.3],
+            light_wrap: 0.0,
+            edge_width: 0.05,
+            ao_influence: 0.5,
+        }
     }
 }
 
@@ -153,6 +209,9 @@ pub struct Layer {
     /// Used by adjustment layers. Older project files don't have it.
     #[serde(default)]
     pub adjust: Adjustments,
+    /// Extra parameters of the world-space and baked-map mask generators (`generator.mode`).
+    #[serde(default)]
+    pub world: WorldGenParams,
 }
 
 impl Layer {
@@ -323,6 +382,7 @@ impl Document {
             fill: Material::default(),
             generator: GeneratorParams::default(),
             adjust: Adjustments::default(),
+            world: WorldGenParams::default(),
         }
     }
 

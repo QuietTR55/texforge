@@ -70,6 +70,68 @@ fn blend_color(mode: u32, a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
     }
 }
 
+// Baked mesh maps and the parameters of the world-space generators (engine/bake.rs).
+// maps: r = ambient occlusion, g = thickness (relative to the bake's cap)
+struct GenUniform {
+    axis: vec4<f32>,    // xyz: world gradient axis, w: range
+    light: vec4<f32>,   // xyz: direction towards the light, w: wrap
+    params: vec4<f32>,  // x: gradient offset, y: edge width, z: AO influence on edge wear
+};
+@group(1) @binding(0) var bake_maps: texture_2d<f32>;
+@group(1) @binding(1) var<uniform> gx: GenUniform;
+
+// Curvature (1 / world units) at a distance of `width`, from the baked position and normal
+// maps: positive on convex edges, negative in creases, 0 on flat surfaces. It is measured
+// one-sided along eight directions in texture space (u, v and both diagonals); the strongest
+// wins, so an edge shows at full strength whichever way it runs across the UV layout and
+// fades smoothly with the distance to it.
+fn world_curvature(p: vec2<i32>, b0: vec4<f32>, n: vec3<f32>, width: f32) -> f32 {
+    let dirs = array<vec2<i32>, 4>(vec2<i32>(1, 0), vec2<i32>(0, 1), vec2<i32>(1, 1), vec2<i32>(1, -1));
+    // World size of one texel here, from the neighbours that are on the surface.
+    var s1 = 0.0;
+    var cnt = 0.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        for (var sg = -1; sg <= 1; sg = sg + 2) {
+            let q = textureLoad(bake0, p + dirs[i] * sg, 0);
+            if (q.w > 0.5) {
+                s1 = s1 + length(q.xyz - b0.xyz) / select(1.0, 1.41421356, i >= 2);
+                cnt = cnt + 1.0;
+            }
+        }
+    }
+    if (cnt < 0.5 || s1 <= 0.0) {
+        return 0.0;
+    }
+    s1 = s1 / cnt;
+    let k = clamp(round(width / s1), 1.0, 32.0);
+    var best = -1e9;
+    for (var i = 0; i < 4; i = i + 1) {
+        for (var sg = -1; sg <= 1; sg = sg + 2) {
+            // Near a UV island border the full distance may fall outside the island: fall
+            // back to half and quarter of it.
+            for (var j = 0; j < 3; j = j + 1) {
+                let kk = max(1.0, round(k / f32(1 << u32(j))));
+                let off = dirs[i] * sg * i32(kk);
+                let q = textureLoad(bake0, p + off, 0);
+                if (q.w < 0.5) {
+                    continue;
+                }
+                let d = q.xyz - b0.xyz;
+                let l2 = dot(d, d);
+                // Skip neighbours on a different UV island: much farther away in 3D than
+                // the texel offset suggests.
+                if (l2 < 1e-10 || l2 > 12.5 * kk * kk * s1 * s1) {
+                    continue;
+                }
+                let nq = normalize(textureLoad(bake1, p + off, 0).xyz);
+                best = max(best, dot(nq - n, d) / l2);
+                break;
+            }
+        }
+    }
+    return select(0.0, best, best > -1e8);
+}
+
 fn generator(p: vec2<i32>) -> f32 {
     let mode = u32(lu.gen.x + 0.5);
     if (mode == 0u) {
@@ -77,6 +139,7 @@ fn generator(p: vec2<i32>) -> f32 {
     }
     let b0 = textureLoad(bake0, p, 0);
     let b1 = textureLoad(bake1, p, 0);
+    let maps = textureLoad(bake_maps, p, 0);
     let noise = fbm(b0.xyz * lu.gen2.x + vec3<f32>(3.1, 7.7, 1.3));
     var feature = 0.0;
     switch mode {
@@ -84,6 +147,26 @@ fn generator(p: vec2<i32>) -> f32 {
         case 2u: { feature = clamp((0.5 - b1.w) * 2.0, 0.0, 1.0); }
         case 3u: { feature = clamp(b1.y, 0.0, 1.0); }
         case 5u: { feature = clamp(b0.y * 0.5 + 0.5, 0.0, 1.0); }
+        // AO dirt: occluded areas
+        case 6u: { feature = clamp(1.0 - maps.x, 0.0, 1.0); }
+        // Thickness
+        case 7u: { feature = clamp(maps.y, 0.0, 1.0); }
+        // World gradient along an axis, centered on an offset
+        case 8u: {
+            let t = (dot(b0.xyz, normalize(gx.axis.xyz)) - gx.params.x) / (2.0 * gx.axis.w);
+            feature = clamp(0.5 + t, 0.0, 1.0);
+        }
+        // Edge wear: curvature at a world-space width, kept off occluded edges by AO
+        case 9u: {
+            let n = normalize(b1.xyz);
+            let c = world_curvature(p, b0, n, gx.params.y) * gx.params.y;
+            feature = clamp(c, 0.0, 1.0) * mix(1.0, maps.x * maps.x, gx.params.z);
+        }
+        // Directional light, N . L with optional wrap
+        case 10u: {
+            let nl = dot(normalize(b1.xyz), normalize(gx.light.xyz));
+            feature = clamp((nl + gx.light.w) / (1.0 + gx.light.w), 0.0, 1.0);
+        }
         default: { feature = noise; }
     }
     if (mode != 4u) {
