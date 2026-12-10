@@ -25,6 +25,7 @@ pub mod prefs;
 pub mod project;
 pub mod shortcuts;
 pub mod smart_material;
+pub mod turntable;
 
 /// Creates a headless device (used by tests and the CLI).
 pub fn headless_device() -> anyhow::Result<(wgpu::Device, wgpu::Queue, String)> {

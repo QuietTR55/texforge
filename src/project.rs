@@ -1,5 +1,6 @@
 //! Project files: a folder with `project.json`, the mesh and one PNG per layer texture.
 
+use crate::camera::CameraBookmark;
 use crate::document::{Document, ImageId, Layer, LayerId};
 use crate::engine::{Engine, LayerPixels};
 use crate::export::ExportSettings;
@@ -51,6 +52,12 @@ struct ProjectFile {
     /// Export settings of this project (absent in older files).
     #[serde(default)]
     export: Option<ExportSettings>,
+    /// Saved camera views (absent in older files).
+    #[serde(default)]
+    cameras: Vec<CameraBookmark>,
+    /// Reference images shown in the Reference window. Missing files are skipped on load.
+    #[serde(default)]
+    references: Vec<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,6 +84,10 @@ pub struct LoadedProject {
     pub images: Vec<LoadedImage>,
     /// Export settings saved with the project, if any.
     pub export: Option<ExportSettings>,
+    /// Camera bookmarks saved with the project.
+    pub cameras: Vec<CameraBookmark>,
+    /// Reference image paths saved with the project (not checked for existence).
+    pub references: Vec<PathBuf>,
     /// Baked mesh maps (AO, thickness); empty for projects saved without them.
     pub bakes: crate::engine::bake::BakedData,
     /// Color ID map source and image; empty for projects saved without them.
@@ -111,6 +122,19 @@ pub fn save_project_with_export(
     doc: &Document,
     mesh: &MeshSource,
     export: Option<&ExportSettings>,
+) -> Result<()> {
+    save_project_full(dir, engine, doc, mesh, export, &[], &[])
+}
+
+/// Like `save_project_with_export`, also storing camera bookmarks and reference image paths.
+pub fn save_project_full(
+    dir: &Path,
+    engine: &Engine,
+    doc: &Document,
+    mesh: &MeshSource,
+    export: Option<&ExportSettings>,
+    cameras: &[CameraBookmark],
+    references: &[PathBuf],
 ) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     // Keep single-file meshes inside the project so it can be moved around.
@@ -170,6 +194,8 @@ pub fn save_project_with_export(
         next_id: doc.next_id,
         images,
         export: export.cloned(),
+        cameras: cameras.to_vec(),
+        references: references.to_vec(),
     };
     std::fs::write(dir.join("project.json"), serde_json::to_string_pretty(&pf)?)?;
     crate::engine::bake::save_bakes(dir, engine)?;
@@ -231,7 +257,7 @@ pub fn load_project(dir: &Path) -> Result<LoadedProject> {
         layers: pf.layers,
         next_id: pf.next_id,
     };
-    Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels, images, export: pf.export, bakes: crate::engine::bake::load_bakes(dir), id: crate::engine::idmask::load_id_map(dir), hp_bake: crate::hpbake::load_baked(dir)? })
+    Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels, images, export: pf.export, cameras: pf.cameras, references: pf.references, bakes: crate::engine::bake::load_bakes(dir), id: crate::engine::idmask::load_id_map(dir), hp_bake: crate::hpbake::load_baked(dir)? })
 }
 
 /// Which channel an imported image fills.

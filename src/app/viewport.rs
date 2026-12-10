@@ -160,6 +160,7 @@ impl TexForgeApp {
                     }
                 }
             });
+            self.cams_menu(ui);
         });
     }
 

@@ -9,7 +9,7 @@ use texforge::document::*;
 use texforge::engine::{Dab, Engine, ViewSettings};
 use texforge::export::{ExportSettings, Preset};
 use texforge::prefs::{AppPrefs, ExportChoice, ThemeChoice, RESOLUTIONS};
-use texforge::project::{import_map, load_project, save_project_with_export, ImportChannel, MeshSource};
+use texforge::project::{import_map, load_project, save_project_full, ImportChannel, MeshSource};
 use texforge::shortcuts::{Action, Shortcuts};
 use texforge::wgpu;
 
@@ -25,6 +25,8 @@ mod masks;
 mod viewport;
 mod preferences;
 mod new_project;
+mod cams;
+mod references;
 
 /// An action that throws away the current project, held back while the user decides what
 /// to do with unsaved changes.
@@ -149,6 +151,10 @@ pub struct TexForgeApp {
     /// Turntable: the environment turns at `turntable_speed` degrees per second (not persisted).
     turntable: bool,
     turntable_speed: f32,
+    /// Camera bookmarks, camera moves and the turntable and beauty windows (`app/cams.rs`).
+    cams: cams::CamState,
+    /// Reference image window (`app/references.rs`).
+    refs: references::RefState,
     /// The "Pick" toggle of the color selection generator (`app/idmask.rs`).
     id_pick: bool,
 }
@@ -215,6 +221,8 @@ impl TexForgeApp {
             hdri_path: None,
             turntable: false,
             turntable_speed: 20.0,
+            cams: Default::default(),
+            refs: Default::default(),
             id_pick: false,
             prefs,
             keymap,
@@ -247,11 +255,14 @@ impl TexForgeApp {
     // Actions
 
     fn is_dirty(&self) -> bool {
-        self.engine.revision != self.saved_revision || self.layer_edit.as_ref().is_some_and(|(b, _)| *b != self.doc.layers)
+        self.engine.revision != self.saved_revision
+            || self.cams.meta_dirty
+            || self.layer_edit.as_ref().is_some_and(|(b, _)| *b != self.doc.layers)
     }
 
     fn mark_saved(&mut self) {
         self.saved_revision = self.engine.revision;
+        self.cams.meta_dirty = false;
     }
 
     /// Runs `action` now if nothing would be lost, otherwise asks first.
@@ -448,6 +459,8 @@ impl TexForgeApp {
                 self.engine.set_mesh(mesh);
                 self.doc = Document::default();
                 self.default_layers();
+                self.cams.bookmarks.clear();
+                self.clear_references();
                 self.mesh_source = source;
                 self.project_path = None;
                 self.cam = OrbitCamera::default();
@@ -487,7 +500,8 @@ impl TexForgeApp {
                 .map(|d| d.join(format!("{}.tfproj", self.engine.mesh.name.replace(' ', "_")))),
         };
         let Some(path) = path else { return };
-        match save_project_with_export(&path, &self.engine, &self.doc, &self.mesh_source, Some(&self.export)) {
+        let (cameras, references) = (self.cams.bookmarks.clone(), self.reference_paths());
+        match save_project_full(&path, &self.engine, &self.doc, &self.mesh_source, Some(&self.export), &cameras, &references) {
             Ok(()) => {
                 self.status = format!("Saved {}", path.display());
                 self.remember_recent(&path);
@@ -539,7 +553,8 @@ impl TexForgeApp {
         let tmp = dir.with_extension("tmp");
         let _ = std::fs::remove_dir_all(&tmp);
         let info = RecoveryInfo { project_path: self.project_path.clone() };
-        let res = save_project_with_export(&tmp, &self.engine, &self.doc, &self.mesh_source, Some(&self.export))
+        let (cameras, references) = (self.cams.bookmarks.clone(), self.reference_paths());
+        let res = save_project_full(&tmp, &self.engine, &self.doc, &self.mesh_source, Some(&self.export), &cameras, &references)
             .and_then(|_| Ok(std::fs::write(tmp.join("recovery.json"), serde_json::to_string(&info)?)?))
             .and_then(|_| {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -624,6 +639,8 @@ impl TexForgeApp {
                 }
                 self.doc = p.doc;
                 self.mesh_source = p.mesh_source;
+                self.cams.bookmarks = p.cameras;
+                self.set_pending_references(p.references);
                 if let Some(e) = p.export {
                     self.export = e;
                     self.export_ui.sync_preset(&mut self.export_preset, &self.export);
@@ -1398,6 +1415,7 @@ impl TexForgeApp {
                 ui.checkbox(&mut self.view.wireframe, "Show mesh edges (W)");
                 ui.end_row();
             });
+            self.bookmarks_ui(ui);
             self.viewport_settings_ui(ui);
         });
     }
@@ -1702,6 +1720,8 @@ impl eframe::App for TexForgeApp {
         self.help_window(&ctx);
         self.prefs_window(&ctx);
         self.new_project_window(&ctx);
+        self.cams_windows(&ctx);
+        self.reference_window(&ctx);
         self.export_window(&ctx);
         self.materials_window(&ctx);
         self.bake_window(&ctx);
