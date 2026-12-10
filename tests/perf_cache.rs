@@ -34,7 +34,7 @@ fn gradient(doc: &mut Document, axis: [f32; 3], offset: f32) -> Layer {
     l.generator.mode = MaskGenerator::WorldGradient;
     l.world.axis = axis;
     l.world.axis_offset = offset;
-    l.fill = Material { color: [0.8, 0.2, 0.1], roughness: 0.5, metallic: 0.0, height: 0.5, enabled: [true; 4] };
+    l.fill = Material { color: [0.8, 0.2, 0.1], roughness: 0.5, metallic: 0.0, height: 0.5, enabled: [true; 4], ..Default::default() };
     l
 }
 
@@ -42,7 +42,7 @@ fn gradient(doc: &mut Document, axis: [f32; 3], offset: f32) -> Layer {
 fn noise(doc: &mut Document) -> Layer {
     let mut l = doc.new_layer(LayerKind::Fill);
     l.generator.mode = MaskGenerator::Noise;
-    l.fill = Material { color: [0.1, 0.6, 0.2], roughness: 0.3, metallic: 0.0, height: 0.5, enabled: [true; 4] };
+    l.fill = Material { color: [0.1, 0.6, 0.2], roughness: 0.3, metallic: 0.0, height: 0.5, enabled: [true; 4], ..Default::default() };
     l
 }
 
@@ -115,7 +115,7 @@ fn group_cache_survives_remove_and_readd_with_same_id() {
     again.generator.mode = MaskGenerator::WorldGradient;
     again.world.axis = [0.0, 0.0, 1.0];
     again.world.axis_offset = -0.2;
-    again.fill = Material { color: [0.8, 0.2, 0.1], roughness: 0.5, metallic: 0.0, height: 0.5, enabled: [true; 4] };
+    again.fill = Material { color: [0.8, 0.2, 0.1], roughness: 0.5, metallic: 0.0, height: 0.5, enabled: [true; 4], ..Default::default() };
     engine.add_layer(&again);
     doc.layers.push(again.clone());
     let got = material(&mut engine, &doc);

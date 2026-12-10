@@ -34,6 +34,8 @@ struct Scratch {
     a: Tex,
     b: Tex,
     h: Tex,
+    e: Tex,
+    o: Tex,
     m: Tex,
     batch: Tex,
 }
@@ -77,6 +79,8 @@ impl Engine {
                 Bind::TexLoad,
                 Bind::TexLoad,
                 Bind::Sampler,
+                Bind::TexFilter,
+                Bind::TexFilter,
             ]);
             let pl = layout(device, &bl);
             let content_pipe = make_pipeline(device, PipeDesc {
@@ -86,7 +90,7 @@ impl Engine {
                 vs: "vs_fullscreen",
                 fs: "fs_content",
                 mesh: false,
-                targets: &[target(FMT_A), target(FMT_B), target(FMT_H)],
+                targets: &[target(FMT_A), target(FMT_B), target(FMT_H), target(FMT_E), target(FMT_O)],
                 depth: None,
             });
             let mask_pipe = make_pipeline(device, PipeDesc {
@@ -122,6 +126,8 @@ impl Engine {
                 a: mk("smudge_a", FMT_A),
                 b: mk("smudge_b", FMT_B),
                 h: mk("smudge_h", FMT_H),
+                e: mk("smudge_e", FMT_E),
+                o: mk("smudge_o", FMT_O),
                 m: mk("smudge_m", FMT_MASK),
                 batch: mk("smudge_batch", FMT_STROKE),
             });
@@ -188,10 +194,14 @@ impl Engine {
                 copy_tex(&mut enc, &layer.a, &scratch.a);
                 copy_tex(&mut enc, &layer.b, &scratch.b);
                 copy_tex(&mut enc, &layer.h, &scratch.h);
+                copy_tex(&mut enc, &layer.e, &scratch.e);
+                copy_tex(&mut enc, &layer.o, &scratch.o);
                 (&gpu.content_pipe, vec![
                     color_attachment(&layer.a.view, None),
                     color_attachment(&layer.b.view, None),
                     color_attachment(&layer.h.view, None),
+                    color_attachment(&layer.e.view, None),
+                    color_attachment(&layer.o.view, None),
                 ])
             }
             PaintTarget::Mask => {
@@ -208,6 +218,8 @@ impl Engine {
             Res::View(&scratch.batch.view),
             Res::View(&self.bake0.view),
             Res::Samp(&gpu.sampler),
+            Res::View(&scratch.e.view),
+            Res::View(&scratch.o.view),
         ]);
         {
             let mut pass = begin_pass(&mut enc, "smudge", &targets, None);

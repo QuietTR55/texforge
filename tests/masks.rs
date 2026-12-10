@@ -28,7 +28,7 @@ fn push(engine: &mut Engine, doc: &mut Document, layer: Layer) -> LayerId {
 
 fn solid_fill(doc: &mut Document, color: [f32; 3]) -> Layer {
     let mut l = doc.new_layer(LayerKind::Fill);
-    l.fill = Material { color, roughness: 0.5, metallic: 0.0, height: 0.5, enabled: [true, false, false, false] };
+    l.fill = Material { color, roughness: 0.5, metallic: 0.0, height: 0.5, enabled: [true, false, false, false], ..Default::default() };
     l
 }
 
@@ -159,7 +159,7 @@ fn anchor_layer(engine: &mut Engine, doc: &mut Document, height_in: f32, height_
         }
     }
     let h: Vec<u8> = bytemuck::cast_slice(&h).to_vec();
-    engine.write_layer(id, &LayerPixels { size: RES, a, b, h, mask: vec![255; n * n] });
+    engine.write_layer(id, &LayerPixels { size: RES, a, b, h, mask: vec![255; n * n], ..Default::default() });
     id
 }
 

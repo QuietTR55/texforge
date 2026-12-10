@@ -33,7 +33,7 @@ fn push(engine: &mut Engine, doc: &mut Document, layer: Layer) -> LayerId {
 
 fn fill(doc: &mut Document, color: [f32; 3], opacity: f32) -> Layer {
     let mut l = doc.new_layer(LayerKind::Fill);
-    l.fill = Material { color, roughness: 0.3, metallic: 0.2, height: 0.5, enabled: [true, true, true, false] };
+    l.fill = Material { color, roughness: 0.3, metallic: 0.2, height: 0.5, enabled: [true, true, true, false], ..Default::default() };
     l.opacity = opacity;
     l
 }
@@ -60,7 +60,7 @@ fn write_gradient_paint(engine: &mut Engine, id: LayerId) {
             h.extend([0.7, 1.0]);
         }
     }
-    engine.write_layer(id, &LayerPixels { size: RES, a, b, h: f16_bytes(&h), mask: vec![255; n * n] });
+    engine.write_layer(id, &LayerPixels { size: RES, a, b, h: f16_bytes(&h), mask: vec![255; n * n], ..Default::default() });
 }
 
 fn composite_material(engine: &mut Engine, doc: &Document) -> Vec<f32> {

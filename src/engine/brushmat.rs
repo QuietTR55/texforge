@@ -11,8 +11,8 @@ use super::*;
 
 #[derive(Default)]
 pub struct BrushMatState {
-    /// A, B and H textures of the resolved brush material, at the layer resolution.
-    tex: Option<[Tex; 3]>,
+    /// A, B, H, E and O textures of the resolved brush material, at the layer resolution.
+    tex: Option<[Tex; 5]>,
     /// `sources_stamp` the textures were resolved with.
     stamp: Option<u64>,
     /// Whether the current stroke / fill reads the textures (false = flat brush).
@@ -45,10 +45,12 @@ impl Engine {
                     create_tex(&self.device, "brush_a", res, res, FMT_A, LAYER_USAGE),
                     create_tex(&self.device, "brush_b", res, res, FMT_B, LAYER_USAGE),
                     create_tex(&self.device, "brush_h", res, res, FMT_H, LAYER_USAGE),
+                    create_tex(&self.device, "brush_e", res, res, FMT_E, LAYER_USAGE),
+                    create_tex(&self.device, "brush_o", res, res, FMT_O, LAYER_USAGE),
                 ],
             };
             let mut enc = self.device.create_command_encoder(&Default::default());
-            self.record_resolve(&mut enc, &brush.material, &brush.sources, [&out[0], &out[1], &out[2]]);
+            self.record_resolve(&mut enc, &brush.material, &brush.sources, [&out[0], &out[1], &out[2], &out[3], &out[4]]);
             self.queue.submit([enc.finish()]);
             self.brushmat.tex = Some(out);
             self.brushmat.stamp = Some(stamp);
@@ -58,12 +60,12 @@ impl Engine {
         true
     }
 
-    /// The A, B and H views the apply pass binds for the brush material: the resolved
-    /// textures while a textured brush is active, otherwise a placeholder the shader never reads.
-    pub(super) fn brush_mat_views(&self) -> [&wgpu::TextureView; 3] {
+    /// The A, B, H, E and O views the apply pass binds for the brush material: the resolved
+    /// textures while a textured brush is active, otherwise placeholders the shader never reads.
+    pub(super) fn brush_mat_views(&self) -> [&wgpu::TextureView; 5] {
         match (&self.brushmat.tex, self.brushmat.active) {
-            (Some(t), true) => [&t[0].view, &t[1].view, &t[2].view],
-            _ => [&self.dummy[0].view; 3],
+            (Some(t), true) => [&t[0].view, &t[1].view, &t[2].view, &t[3].view, &t[4].view],
+            _ => [&self.dummy[0].view, &self.dummy[0].view, &self.dummy[0].view, &self.dummy[3].view, &self.dummy[4].view],
         }
     }
 }

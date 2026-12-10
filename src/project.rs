@@ -248,6 +248,7 @@ fn write_project_files(
         b: vec![0; (n * n * 4) as usize],
         h: vec![0; (n * n * 4) as usize],
         mask: vec![0; (n * n) as usize],
+        ..Default::default()
     };
     for group in doc.layers.chunks(layer_threads()) {
         let batch: Vec<(&Layer, LayerPixels)> = group.iter().map(|l| (l, engine.read_layer(l.id).unwrap_or_else(blank))).collect();
@@ -317,7 +318,7 @@ fn write_layer_pngs(dir: &Path, n: u32, layer: &Layer, px: LayerPixels) -> Resul
 fn read_layer_pngs(dir: &Path, n: u32, layer: &Layer) -> Result<(LayerId, LayerPixels)> {
     let base = dir.join(format!("layer_{}", layer.id));
     let mask = open_sized(&base.with_extension("mask.png"), n, layer.id)?.to_luma8();
-    let mut px = LayerPixels { size: n, a: Vec::new(), b: Vec::new(), h: Vec::new(), mask: mask.into_raw() };
+    let mut px = LayerPixels { size: n, a: Vec::new(), b: Vec::new(), h: Vec::new(), mask: mask.into_raw(), ..Default::default() };
     if !layer.is_mask_only() {
         px.a = open_sized(&base.with_extension("a.png"), n, layer.id)?.to_rgba8().into_raw();
         px.b = open_sized(&base.with_extension("b.png"), n, layer.id)?.to_rgba8().into_raw();
@@ -486,5 +487,5 @@ pub fn import_map(path: &Path, channel: ImportChannel, res: u32) -> Result<Layer
             }
         }
     }
-    Ok(LayerPixels { size: res, a, b, h: bytemuck::cast_slice(&h).to_vec(), mask: vec![255; n] })
+    Ok(LayerPixels { size: res, a, b, h: bytemuck::cast_slice(&h).to_vec(), mask: vec![255; n], ..Default::default() })
 }

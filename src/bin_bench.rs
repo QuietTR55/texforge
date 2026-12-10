@@ -133,7 +133,7 @@ fn build_doc(engine: &mut Engine, n: usize) -> Document {
         let mut l = doc.new_layer(kind);
         if kind == LayerKind::Fill {
             l.generator.mode = if i % 2 == 0 { MaskGenerator::Cavity } else { MaskGenerator::Edges };
-            l.fill = Material { color: [0.5, 0.3, 0.2], roughness: 0.4, metallic: 0.0, height: 0.5, enabled: [true; 4] };
+            l.fill = Material { color: [0.5, 0.3, 0.2], roughness: 0.4, metallic: 0.0, height: 0.5, enabled: [true; 4], ..Default::default() };
         }
         layers.push(l);
     }

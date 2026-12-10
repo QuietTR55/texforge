@@ -318,8 +318,10 @@ impl AnchorSource {
     }
 }
 
-/// Values for the four material channels plus per-channel enable flags.
+/// Values for the four material channels plus per-channel enable flags. Emissive and
+/// opacity are optional channels; older files don't have them.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Material {
     /// sRGB-encoded base color
     pub color: [f32; 3],
@@ -328,11 +330,26 @@ pub struct Material {
     pub height: f32,
     /// color, roughness, metallic, height
     pub enabled: [bool; 4],
+    /// Linear emitted light added to the shaded color.
+    pub emissive: [f32; 3],
+    /// 0..1 coverage (1 = opaque).
+    pub opacity: f32,
+    /// Emissive, opacity: whether each is written.
+    pub enabled_ext: [bool; 2],
 }
 
 impl Default for Material {
     fn default() -> Self {
-        Material { color: [0.8, 0.8, 0.8], roughness: 0.5, metallic: 0.0, height: 0.5, enabled: [true, true, true, false] }
+        Material {
+            color: [0.8, 0.8, 0.8],
+            roughness: 0.5,
+            metallic: 0.0,
+            height: 0.5,
+            enabled: [true, true, true, false],
+            emissive: [0.0; 3],
+            opacity: 1.0,
+            enabled_ext: [false, false],
+        }
     }
 }
 
@@ -945,7 +962,7 @@ impl Default for Brush {
             angle_jitter: 0.0,
             size_jitter: 0.0,
             scatter: 0.0,
-            material: Material { color: [0.72, 0.12, 0.1], roughness: 0.4, metallic: 0.0, height: 0.6, enabled: [true, true, true, false] },
+            material: Material { color: [0.72, 0.12, 0.1], roughness: 0.4, metallic: 0.0, height: 0.6, enabled: [true, true, true, false], ..Material::default() },
             pressure_size: false,
             pressure_flow: false,
             pressure_min: 0.1,
@@ -997,12 +1014,14 @@ pub enum ViewMode {
     UvCoverage,
     /// The color ID map (see `idmap.rs`).
     Id,
+    Emissive,
+    Opacity,
     /// Texel density relative to the mesh median: blue (half), green (even), red (double).
     TexelDensity,
 }
 
 impl ViewMode {
-    pub const ALL: [ViewMode; 10] = [
+    pub const ALL: [ViewMode; 12] = [
         ViewMode::Material,
         ViewMode::BaseColor,
         ViewMode::Roughness,
@@ -1012,6 +1031,8 @@ impl ViewMode {
         ViewMode::Curvature,
         ViewMode::UvCoverage,
         ViewMode::Id,
+        ViewMode::Emissive,
+        ViewMode::Opacity,
         ViewMode::TexelDensity,
     ];
     pub fn label(self) -> &'static str {
@@ -1025,11 +1046,13 @@ impl ViewMode {
             ViewMode::Curvature => "Curvature",
             ViewMode::UvCoverage => "UV islands",
             ViewMode::Id => "Color ID",
+            ViewMode::Emissive => "Emissive",
+            ViewMode::Opacity => "Opacity",
             ViewMode::TexelDensity => "Texel density",
         }
     }
     /// The number the viewport shader switches on (`cam.params.x`). Fixed per variant, so
-    /// other modes can be appended without renumbering: 9 and 10 are reserved.
+    /// other modes can be appended without renumbering.
     pub fn index(self) -> u32 {
         match self {
             ViewMode::Material => 0,
@@ -1041,6 +1064,8 @@ impl ViewMode {
             ViewMode::Curvature => 6,
             ViewMode::UvCoverage => 7,
             ViewMode::Id => 8,
+            ViewMode::Emissive => 9,
+            ViewMode::Opacity => 10,
             ViewMode::TexelDensity => 11,
         }
     }

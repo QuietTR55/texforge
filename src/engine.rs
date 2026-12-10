@@ -25,6 +25,11 @@ pub const FMT_H: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float; // height
 pub const FMT_MASK: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 const FMT_STROKE: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 pub const FMT_MAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+// Emissive and opacity channels (paint layers, and resolved fills). E: rgb emissive, a
+// coverage; RGBA8, so emissive is limited to 0..1. O: r opacity, g coverage; RG8 suffices for
+// a scalar. Composited into `mat2` (RGBA16F: rgb emissive, a opacity).
+pub const FMT_E: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub const FMT_O: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
 const FMT_BAKE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const FMT_NEAREST: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Uint;
 pub const FMT_VIEWPORT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -85,6 +90,10 @@ struct BrushUniform {
     values: [f32; 4],
     channels: [f32; 4],
     mode: [f32; 4],
+    /// Emissive: rgb, w = enabled.
+    emissive: [f32; 4],
+    /// Opacity: x = value, y = enabled.
+    opacity: [f32; 4],
 }
 
 #[repr(C)]
@@ -119,6 +128,10 @@ struct LayerUniform {
     fx: [f32; 4],
     /// `ScalarBlend` index of roughness, metallic and height (x, y, z); w unused.
     channel: [f32; 4],
+    /// Fill layer emissive: rgb (linear), w = emissive enabled (`Material::enabled_ext[0]`).
+    ext: [f32; 4],
+    /// Fill layer opacity: x = opacity, y = opacity enabled (`Material::enabled_ext[1]`).
+    ext2: [f32; 4],
 }
 
 #[repr(C)]
@@ -200,6 +213,10 @@ pub struct LayerGpu {
     pub a: Tex,
     pub b: Tex,
     pub h: Tex,
+    /// Emissive (`FMT_E`).
+    pub e: Tex,
+    /// Opacity (`FMT_O`).
+    pub o: Tex,
     pub mask: Tex,
     uniform: wgpu::Buffer,
 }
@@ -213,12 +230,12 @@ impl Tex {
 
 impl LayerGpu {
     pub fn bytes(&self) -> u64 {
-        self.a.bytes() + self.b.bytes() + self.h.bytes() + self.mask.bytes()
+        self.a.bytes() + self.b.bytes() + self.h.bytes() + self.e.bytes() + self.o.bytes() + self.mask.bytes()
     }
 }
 
 /// Raw pixels of one layer, used for saving/loading projects.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct LayerPixels {
     pub size: u32,
     /// Rgba8 (color + alpha); empty for fill layers
@@ -229,6 +246,10 @@ pub struct LayerPixels {
     pub h: Vec<u8>,
     /// R8
     pub mask: Vec<u8>,
+    /// Rgba8 emissive (rgb, coverage); empty when the layer has none (older projects).
+    pub e: Vec<u8>,
+    /// Rg8 opacity (opacity, coverage); empty when the layer has none.
+    pub o: Vec<u8>,
 }
 
 struct Snapshot {
@@ -271,6 +292,29 @@ pub struct Dab {
     pub angle: f32,
 }
 
+/// How the viewport treats the opacity channel (`viewport.wgsl`, `fs_mesh`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpacityMode {
+    /// Texels below half opacity are cut out (the background shows through).
+    #[default]
+    Cutout,
+    /// Surfaces are alpha-blended over what is behind them.
+    Blend,
+    /// The opacity channel is ignored.
+    Ignore,
+}
+
+impl OpacityMode {
+    /// The value `viewport.wgsl` reads from `Camera.viewport.z`.
+    pub fn index(self) -> u32 {
+        match self {
+            OpacityMode::Cutout => 0,
+            OpacityMode::Blend => 1,
+            OpacityMode::Ignore => 2,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ViewSettings {
     pub mode: ViewMode,
@@ -310,6 +354,8 @@ pub struct ViewSettings {
     pub ground_shadow_opacity: f32,
     /// Faint grid lines on the ground plane.
     pub ground_grid: bool,
+    /// How opacity (the O channel) is shown on the mesh.
+    pub opacity_mode: OpacityMode,
 }
 
 impl Default for ViewSettings {
@@ -339,6 +385,7 @@ impl Default for ViewSettings {
             ground: false,
             ground_shadow_opacity: 0.6,
             ground_grid: false,
+            opacity_mode: OpacityMode::Cutout,
         }
     }
 }
@@ -409,13 +456,18 @@ pub struct Engine {
     bake0: Tex,
     bake1: Tex,
     nearest: Tex,
-    accum: [[Tex; 2]; 2],
+    /// Ping-pong compositing accumulators: `accum[pair][k]`, k = 0 color, 1 rough/metal/height,
+    /// 2 emissive rgb + opacity a.
+    accum: [[Tex; 3]; 2],
     pub mat0: Tex,
     pub mat1: Tex,
-    /// One single-level view per mip of `mat0` / `mat1`, to render the mip chain into.
-    mat_mips: [Vec<wgpu::TextureView>; 2],
+    /// Composited emissive (rgb) and opacity (a), RGBA16F with mips like `mat0`.
+    pub mat2: Tex,
+    /// One single-level view per mip of `mat0` / `mat1` / `mat2`, to render the mip chain into.
+    mat_mips: [Vec<wgpu::TextureView>; 3],
     stroke_mask: Tex,
-    dummy: [Tex; 3],
+    /// Placeholders: A, B, H, E, O (1×1).
+    dummy: [Tex; 5],
     /// R8 stamp with mips; 1×1 white when the brush has no alpha.
     brush_alpha: Tex,
     has_brush_alpha: bool,
@@ -665,7 +717,8 @@ impl Engine {
         let layouts = Layouts {
             empty: bgl(&device, "empty", &[]),
             dab: bgl(&device, "dab", &[Bind::Uniform, Bind::TexDepth, Bind::TexFilter, Bind::Sampler, Bind::TexFilter]),
-            apply: bgl(&device, "apply", &[Bind::Uniform, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad]),
+            // Uniform, stroke mask, snapshot A/B/H, textured brush A/B/H, snapshot E/O, textured brush E/O.
+            apply: bgl(&device, "apply", &[Bind::Uniform, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad]),
             composite: bgl(
                 &device,
                 "composite",
@@ -679,14 +732,18 @@ impl Engine {
                     Bind::TexLoad,
                     Bind::TexLoad,
                     Bind::TexLoad,
+                    // prev2 (emissive accumulator), layer E, layer O
+                    Bind::TexLoad,
+                    Bind::TexLoad,
+                    Bind::TexLoad,
                 ],
             ),
-            dilate: bgl(&device, "dilate", &[Bind::TexLoad, Bind::TexLoad, Bind::TexUint]),
+            dilate: bgl(&device, "dilate", &[Bind::TexLoad, Bind::TexLoad, Bind::TexUint, Bind::TexLoad]),
             mip: bgl(&device, "mip", &[Bind::TexLoad]),
             viewport: bgl(
                 &device,
                 "viewport",
-                &[Bind::Uniform, Bind::Sampler, Bind::TexFilter, Bind::TexFilter, Bind::TexFilter],
+                &[Bind::Uniform, Bind::Sampler, Bind::TexFilter, Bind::TexFilter, Bind::TexFilter, Bind::TexFilter],
             ),
             blit: bgl(&device, "blit", &[Bind::Uniform, Bind::TexFilter, Bind::Sampler]),
         };
@@ -765,7 +822,7 @@ impl Engine {
                 vs: "vs_fullscreen",
                 fs: "fs_apply_content",
                 mesh: false,
-                targets: &[target(FMT_A), target(FMT_B), target(FMT_H)],
+                targets: &[target(FMT_A), target(FMT_B), target(FMT_H), target(FMT_E), target(FMT_O)],
                 depth: None,
             }),
             apply_mask: make_pipeline(&device, PipeDesc {
@@ -785,7 +842,7 @@ impl Engine {
                 vs: "vs_fullscreen",
                 fs: "fs_composite",
                 mesh: false,
-                targets: &[target(FMT_MAT), target(FMT_MAT)],
+                targets: &[target(FMT_MAT), target(FMT_MAT), target(FMT_MAT)],
                 depth: None,
             }),
             dilate: make_pipeline(&device, PipeDesc {
@@ -795,7 +852,7 @@ impl Engine {
                 vs: "vs_fullscreen",
                 fs: "fs_dilate",
                 mesh: false,
-                targets: &[target(FMT_MAT), target(FMT_MAT)],
+                targets: &[target(FMT_MAT), target(FMT_MAT), target(FMT_MAT)],
                 depth: None,
             }),
             mip: make_pipeline(&device, PipeDesc {
@@ -815,7 +872,12 @@ impl Engine {
                 vs: "vs_mesh",
                 fs: "fs_mesh",
                 mesh: true,
-                targets: &[target(FMT_VIEWPORT)],
+                // Opaque surfaces write alpha 1 (plain replace); Blend mode writes its opacity.
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: FMT_VIEWPORT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
                 depth: Some(depth_test(true, wgpu::CompareFunction::Less)),
             }),
             vp_wire: make_pipeline_with(
@@ -887,6 +949,8 @@ impl Engine {
             create_tex(&device, "dummy_a", 1, 1, FMT_A, LAYER_USAGE),
             create_tex(&device, "dummy_b", 1, 1, FMT_B, LAYER_USAGE),
             create_tex(&device, "dummy_h", 1, 1, FMT_H, LAYER_USAGE),
+            create_tex(&device, "dummy_e", 1, 1, FMT_E, LAYER_USAGE),
+            create_tex(&device, "dummy_o", 1, 1, FMT_O, LAYER_USAGE),
         ];
 
         let brush_alpha = create_tex(&device, "brush_alpha", 1, 1, FMT_MASK, LAYER_USAGE);
@@ -898,7 +962,7 @@ impl Engine {
         );
         let mesh_gpu = Self::upload_mesh(&device, &mesh);
         let rt = Self::create_res_targets(&device, res);
-        let mat_mips = [mip_views(&rt.4), mip_views(&rt.5)];
+        let mat_mips = [mip_views(&rt.4), mip_views(&rt.5), mip_views(&rt.7)];
 
         let uv = uvview::UvState::new(&device);
         let lx = layers::LayerState::new(&device, &layouts.composite, &bakes.comp_layout);
@@ -918,6 +982,7 @@ impl Engine {
             accum: rt.3,
             mat0: rt.4,
             mat1: rt.5,
+            mat2: rt.7,
             mat_mips,
             stroke_mask: rt.6,
             dummy,
@@ -954,9 +1019,20 @@ impl Engine {
             fx,
         };
         engine.prepare_blit_pipelines();
+        engine.clear_emissive_opacity();
         engine.bake();
         engine.uvtools_rebuild(true);
         engine
+    }
+
+    /// Sets `mat2` to the bottom of the stack (no emissive, opacity 1), so a viewport drawn
+    /// before the first composite shows the mesh opaque.
+    fn clear_emissive_opacity(&self) {
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let _p = begin_pass(&mut enc, "clear_ext", &[color_attachment(&self.mat_mips[2][0], Some([0.0, 0.0, 0.0, 1.0]))], None);
+        }
+        self.queue.submit([enc.finish()]);
     }
 
     fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> MeshGpu {
@@ -991,7 +1067,7 @@ impl Engine {
     }
 
     #[allow(clippy::type_complexity)]
-    fn create_res_targets(device: &wgpu::Device, res: u32) -> (Tex, Tex, Tex, [[Tex; 2]; 2], Tex, Tex, Tex) {
+    fn create_res_targets(device: &wgpu::Device, res: u32) -> (Tex, Tex, Tex, [[Tex; 3]; 2], Tex, Tex, Tex, Tex) {
         let rt = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let rt_rb = rt | wgpu::TextureUsages::COPY_SRC;
         let acc = |l: &str| create_tex(device, l, res, res, FMT_MAT, rt);
@@ -999,10 +1075,14 @@ impl Engine {
             create_tex(device, "bake0", res, res, FMT_BAKE, rt_rb),
             create_tex(device, "bake1", res, res, FMT_BAKE, rt_rb | wgpu::TextureUsages::COPY_DST),
             create_tex(device, "nearest", res, res, FMT_NEAREST, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST),
-            [[acc("accum_a0"), acc("accum_a1")], [acc("accum_b0"), acc("accum_b1")]],
+            [
+                [acc("accum_a0"), acc("accum_a1"), acc("accum_a2")],
+                [acc("accum_b0"), acc("accum_b1"), acc("accum_b2")],
+            ],
             create_mip_tex(device, "mat0", res, FMT_MAT, rt_rb),
             create_mip_tex(device, "mat1", res, FMT_MAT, rt_rb),
             create_tex(device, "stroke", res, res, FMT_STROKE, rt),
+            create_mip_tex(device, "mat2", res, FMT_MAT, rt_rb),
         )
     }
 
@@ -1076,16 +1156,21 @@ impl Engine {
 
     pub fn add_layer(&mut self, layer: &Layer) {
         let (w, d) = (self.res, &self.device);
-        let (a, b, h) = match layer.kind {
+        // New textures start zeroed: no emissive, and no opacity coverage.
+        let (a, b, h, e, o) = match layer.kind {
             LayerKind::Paint => (
                 create_tex(d, "layer_a", w, w, FMT_A, LAYER_USAGE),
                 create_tex(d, "layer_b", w, w, FMT_B, LAYER_USAGE),
                 create_tex(d, "layer_h", w, w, FMT_H, LAYER_USAGE),
+                create_tex(d, "layer_e", w, w, FMT_E, LAYER_USAGE),
+                create_tex(d, "layer_o", w, w, FMT_O, LAYER_USAGE),
             ),
             LayerKind::Fill | LayerKind::Adjustment | LayerKind::Filter | LayerKind::Folder => (
                 create_tex(d, "fill_a", 1, 1, FMT_A, LAYER_USAGE),
                 create_tex(d, "fill_b", 1, 1, FMT_B, LAYER_USAGE),
                 create_tex(d, "fill_h", 1, 1, FMT_H, LAYER_USAGE),
+                create_tex(d, "fill_e", 1, 1, FMT_E, LAYER_USAGE),
+                create_tex(d, "fill_o", 1, 1, FMT_O, LAYER_USAGE),
             ),
         };
         let mask = create_tex(d, "layer_mask", w, w, FMT_MASK, LAYER_USAGE);
@@ -1096,7 +1181,7 @@ impl Engine {
             mapped_at_creation: false,
         });
         self.clear_tex(&mask, 1.0);
-        self.layers.insert(layer.id, LayerGpu { a, b, h, mask, uniform });
+        self.layers.insert(layer.id, LayerGpu { a, b, h, e, o, mask, uniform });
         self.composite_dirty = true;
     }
 
@@ -1159,6 +1244,8 @@ impl Engine {
                 copy_tex(&mut enc, &s.a, &d.a);
                 copy_tex(&mut enc, &s.b, &d.b);
                 copy_tex(&mut enc, &s.h, &d.h);
+                copy_tex(&mut enc, &s.e, &d.e);
+                copy_tex(&mut enc, &s.o, &d.o);
             }
             copy_tex(&mut enc, &s.mask, &d.mask);
         }
@@ -1175,7 +1262,7 @@ impl Engine {
 
     fn snapshot_textures(&self, enc: &mut wgpu::CommandEncoder, layer: &LayerGpu, target: PaintTarget) -> Vec<Tex> {
         let srcs: Vec<&Tex> = match target {
-            PaintTarget::Content => vec![&layer.a, &layer.b, &layer.h],
+            PaintTarget::Content => vec![&layer.a, &layer.b, &layer.h, &layer.e, &layer.o],
             PaintTarget::Mask => vec![&layer.mask],
         };
         srcs.into_iter()
@@ -1319,6 +1406,8 @@ impl Engine {
             values: [m.roughness, m.metallic, m.height, 0.0],
             channels: [en(m.enabled[0]), en(m.enabled[1]), en(m.enabled[2]), en(m.enabled[3])],
             mode: [en(tool == Tool::Erase), en(textured), 0.0, 0.0],
+            emissive: [m.emissive[0], m.emissive[1], m.emissive[2], en(m.enabled_ext[0])],
+            opacity: [m.opacity, en(m.enabled_ext[1]), 0.0, 0.0],
         };
         self.queue.write_buffer(&self.brush_buf, 0, bytemuck::bytes_of(&bu));
 
@@ -1335,11 +1424,21 @@ impl Engine {
                     Res::View(bm[0]),
                     Res::View(bm[1]),
                     Res::View(bm[2]),
+                    Res::View(&snap.textures[3].view),
+                    Res::View(&snap.textures[4].view),
+                    Res::View(bm[3]),
+                    Res::View(bm[4]),
                 ]);
                 let mut pass = begin_pass(
                     &mut enc,
                     "apply_content",
-                    &[color_attachment(&layer.a.view, None), color_attachment(&layer.b.view, None), color_attachment(&layer.h.view, None)],
+                    &[
+                        color_attachment(&layer.a.view, None),
+                        color_attachment(&layer.b.view, None),
+                        color_attachment(&layer.h.view, None),
+                        color_attachment(&layer.e.view, None),
+                        color_attachment(&layer.o.view, None),
+                    ],
                     None,
                 );
                 pass.set_pipeline(&self.pipes.apply_content);
@@ -1356,6 +1455,10 @@ impl Engine {
                     Res::View(bm[0]),
                     Res::View(bm[1]),
                     Res::View(bm[2]),
+                    Res::View(&self.dummy[3].view),
+                    Res::View(&self.dummy[4].view),
+                    Res::View(bm[3]),
+                    Res::View(bm[4]),
                 ]);
                 let mut pass = begin_pass(&mut enc, "apply_mask", &[color_attachment(&layer.mask.view, None)], None);
                 pass.set_pipeline(&self.pipes.apply_mask);
@@ -1435,6 +1538,8 @@ impl Engine {
                 std::mem::swap(&mut layer.a, &mut snap.textures[0]);
                 std::mem::swap(&mut layer.b, &mut snap.textures[1]);
                 std::mem::swap(&mut layer.h, &mut snap.textures[2]);
+                std::mem::swap(&mut layer.e, &mut snap.textures[3]);
+                std::mem::swap(&mut layer.o, &mut snap.textures[4]);
             }
             PaintTarget::Mask => std::mem::swap(&mut layer.mask, &mut snap.textures[0]),
         }
@@ -1512,6 +1617,8 @@ impl Engine {
                 &[
                     color_attachment(&self.accum[0][0].view, Some([0.5, 0.5, 0.5, 1.0])),
                     color_attachment(&self.accum[0][1].view, Some([0.5, 0.0, 0.5, 1.0])),
+                    // No emissive, and opacity 1 (fully opaque) at the bottom of the stack.
+                    color_attachment(&self.accum[0][2].view, Some([0.0, 0.0, 0.0, 1.0])),
                 ],
                 None,
             );
@@ -1525,12 +1632,17 @@ impl Engine {
             Res::View(&self.accum[cur][0].view),
             Res::View(&self.accum[cur][1].view),
             Res::View(&self.nearest.view),
+            Res::View(&self.accum[cur][2].view),
         ]);
         {
             let mut pass = begin_pass(
                 &mut enc,
                 "dilate",
-                &[color_attachment(&self.mat_mips[0][0], None), color_attachment(&self.mat_mips[1][0], None)],
+                &[
+                    color_attachment(&self.mat_mips[0][0], None),
+                    color_attachment(&self.mat_mips[1][0], None),
+                    color_attachment(&self.mat_mips[2][0], None),
+                ],
                 None,
             );
             pass.set_pipeline(&self.pipes.dilate);
@@ -1555,7 +1667,7 @@ impl Engine {
     pub(super) fn gen_group(&self, layer: &Layer) -> wgpu::BindGroup {
         let anchor = layer.anchor_target().and_then(|id| {
             let gpu = self.layers.get(&id)?;
-            let [a, _, h] = self.content_views(id, gpu);
+            let [a, _, h, _, _] = self.content_views(id, gpu);
             Some([a, h])
         });
         self.bakes.composite_group(&self.device, layer, &self.ids.tex.view, anchor, [&self.dummy[0].view, &self.dummy[2].view])
@@ -1563,11 +1675,11 @@ impl Engine {
 
     /// One layer's compositing pass: blends it onto `src` (the material accumulated so far)
     /// and writes the result to `dst`.
-    fn composite_layer(&self, enc: &mut wgpu::CommandEncoder, layer: &Layer, gpu: &LayerGpu, src: [&wgpu::TextureView; 2], dst: [&wgpu::TextureView; 2]) {
+    fn composite_layer(&self, enc: &mut wgpu::CommandEncoder, layer: &Layer, gpu: &LayerGpu, src: [&wgpu::TextureView; 3], dst: [&wgpu::TextureView; 3]) {
         let lu = layer_uniform(layer);
         self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&lu));
         // Image / procedural fills read their resolved textures (`engine/materials.rs`).
-        let [view_a, view_b, view_h] = self.content_views(layer.id, gpu);
+        let [view_a, view_b, view_h, view_e, view_o] = self.content_views(layer.id, gpu);
         let bg = bind_group(&self.device, &self.layouts.composite, &[
             Res::Buf(&gpu.uniform),
             Res::View(src[0]),
@@ -1578,9 +1690,17 @@ impl Engine {
             Res::View(&gpu.mask.view),
             Res::View(&self.bake0.view),
             Res::View(&self.bake1.view),
+            Res::View(src[2]),
+            Res::View(view_e),
+            Res::View(view_o),
         ]);
         let bake_bg = self.gen_group(layer);
-        let mut pass = begin_pass(enc, "composite", &[color_attachment(dst[0], None), color_attachment(dst[1], None)], None);
+        let mut pass = begin_pass(
+            enc,
+            "composite",
+            &[color_attachment(dst[0], None), color_attachment(dst[1], None), color_attachment(dst[2], None)],
+            None,
+        );
         pass.set_pipeline(&self.pipes.composite);
         pass.set_bind_group(0, &bg, &[]);
         pass.set_bind_group(1, &bake_bg, &[]);
@@ -1634,7 +1754,7 @@ impl Engine {
             view_proj: vp.to_cols_array_2d(),
             cam_pos: [eye.x, eye.y, eye.z, settings.env_rotation],
             params: [settings.mode.index() as f32, settings.normal_strength, self.res as f32, settings.exposure],
-            viewport: [width as f32, height as f32, 0.0, 0.0],
+            viewport: [width as f32, height as f32, settings.opacity_mode.index() as f32, 0.0],
         };
         self.queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&u));
         let bg = bind_group(&self.device, &self.layouts.viewport, &[
@@ -1643,6 +1763,7 @@ impl Engine {
             Res::View(&self.mat0.view),
             Res::View(&self.mat1.view),
             Res::View(&self.bake1.view),
+            Res::View(&self.mat2.view),
         ]);
         self.draw_viewport(cam, settings, &bg);
         // Painting must not use a camera that changed mid-stroke.
@@ -1703,7 +1824,7 @@ impl Engine {
     }
 
     pub fn prepare_blit_pipelines(&mut self) {
-        for f in [FMT_A, FMT_H, FMT_MASK] {
+        for f in [FMT_A, FMT_H, FMT_MASK, FMT_E, FMT_O] {
             self.blit_pipeline(f, "fs_resample");
         }
         self.blit_pipeline(FMT_MASK, "fs_invert");
@@ -1728,6 +1849,8 @@ impl Engine {
         l.a = self.resampled(&l.a, res);
         l.b = self.resampled(&l.b, res);
         l.h = self.resampled(&l.h, res);
+        l.e = self.resampled(&l.e, res);
+        l.o = self.resampled(&l.o, res);
         l.mask = self.resampled(&l.mask, res);
     }
 
@@ -1778,7 +1901,9 @@ impl Engine {
         self.accum = rt.3;
         self.mat0 = rt.4;
         self.mat1 = rt.5;
-        self.mat_mips = [mip_views(&self.mat0), mip_views(&self.mat1)];
+        self.mat2 = rt.7;
+        self.mat_mips = [mip_views(&self.mat0), mip_views(&self.mat1), mip_views(&self.mat2)];
+        self.clear_emissive_opacity();
         self.stroke_mask = rt.6;
         self.lx.free_buffers();
         self.bake();
@@ -1884,11 +2009,26 @@ impl Engine {
         ([a[0].to_f32(), a[1].to_f32(), a[2].to_f32()], b[0].to_f32(), b[1].to_f32(), b[2].to_f32())
     }
 
+    /// The composited emissive / opacity at a UV coordinate: (emissive rgb, opacity).
+    /// Composite first if the layers changed.
+    pub fn sample_material_ext(&self, uv: [f32; 2]) -> ([f32; 3], f32) {
+        let n = self.res as f32;
+        let (x, y) = ((uv[0] * n).clamp(0.0, n - 1.0) as u32, (uv[1] * n).clamp(0.0, n - 1.0) as u32);
+        let c = self.read_texel(&self.mat2, x, y);
+        let c: &[half::f16] = bytemuck::cast_slice(&c);
+        ([c[0].to_f32(), c[1].to_f32(), c[2].to_f32()], c[3].to_f32())
+    }
+
     /// Final (dilated) material: (base color rgba f16, rough/metal/height f16).
     pub fn read_material(&self) -> (Vec<half::f16>, Vec<half::f16>) {
         let a = self.read_texture(&self.mat0);
         let b = self.read_texture(&self.mat1);
         (bytemuck::cast_slice(&a).to_vec(), bytemuck::cast_slice(&b).to_vec())
+    }
+
+    /// Final (dilated) emissive and opacity: rgba f16 per texel (emissive rgb, opacity a).
+    pub fn read_material_ext(&self) -> Vec<half::f16> {
+        bytemuck::cast_slice(&self.read_texture(&self.mat2)).to_vec()
     }
 
     pub fn read_layer(&self, id: LayerId) -> Option<LayerPixels> {
@@ -1900,6 +2040,8 @@ impl Engine {
             b: if paint { self.read_texture(&l.b) } else { Vec::new() },
             h: if paint { self.read_texture(&l.h) } else { Vec::new() },
             mask: self.read_texture(&l.mask),
+            e: if paint { self.read_texture(&l.e) } else { Vec::new() },
+            o: if paint { self.read_texture(&l.o) } else { Vec::new() },
         })
     }
 
@@ -1913,6 +2055,13 @@ impl Engine {
             self.write_tex(&l.a, &px.a);
             self.write_tex(&l.b, &px.b);
             self.write_tex(&l.h, &px.h);
+            // Older projects have no emissive / opacity: those layers keep them cleared.
+            if px.e.len() == l.e.bytes() as usize {
+                self.write_tex(&l.e, &px.e);
+            }
+            if px.o.len() == l.o.bytes() as usize {
+                self.write_tex(&l.o, &px.o);
+            }
         }
         if !px.mask.is_empty() {
             self.write_tex(&l.mask, &px.mask);
@@ -1959,6 +2108,8 @@ fn layer_uniform(layer: &Layer) -> LayerUniform {
             layer.height_blend().index() as f32,
             0.0,
         ],
+        ext: [f.emissive[0], f.emissive[1], f.emissive[2], en(f.enabled_ext[0])],
+        ext2: [f.opacity, en(f.enabled_ext[1]), 0.0, 0.0],
         ..gradient_uniform(layer)
     }
 }

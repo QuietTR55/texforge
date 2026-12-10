@@ -133,6 +133,8 @@ struct CloneUniform {
     channels: [f32; 4],
     /// 2D view only: uv offset x, y (source = uv + offset), 1 = UV mode, _
     uv: [f32; 4],
+    /// Emissive enabled, opacity enabled, _, _: which of E / O the clone copies.
+    ext: [f32; 4],
 }
 
 struct CloneGpu {
@@ -267,6 +269,8 @@ impl Engine {
                     Bind::TexLoad,
                     Bind::TexLoad,
                     Bind::Sampler,
+                    Bind::TexFilter,
+                    Bind::TexFilter,
                 ],
             );
             let depth = wgpu::DepthStencilState {
@@ -294,7 +298,7 @@ impl Engine {
                 vs: "vs_fullscreen",
                 fs: "fs_clone",
                 mesh: false,
-                targets: &[target(FMT_A), target(FMT_B), target(FMT_H)],
+                targets: &[target(FMT_A), target(FMT_B), target(FMT_H), target(FMT_E), target(FMT_O)],
                 depth: None,
             });
             let apply_pipe_uv = make_pipeline(device, PipeDesc {
@@ -304,7 +308,7 @@ impl Engine {
                 vs: "vs_fullscreen",
                 fs: "fs_clone_uv",
                 mesh: false,
-                targets: &[target(FMT_A), target(FMT_B), target(FMT_H)],
+                targets: &[target(FMT_A), target(FMT_B), target(FMT_H), target(FMT_E), target(FMT_O)],
                 depth: None,
             });
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -363,6 +367,7 @@ impl Engine {
         u.params = [brush.opacity, 0.0, 0.0, 0.0];
         u.channels = [en(m.enabled[0]), en(m.enabled[1]), en(m.enabled[2]), en(m.enabled[3])];
         u.uv = [offset[0], offset[1], en(uv), 0.0];
+        u.ext = [en(m.enabled_ext[0]), en(m.enabled_ext[1]), 0.0, 0.0];
         self.queue.write_buffer(&gpu.buf, 0, bytemuck::bytes_of(&u));
 
         let uvmap = match (&gpu.targets, uv) {
@@ -372,7 +377,7 @@ impl Engine {
                 let mut pass = begin_pass(
                     enc,
                     "clone_apply_uv",
-                    &[color_attachment(&layer.a.view, None), color_attachment(&layer.b.view, None), color_attachment(&layer.h.view, None)],
+                    &clone_targets(layer),
                     None,
                 );
                 let bg = bind_group(&self.device, &gpu.apply_layout, &[
@@ -384,6 +389,8 @@ impl Engine {
                     Res::View(&self.bake0.view),
                     Res::View(&self.stroke_mask.view),
                     Res::Samp(&gpu.sampler),
+                    Res::View(&snap.textures[3].view),
+                    Res::View(&snap.textures[4].view),
                 ]);
                 pass.set_pipeline(&gpu.apply_pipe_uv);
                 pass.set_bind_group(0, &bg, &[]);
@@ -421,17 +428,25 @@ impl Engine {
             Res::View(&self.bake0.view),
             Res::View(&uvmap.view),
             Res::Samp(&gpu.sampler),
+            Res::View(&snap.textures[3].view),
+            Res::View(&snap.textures[4].view),
         ]);
-        let mut pass = begin_pass(
-            enc,
-            "clone_apply",
-            &[color_attachment(&layer.a.view, None), color_attachment(&layer.b.view, None), color_attachment(&layer.h.view, None)],
-            None,
-        );
+        let mut pass = begin_pass(enc, "clone_apply", &clone_targets(layer), None);
         pass.set_pipeline(&gpu.apply_pipe);
         pass.set_bind_group(0, &bg, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
+/// The five color attachments of a clone pass: A, B, H, E, O of the layer.
+fn clone_targets(layer: &LayerGpu) -> [Option<wgpu::RenderPassColorAttachment<'_>>; 5] {
+    [
+        color_attachment(&layer.a.view, None),
+        color_attachment(&layer.b.view, None),
+        color_attachment(&layer.h.view, None),
+        color_attachment(&layer.e.view, None),
+        color_attachment(&layer.o.view, None),
+    ]
 }
 
 /// The UV offset (source = texel + offset) a 2D clone stroke uses. `press` is the stroke's

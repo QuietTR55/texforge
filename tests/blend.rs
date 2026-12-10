@@ -32,7 +32,7 @@ fn push(engine: &mut Engine, doc: &mut Document, layer: Layer) -> LayerId {
 /// A fill layer with the color, and roughness / metallic / height all enabled.
 fn fill(doc: &mut Document, color: [f32; 3]) -> Layer {
     let mut l = doc.new_layer(LayerKind::Fill);
-    l.fill = Material { color, roughness: 0.3, metallic: 0.2, height: 0.5, enabled: [true, true, true, true] };
+    l.fill = Material { color, roughness: 0.3, metallic: 0.2, height: 0.5, enabled: [true, true, true, true], ..Default::default() };
     l
 }
 
@@ -416,7 +416,7 @@ fn merge_down_with_new_modes_matches_the_composite() {
             h.extend(f16::from_f32(1.0).to_le_bytes());
         }
     }
-    engine.write_layer(base, &LayerPixels { size: RES, a, b, h, mask: vec![255; n * n] });
+    engine.write_layer(base, &LayerPixels { size: RES, a, b, h, mask: vec![255; n * n], ..Default::default() });
 
     let mut top = fill(&mut doc, [0.8, 0.3, 0.6]);
     top.blend = BlendMode::SoftLight;

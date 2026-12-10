@@ -15,6 +15,8 @@ struct UvU {
 @group(0) @binding(4) var bake0: texture_2d<f32>;
 @group(0) @binding(5) var bake1: texture_2d<f32>;
 @group(0) @binding(6) var layer_mask: texture_2d<f32>;
+// Composited emissive (rgb) and opacity (a).
+@group(0) @binding(7) var mat2: texture_2d<f32>;
 
 fn gray_lin(v: f32) -> vec3<f32> {
     return srgb_to_linear(vec3<f32>(clamp(v, 0.0, 1.0)));
@@ -63,6 +65,8 @@ fn fs_uv_view(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             let m = textureLoad(layer_mask, vec2<i32>(floor(uv * dims)), 0).x;
             c = gray_lin(m);
         }
+        case 7u: { c = srgb_to_linear(textureSampleLevel(mat2, samp, suv, lod).rgb); }
+        case 8u: { c = gray_lin(textureSampleLevel(mat2, samp, suv, lod).a); }
         default: { c = srgb_to_linear(textureSampleLevel(mat0, samp, suv, lod).rgb); }
     }
     if (!covered) {

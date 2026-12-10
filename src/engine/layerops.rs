@@ -146,6 +146,8 @@ impl Engine {
                         b: resample(&px.b, px.size, n, 4),
                         h: resample(&px.h, px.size, n, 4),
                         mask: resample(&px.mask, px.size, n, 1),
+                        e: resample(&px.e, px.size, n, 4),
+                        o: resample(&px.o, px.size, n, 2),
                     }
                 };
                 self.write_layer(l.id, &px);
@@ -170,19 +172,10 @@ impl Engine {
         let res = self.res;
         self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&layer_uniform(layer)));
         let tmp = create_tex(&self.device, "mask_tmp", res, res, FMT_MASK, LAYER_USAGE);
-        let [a, b, h] = self.content_views(id, gpu);
+        let [a, b, h, e, o] = self.content_views(id, gpu);
         let d = &self.dummy[0].view;
-        let bg = bind_group(&self.device, &self.layouts.composite, &[
-            Res::Buf(&gpu.uniform),
-            Res::View(d),
-            Res::View(d),
-            Res::View(a),
-            Res::View(b),
-            Res::View(h),
-            Res::View(&gpu.mask.view),
-            Res::View(&self.bake0.view),
-            Res::View(&self.bake1.view),
-        ]);
+        let inp = super::layers::Inputs { prev: [d, d, d], a, b, h, e, o, mask: &gpu.mask.view };
+        let bg = self.inputs_bind_group(&gpu.uniform, &inp);
         let bake_bg = self.gen_group(layer);
         let ops = self.ops.pipes.as_ref()?;
         let pipe = match pass {
@@ -365,19 +358,10 @@ impl Engine {
             let src = self.layers.get(&id)?;
             let dst = self.layers.get(&paint.id)?;
             self.queue.write_buffer(&src.uniform, 0, bytemuck::bytes_of(&layer_uniform(&fill)));
-            let [a, b, h] = self.content_views(id, src);
+            let [a, b, h, e, o] = self.content_views(id, src);
             let d = &self.dummy[0].view;
-            let bg = bind_group(&self.device, &self.layouts.composite, &[
-                Res::Buf(&src.uniform),
-                Res::View(d),
-                Res::View(d),
-                Res::View(a),
-                Res::View(b),
-                Res::View(h),
-                Res::View(&src.mask.view),
-                Res::View(&self.bake0.view),
-                Res::View(&self.bake1.view),
-            ]);
+            let inp = super::layers::Inputs { prev: [d, d, d], a, b, h, e, o, mask: &src.mask.view };
+            let bg = self.inputs_bind_group(&src.uniform, &inp);
             let bake_bg = self.gen_group(&fill);
             let pipe = &self.ops.pipes.as_ref()?.rasterize;
             let mut enc = self.device.create_command_encoder(&Default::default());

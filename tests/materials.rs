@@ -115,7 +115,7 @@ fn scalar_channels_use_image_luminance_and_constants_still_work() {
     let img = engine.import_image_file(&p).unwrap();
     let mut doc = Document::default();
     let mut fill = doc.new_layer(LayerKind::Fill);
-    fill.fill = Material { color: [0.1, 0.2, 0.3], roughness: 0.25, metallic: 0.5, height: 0.5, enabled: [true, true, true, false] };
+    fill.fill = Material { color: [0.1, 0.2, 0.3], roughness: 0.25, metallic: 0.5, height: 0.5, enabled: [true, true, true, false], ..Default::default() };
     fill.sources.channels[1].kind = SourceKind::Image;
     fill.sources.channels[1].image = Some(img);
     engine.add_layer(&fill);

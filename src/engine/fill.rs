@@ -134,6 +134,8 @@ impl Engine {
             values: [m.roughness, m.metallic, m.height, 0.0],
             channels: [en(m.enabled[0]), en(m.enabled[1]), en(m.enabled[2]), en(m.enabled[3])],
             mode: [en(erase), en(textured), 0.0, 0.0],
+            emissive: [m.emissive[0], m.emissive[1], m.emissive[2], en(m.enabled_ext[0])],
+            opacity: [m.opacity, en(m.enabled_ext[1]), 0.0, 0.0],
         };
         self.queue.write_buffer(&self.brush_buf, 0, bytemuck::bytes_of(&bu));
         match target {
@@ -147,11 +149,21 @@ impl Engine {
                     Res::View(bm[0]),
                     Res::View(bm[1]),
                     Res::View(bm[2]),
+                    Res::View(&textures[3].view),
+                    Res::View(&textures[4].view),
+                    Res::View(bm[3]),
+                    Res::View(bm[4]),
                 ]);
                 let mut pass = begin_pass(
                     &mut enc,
                     "fill_apply_content",
-                    &[color_attachment(&layer.a.view, None), color_attachment(&layer.b.view, None), color_attachment(&layer.h.view, None)],
+                    &[
+                        color_attachment(&layer.a.view, None),
+                        color_attachment(&layer.b.view, None),
+                        color_attachment(&layer.h.view, None),
+                        color_attachment(&layer.e.view, None),
+                        color_attachment(&layer.o.view, None),
+                    ],
                     None,
                 );
                 pass.set_pipeline(&self.pipes.apply_content);
@@ -168,6 +180,10 @@ impl Engine {
                     Res::View(bm[0]),
                     Res::View(bm[1]),
                     Res::View(bm[2]),
+                    Res::View(&self.dummy[3].view),
+                    Res::View(&self.dummy[4].view),
+                    Res::View(bm[3]),
+                    Res::View(bm[4]),
                 ]);
                 let mut pass = begin_pass(&mut enc, "fill_apply_mask", &[color_attachment(&layer.mask.view, None)], None);
                 pass.set_pipeline(&self.pipes.apply_mask);

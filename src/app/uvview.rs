@@ -120,11 +120,14 @@ impl TexForgeApp {
             self.engine.composite(&self.doc);
         }
         let (color, rough, metal, height) = self.engine.sample_material(uv);
+        let (emissive, opacity) = self.engine.sample_material_ext(uv);
         let m = &mut self.brush.material;
         m.color = color.map(|c| c.clamp(0.0, 1.0));
         m.roughness = rough.clamp(0.0, 1.0);
         m.metallic = metal.clamp(0.0, 1.0);
         m.height = height.clamp(0.0, 1.0);
+        m.emissive = emissive.map(|c| c.clamp(0.0, 1.0));
+        m.opacity = opacity.clamp(0.0, 1.0);
         self.status = format!(
             "Picked color #{:02X}{:02X}{:02X}, roughness {rough:.2}, metallic {metal:.2}",
             (m.color[0] * 255.0).round() as u8,

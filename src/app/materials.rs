@@ -91,7 +91,7 @@ impl TexForgeApp {
         let mut layer = self.doc.new_layer(LayerKind::Fill);
         layer.name = preset.name.to_string();
         layer.fill =
-            Material { color: preset.color, roughness: preset.roughness, metallic: preset.metallic, height: 0.5, enabled: [true, true, true, false] };
+            Material { color: preset.color, roughness: preset.roughness, metallic: preset.metallic, height: 0.5, enabled: [true, true, true, false], ..Default::default() };
         self.engine.add_layer(&layer);
         let idx = self.doc.selected.and_then(|id| self.doc.index_of(id)).map(|i| i + 1).unwrap_or(self.doc.layers.len());
         self.doc.selected = Some(layer.id);

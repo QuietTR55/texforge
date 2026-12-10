@@ -3,6 +3,8 @@
 //   target 0 (A): color rgb (sRGB), color enabled
 //   target 1 (B): roughness, metallic, roughness enabled, metallic enabled
 //   target 2 (H): height, height enabled
+//   target 3 (E): emissive rgb, emissive enabled (constant from the material)
+//   target 4 (O): opacity, opacity enabled (constant from the material)
 
 struct FillUniform {
     color: vec4<f32>,   // constant sRGB color, color enabled
@@ -12,6 +14,8 @@ struct FillUniform {
     xform2: vec4<f32>,  // cos(rotation), sin(rotation), triplanar scale, _
     kinds: vec4<f32>,   // per channel (color, roughness, metallic, height): 0 constant, 1 image, 2 procedural
     chan: array<vec4<f32>, 4>, // per channel: procedural kind, procedural scale, contrast, invert
+    ext: vec4<f32>,     // constant emissive rgb, emissive enabled
+    ext2: vec4<f32>,    // constant opacity, opacity enabled, _, _
 };
 
 @group(0) @binding(0) var<uniform> fu: FillUniform;
@@ -70,6 +74,8 @@ struct FillOut {
     @location(0) a: vec4<f32>,
     @location(1) b: vec4<f32>,
     @location(2) h: vec4<f32>,
+    @location(3) e: vec4<f32>,
+    @location(4) o: vec4<f32>,
 };
 
 @fragment
@@ -170,5 +176,7 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
     o.a = vec4<f32>(color, fu.color.w);
     o.b = vec4<f32>(s.x, s.y, fu.en.x, fu.en.y);
     o.h = vec4<f32>(s.z, fu.en.z, 0.0, 0.0);
+    o.e = fu.ext;
+    o.o = vec4<f32>(fu.ext2.x, fu.ext2.y, 0.0, 0.0);
     return o;
 }
