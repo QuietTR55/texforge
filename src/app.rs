@@ -11,6 +11,8 @@ use texforge::export::{export_textures, ExportSettings, FileFormat, MapKind, Pre
 use texforge::project::{import_map, load_project, save_project, ImportChannel, MeshSource};
 use texforge::wgpu;
 
+mod materials;
+
 const RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
 
 /// An action that throws away the current project, held back while the user decides what
@@ -111,6 +113,8 @@ pub struct TexForgeApp {
     recovery_offer: Option<PathBuf>,
     /// Most recent first.
     recent: Vec<PathBuf>,
+    /// Material browser window and its state.
+    materials: materials::MaterialsUi,
 }
 
 impl TexForgeApp {
@@ -163,6 +167,7 @@ impl TexForgeApp {
             autosaved: (0, std::time::Instant::now()),
             recovery_offer: recovery_dir().filter(|d| is_project_dir(d)),
             recent: cc.storage.and_then(|s| eframe::get_value(s, RECENT_KEY)).unwrap_or_default(),
+            materials: Default::default(),
         };
         if let Some(mb) = cc.storage.and_then(|s| eframe::get_value::<u64>(s, UNDO_BUDGET_KEY)) {
             app.engine.undo_budget = mb << 20;
@@ -521,6 +526,9 @@ impl TexForgeApp {
             Ok(p) => {
                 self.layer_edit = None;
                 self.engine.clear_all_layers();
+                for e in p.install_images(&mut self.engine) {
+                    log::warn!("project image: {e}");
+                }
                 self.engine.set_resolution(p.resolution);
                 self.engine.set_mesh(p.mesh);
                 for l in &p.doc.layers {
@@ -826,6 +834,9 @@ impl TexForgeApp {
                     }
                 }
             });
+            if ui.button("Materials").on_hover_text("Material presets and smart materials").clicked() {
+                self.materials.open = !self.materials.open;
+            }
             ui.menu_button("Help", |ui| {
                 if ui.button("Controls   F1").clicked() {
                     self.show_help = true;
@@ -1149,6 +1160,7 @@ impl TexForgeApp {
                         ui.separator();
                         ui.label("Fill");
                         Self::material_editor(ui, &mut layer.fill, "fill_mat");
+                        Self::fill_sources_editor(ui, &mut self.engine, &mut self.status, layer);
                     }
                     ui.separator();
                     ui.label("Mask generator");
@@ -1566,6 +1578,7 @@ impl eframe::App for TexForgeApp {
             .show(ui, |ui| self.viewport(ui));
         self.help_window(&ctx);
         self.export_window(&ctx);
+        self.materials_window(&ctx);
         self.confirm_window(&ctx);
         self.recovery_window(&ctx);
         self.autosave();
