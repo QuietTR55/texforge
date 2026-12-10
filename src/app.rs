@@ -11,6 +11,8 @@ use texforge::export::{export_textures, ExportSettings, FileFormat, MapKind, Pre
 use texforge::project::{import_map, load_project, save_project, ImportChannel, MeshSource};
 use texforge::wgpu;
 
+mod layers;
+
 const RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
 
 /// An action that throws away the current project, held back while the user decides what
@@ -111,6 +113,8 @@ pub struct TexForgeApp {
     recovery_offer: Option<PathBuf>,
     /// Most recent first.
     recent: Vec<PathBuf>,
+    /// Layer thumbnails registered with egui.
+    thumb_tex: layers::ThumbTextures,
 }
 
 impl TexForgeApp {
@@ -163,6 +167,7 @@ impl TexForgeApp {
             autosaved: (0, std::time::Instant::now()),
             recovery_offer: recovery_dir().filter(|d| is_project_dir(d)),
             recent: cc.storage.and_then(|s| eframe::get_value(s, RECENT_KEY)).unwrap_or_default(),
+            thumb_tex: Default::default(),
         };
         if let Some(mb) = cc.storage.and_then(|s| eframe::get_value::<u64>(s, UNDO_BUDGET_KEY)) {
             app.engine.undo_budget = mb << 20;
@@ -287,7 +292,14 @@ impl TexForgeApp {
 
     fn add_layer(&mut self, kind: LayerKind) {
         let (before, sel) = self.layers_before();
-        let layer = self.doc.new_layer(kind);
+        let mut layer = self.doc.new_layer(kind);
+        // A new layer goes into the selected folder, or the selected layer's folder.
+        layer.parent = match self.doc.selected_layer() {
+            _ if kind == LayerKind::Folder => None,
+            Some(l) if l.kind == LayerKind::Folder => Some(l.id),
+            Some(l) => self.doc.folder_of(l),
+            None => None,
+        };
         self.engine.add_layer(&layer);
         let idx = self.doc.selected.and_then(|id| self.doc.index_of(id)).map(|i| i + 1).unwrap_or(self.doc.layers.len());
         self.doc.selected = Some(layer.id);
@@ -339,8 +351,16 @@ impl TexForgeApp {
     fn delete_layer(&mut self) {
         let Some(id) = self.doc.selected else { return };
         let Some(idx) = self.doc.index_of(id) else { return };
+        if self.doc.layers[idx].locked {
+            self.status = "The layer is locked".into();
+            return;
+        }
         let (before, sel) = self.layers_before();
         self.doc.layers.remove(idx);
+        // Members of a deleted folder move out to the top level.
+        for l in self.doc.layers.iter_mut().filter(|l| l.parent == Some(id)) {
+            l.parent = None;
+        }
         self.doc.selected = self.doc.layers.get(idx.saturating_sub(1)).or(self.doc.layers.first()).map(|l| l.id);
         // The GPU layer moves into the undo step rather than being freed.
         self.engine.record_layers(&self.doc, before, sel);
@@ -1005,8 +1025,11 @@ impl TexForgeApp {
                 self.move_layer(false);
             }
         });
+        self.stack_buttons(ui);
+        self.refresh_thumbnails();
         ui.add_space(4.0);
-        let before = self.doc.layers.clone();
+        let mut before = self.doc.layers.clone();
+        let mut collapse = None;
         let selected_before = self.doc.selected;
         let mut mask_action = None;
         let mut solo = None;
@@ -1017,21 +1040,26 @@ impl TexForgeApp {
                 // Row rects top to bottom, with each row's index in `doc.layers`, to work out
                 // where a dragged layer lands.
                 let mut rows: Vec<(usize, egui::Rect)> = Vec::new();
-                for i in (0..self.doc.layers.len()).rev() {
+                for i in self.doc.display_order() {
                     let selected = self.doc.selected == Some(self.doc.layers[i].id);
                     let row = ui.horizontal(|ui| {
+                        let member = self.doc.folder_of(&self.doc.layers[i]).is_some();
+                        let thumbs = self.thumb_tex.get(&self.doc.layers[i].id).copied();
                         let l = &mut self.doc.layers[i];
                         let eye = ui.checkbox(&mut l.visible, "").on_hover_text("Visible (Alt+click: solo)");
                         if eye.clicked() && ui.input(|inp| inp.modifiers.alt) {
                             l.visible = !l.visible; // undo the plain toggle; solo decides
                             solo = Some(i);
                         }
+                        Self::layer_row_prefix(ui, l, member, thumbs, i, &mut collapse);
                         let tag = match l.kind {
                             LayerKind::Paint => "paint",
                             LayerKind::Fill if l.generator.mode != MaskGenerator::None => "fill · gen",
                             LayerKind::Fill => "fill",
                             LayerKind::Adjustment if l.generator.mode != MaskGenerator::None => "adjust · gen",
                             LayerKind::Adjustment => "adjust",
+                            LayerKind::Filter => "filter",
+                            LayerKind::Folder => "folder",
                         };
                         let name = ui
                             .add(egui::Button::selectable(selected, l.name.as_str()).sense(Sense::click_and_drag()))
@@ -1062,9 +1090,12 @@ impl TexForgeApp {
                         let x = ui.min_rect().x_range();
                         ui.painter().hline(x, y, Stroke::new(2.0, ui.visuals().selection.bg_fill));
                         if ui.input(|inp| inp.pointer.any_released()) {
-                            // Slot counted from the top → index in bottom-to-top order.
-                            let to = self.doc.layers.len() - slot;
-                            drop_at = Some((from, to));
+                            // Insert above the row the line sits over, in bottom-to-top order;
+                            // the layer joins that row's folder (a line above a folder's
+                            // first member is inside the folder).
+                            let to = rows.get(slot).map(|(i, _)| i + 1).unwrap_or(0);
+                            let parent = rows.get(slot).and_then(|(i, _)| self.doc.folder_of(&self.doc.layers[*i]));
+                            drop_at = Some((from, to, parent));
                         }
                     }
                     if !ui.input(|inp| inp.pointer.any_down()) {
@@ -1079,16 +1110,25 @@ impl TexForgeApp {
                 l.visible = j == i || others_hidden;
             }
         }
-        if let Some((from, to)) = drop_at {
+        if let Some(i) = collapse {
+            // Not an undoable edit, so keep it out of the change that `before` detects.
+            self.doc.layers[i].collapsed ^= true;
+            before[i].collapsed ^= true;
+        }
+        if let Some((from, to, parent)) = drop_at {
             self.dragging_layer = None;
             // `to` is an insertion point in the list before removal.
             let to = if to > from { to - 1 } else { to };
-            if to != from && to < self.doc.layers.len() {
-                let layer = self.doc.layers.remove(from);
+            if from < self.doc.layers.len() && to < self.doc.layers.len() {
+                let mut layer = self.doc.layers.remove(from);
+                if layer.kind != LayerKind::Folder {
+                    layer.parent = parent;
+                }
                 self.doc.layers.insert(to, layer);
             }
         }
 
+        let folders = Self::folder_list(&self.doc);
         if let Some(id) = self.doc.selected {
             if let Some(layer) = self.doc.layer_mut(id) {
                 ui.add_space(6.0);
@@ -1103,7 +1143,7 @@ impl TexForgeApp {
                     ui.label("Opacity");
                     ui.add(egui::Slider::new(&mut layer.opacity, 0.0..=1.0));
                     ui.end_row();
-                    if layer.kind != LayerKind::Adjustment {
+                    if !matches!(layer.kind, LayerKind::Adjustment | LayerKind::Filter) {
                         ui.label("Color blend");
                         egui::ComboBox::from_id_salt("blend").selected_text(layer.blend.label()).show_ui(ui, |ui| {
                             for b in BlendMode::ALL {
@@ -1111,11 +1151,14 @@ impl TexForgeApp {
                             }
                         });
                         ui.end_row();
-                        ui.label("Height");
-                        ui.checkbox(&mut layer.height_add, "Add to layers below");
-                        ui.end_row();
+                        if layer.kind != LayerKind::Folder {
+                            ui.label("Height");
+                            ui.checkbox(&mut layer.height_add, "Add to layers below");
+                            ui.end_row();
+                        }
                     }
                 });
+                Self::stack_props(ui, layer, &folders);
                 if layer.kind == LayerKind::Adjustment {
                     ui.separator();
                     ui.label("Adjust layers below");
@@ -1203,6 +1246,7 @@ impl TexForgeApp {
         }
         if let Some((id, value)) = mask_action {
             self.commit_layer_edit();
+            self.engine.sync_locks(&self.doc);
             self.engine.mask_op(id, value);
         }
 
@@ -1257,7 +1301,10 @@ impl TexForgeApp {
                 let is_fill = self.doc.layer(id).is_some_and(Layer::is_mask_only);
                 let target = if is_fill { PaintTarget::Mask } else { self.target };
                 self.commit_layer_edit();
-                if self.engine.begin_stroke(id, target) {
+                self.engine.sync_locks(&self.doc);
+                if self.engine.is_locked(id) {
+                    self.status = "The layer is locked".into();
+                } else if self.engine.begin_stroke(id, target) {
                     self.painting = true;
                     self.last_pointer = None;
                     self.lazy_pos = Some(press_pos);
