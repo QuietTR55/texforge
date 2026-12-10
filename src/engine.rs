@@ -955,7 +955,7 @@ impl Engine {
         let acc = |l: &str| create_tex(device, l, res, res, FMT_MAT, rt);
         (
             create_tex(device, "bake0", res, res, FMT_BAKE, rt_rb),
-            create_tex(device, "bake1", res, res, FMT_BAKE, rt_rb),
+            create_tex(device, "bake1", res, res, FMT_BAKE, rt_rb | wgpu::TextureUsages::COPY_DST),
             create_tex(device, "nearest", res, res, FMT_NEAREST, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST),
             [[acc("accum_a0"), acc("accum_a1")], [acc("accum_b0"), acc("accum_b1")]],
             create_mip_tex(device, "mat0", res, FMT_MAT, rt_rb),

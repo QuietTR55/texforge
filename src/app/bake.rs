@@ -18,11 +18,13 @@ pub(super) struct BakeUi {
     /// Rows done and total of a running high-poly bake, as of this frame.
     pub hp_progress: Option<(u32, u32)>,
     pub hp_error: String,
+    /// Export the normal map with the DirectX convention (+Y down).
+    pub dx_normals: bool,
 }
 
 impl Default for BakeUi {
     fn default() -> Self {
-        BakeUi { show: false, settings: BakeSettings::default(), auto: true, hp_high: None, hp_progress: None, hp_error: String::new() }
+        BakeUi { show: false, settings: BakeSettings::default(), auto: true, hp_high: None, hp_progress: None, hp_error: String::new(), dx_normals: false }
     }
 }
 
@@ -176,16 +178,43 @@ impl TexForgeApp {
             .on_hover_text("How far behind the low surface a high-poly hit may lie.");
         ui.checkbox(&mut self.engine.hp.settings.smooth_low_normals, "Smooth low-poly normals");
         ui.horizontal(|ui| {
+            ui.label("Maps:");
+            ui.checkbox(&mut self.engine.hp.want.normal, "Normal");
+            ui.checkbox(&mut self.engine.hp.want.ao, "AO");
+            ui.checkbox(&mut self.engine.hp.settings.curvature, "Curvature")
+                .on_hover_text("Curvature comes from the baked normal, so the normal map is baked with it. It replaces the vertex curvature that Edges, Cavity and Edge wear read.");
+            ui.checkbox(&mut self.engine.hp.want.ids, "ID")
+                .on_hover_text("Colors each texel by the high-poly material it hits (or its mesh part). Sets the ID source to High poly.");
+        });
+        if self.engine.hp.want.ao {
+            ui.add(egui::Slider::new(&mut self.engine.hp.settings.ao_samples, 8..=256).text("AO samples"));
+            ui.add(egui::Slider::new(&mut self.engine.hp.settings.ao_distance, 0.02..=2.0).text("AO distance"))
+                .on_hover_text("Rays longer than this do not occlude (mesh radius = 1).");
+        }
+        ui.horizontal(|ui| {
             let can_bake = !running && self.bake_ui.hp_high.is_some();
-            if ui.add_enabled(can_bake, egui::Button::new("Bake normal map")).clicked() {
+            if ui.add_enabled(can_bake, egui::Button::new("Bake high poly maps")).clicked() {
                 if let Some(h) = self.bake_ui.hp_high.clone() {
                     self.engine.start_hp_bake(h);
                 }
             }
-            if ui.add_enabled(!running && self.engine.has_baked_normal(), egui::Button::new("Clear")).clicked() {
+            if ui.add_enabled(!running && self.engine.has_baked_normal(), egui::Button::new("Clear normal")).clicked() {
                 self.engine.clear_baked_normal();
                 self.status = "High-poly normal map cleared".into();
             }
+        });
+        ui.horizontal(|ui| {
+            let any = self.engine.has_baked_normal() || self.engine.has_hp_curvature() || self.engine.bake_status().ao || self.engine.id_source() != texforge::idmap::IdSource::None;
+            if ui.add_enabled(!running && any, egui::Button::new("Export mesh maps…")).clicked() {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    let conv = if self.bake_ui.dx_normals { texforge::mesh_maps::NormalConvention::DirectX } else { texforge::mesh_maps::NormalConvention::OpenGl };
+                    self.status = match texforge::mesh_maps::export_mesh_maps(&self.engine, &dir, conv) {
+                        Ok(files) => format!("Exported {} mesh maps", files.len()),
+                        Err(e) => format!("Mesh map export failed: {e:#}"),
+                    };
+                }
+            }
+            ui.checkbox(&mut self.bake_ui.dx_normals, "DirectX normals");
         });
         if let Some((done, total)) = self.bake_ui.hp_progress.filter(|_| running) {
             ui.horizontal(|ui| {
