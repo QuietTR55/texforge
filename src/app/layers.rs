@@ -120,6 +120,7 @@ impl TexForgeApp {
                 .clicked()
             {
                 self.commit_layer_edit();
+                self.autosave_before_risky();
                 if self.engine.flatten(&mut self.doc).is_some() {
                     self.status = "Flattened the layer stack".into();
                 }

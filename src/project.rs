@@ -115,7 +115,73 @@ pub fn save_project(dir: &Path, engine: &Engine, doc: &Document, mesh: &MeshSour
     save_project_with_export(dir, engine, doc, mesh, None)
 }
 
-/// Like `save_project`, also storing the export settings in `project.json`.
+/// Writes a folder so that a crash or error never destroys the previous contents. `write`
+/// fills a temporary sibling `<name>.tmp-<pid>`; on success the old folder is renamed to
+/// `<name>.bak`, the new one renamed into place, and the backup removed. If the swap fails
+/// the old folder is put back. A `.bak` left by a crash is restored on the next save. Files in
+/// the old folder that a save doesn't write are moved into the new one.
+pub fn write_atomically(dir: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let name = dir.file_name().context("project path has no folder name")?.to_string_lossy().into_owned();
+    let parent = dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!("{name}.tmp-{}", std::process::id()));
+    let bak = parent.join(format!("{name}.bak"));
+    if !dir.exists() && bak.exists() {
+        std::fs::rename(&bak, dir).context("restoring the previous save after an interrupted save")?;
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    if let Err(e) = write(&tmp) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    let had_old = dir.exists();
+    let _ = std::fs::remove_dir_all(&bak);
+    if had_old {
+        std::fs::rename(dir, &bak).context("moving the previous save aside")?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, dir) {
+        if had_old {
+            let _ = std::fs::rename(&bak, dir);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e).context("putting the new save in place");
+    }
+    if had_old {
+        // Entries the project doesn't own (the user's own files, if the folder held any) are
+        // moved over from the old folder. The backup is only removed once all of them made it.
+        let mut kept_all = true;
+        for entry in std::fs::read_dir(&bak)?.flatten() {
+            let file = entry.file_name();
+            let name = file.to_string_lossy();
+            if is_project_entry(&name) || dir.join(&file).exists() {
+                continue;
+            }
+            if let Err(e) = std::fs::rename(entry.path(), dir.join(&file)) {
+                log::warn!("could not carry {name} over to the new save: {e}");
+                kept_all = false;
+            }
+        }
+        if kept_all {
+            let _ = std::fs::remove_dir_all(&bak);
+        } else {
+            log::warn!("the previous save stays in {}", bak.display());
+        }
+    }
+    Ok(())
+}
+
+/// Files and folders a project save writes (or wrote in an older save). Anything else in a
+/// project folder belongs to the user and survives a save.
+fn is_project_entry(name: &str) -> bool {
+    matches!(name, "project.json" | "images" | "hp_bake.json" | "id_map.json" | "bake.json" | "recovery.json")
+        || name.starts_with("layer_")
+        || name.starts_with("bake_")
+        || name.starts_with("mesh.")
+}
+
+/// Like `save_project`, also storing the export settings in `project.json`. The folder is
+/// replaced atomically (see `write_atomically`).
 pub fn save_project_with_export(
     dir: &Path,
     engine: &Engine,
@@ -127,6 +193,7 @@ pub fn save_project_with_export(
 }
 
 /// Like `save_project_with_export`, also storing camera bookmarks and reference image paths.
+/// The folder is replaced atomically (see `write_atomically`).
 pub fn save_project_full(
     dir: &Path,
     engine: &Engine,
@@ -136,17 +203,34 @@ pub fn save_project_full(
     cameras: &[CameraBookmark],
     references: &[PathBuf],
 ) -> Result<()> {
+    write_atomically(dir, |tmp| write_project_files(tmp, dir, engine, doc, mesh, export, cameras, references))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_project_files(
+    dir: &Path,
+    target: &Path,
+    engine: &Engine,
+    doc: &Document,
+    mesh: &MeshSource,
+    export: Option<&ExportSettings>,
+    cameras: &[CameraBookmark],
+    references: &[PathBuf],
+) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    // Keep single-file meshes inside the project so it can be moved around.
+    // Keep single-file meshes inside the project so it can be moved around. A mesh that lives
+    // in the project being replaced is copied too, since that folder is moved aside.
     let mesh = match mesh {
         MeshSource::File(p) => {
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            if (ext == "obj" || ext == "glb" || ext == "fbx") && p.parent() != Some(dir) {
+            if p.parent() == Some(target) {
+                let name = p.file_name().context("mesh file name")?;
+                std::fs::copy(p, dir.join(name)).with_context(|| format!("copying mesh {}", p.display()))?;
+                MeshSource::File(PathBuf::from(name))
+            } else if ext == "obj" || ext == "glb" || ext == "fbx" {
                 let dst = dir.join(format!("mesh.{ext}"));
                 std::fs::copy(p, &dst).with_context(|| format!("copying mesh {}", p.display()))?;
                 MeshSource::File(PathBuf::from(format!("mesh.{ext}")))
-            } else if p.parent() == Some(dir) {
-                MeshSource::File(PathBuf::from(p.file_name().unwrap()))
             } else {
                 MeshSource::File(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
             }
@@ -155,9 +239,18 @@ pub fn save_project_full(
     };
     let n = engine.res;
     // The readback goes through the engine, one layer at a time. The PNG encoding of a few
-    // layers at once runs in parallel, so only that many readbacks are in memory.
+    // layers at once runs in parallel, so only that many readbacks are in memory. A layer the
+    // engine doesn't hold is saved blank, so every layer in project.json has its PNGs (the
+    // folder is replaced whole, so there is no older file to fall back on).
+    let blank = || LayerPixels {
+        size: n,
+        a: vec![0; (n * n * 4) as usize],
+        b: vec![0; (n * n * 4) as usize],
+        h: vec![0; (n * n * 4) as usize],
+        mask: vec![0; (n * n) as usize],
+    };
     for group in doc.layers.chunks(layer_threads()) {
-        let batch: Vec<(&Layer, LayerPixels)> = group.iter().filter_map(|l| engine.read_layer(l.id).map(|px| (l, px))).collect();
+        let batch: Vec<(&Layer, LayerPixels)> = group.iter().map(|l| (l, engine.read_layer(l.id).unwrap_or_else(blank))).collect();
         std::thread::scope(|s| {
             let handles: Vec<_> = batch.into_iter().map(|(layer, px)| s.spawn(move || write_layer_pngs(dir, n, layer, px))).collect();
             handles.into_iter().map(|h| h.join().expect("png encoder panicked")).collect::<Result<Vec<()>>>()
@@ -223,12 +316,12 @@ fn write_layer_pngs(dir: &Path, n: u32, layer: &Layer, px: LayerPixels) -> Resul
 /// Reads one layer's PNGs back (the inverse of `write_layer_pngs`).
 fn read_layer_pngs(dir: &Path, n: u32, layer: &Layer) -> Result<(LayerId, LayerPixels)> {
     let base = dir.join(format!("layer_{}", layer.id));
-    let mask = image::open(base.with_extension("mask.png"))?.to_luma8();
+    let mask = open_sized(&base.with_extension("mask.png"), n, layer.id)?.to_luma8();
     let mut px = LayerPixels { size: n, a: Vec::new(), b: Vec::new(), h: Vec::new(), mask: mask.into_raw() };
     if !layer.is_mask_only() {
-        px.a = image::open(base.with_extension("a.png"))?.to_rgba8().into_raw();
-        px.b = image::open(base.with_extension("b.png"))?.to_rgba8().into_raw();
-        let h = image::open(base.with_extension("h.png"))?.to_luma_alpha16().into_raw();
+        px.a = open_sized(&base.with_extension("a.png"), n, layer.id)?.to_rgba8().into_raw();
+        px.b = open_sized(&base.with_extension("b.png"), n, layer.id)?.to_rgba8().into_raw();
+        let h = open_sized(&base.with_extension("h.png"), n, layer.id)?.to_luma_alpha16().into_raw();
         let hf: Vec<f16> = h.iter().map(|v| f16::from_f32(*v as f32 / 65535.0)).collect();
         px.h = bytemuck::cast_slice(&hf).to_vec();
     }
@@ -250,7 +343,9 @@ pub fn load_project(dir: &Path) -> Result<LoadedProject> {
             v.version
         );
     }
-    let pf: ProjectFile = serde_json::from_str(&text).context("reading project.json")?;
+    let mut pf: ProjectFile = serde_json::from_str(&text).context("reading project.json")?;
+    crate::robust::check_resolution(pf.resolution).context("project.json")?;
+    sanitize_layers(&mut pf.layers)?;
     let mesh_source = match pf.mesh {
         MeshSource::File(p) if p.is_relative() => MeshSource::File(dir.join(p)),
         m => m,
@@ -286,6 +381,57 @@ pub fn load_project(dir: &Path) -> Result<LoadedProject> {
     Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels, images, export: pf.export, cameras: pf.cameras, references: pf.references, bakes: crate::engine::bake::load_bakes(dir), id: crate::engine::idmask::load_id_map(dir), hp_bake: crate::hpbake::load_baked(dir)? })
 }
 
+/// Opens one layer PNG and checks that it is `n`×`n`.
+fn open_sized(path: &Path, n: u32, layer: LayerId) -> Result<image::DynamicImage> {
+    let img = image::open(path).with_context(|| format!("layer {layer}: reading {}", path.display()))?;
+    if img.width() != n || img.height() != n {
+        bail!("layer {layer}: {} is {}×{}, the project is {n}×{n}", path.display(), img.width(), img.height());
+    }
+    Ok(img)
+}
+
+/// Rejects duplicate layer ids. Folder membership that can't be honoured (missing or
+/// non-folder parent, self-parent, a parent cycle) is dropped with a warning, so the
+/// document never holds a cycle.
+fn sanitize_layers(layers: &mut [Layer]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for l in layers.iter() {
+        if !seen.insert(l.id) {
+            bail!("project.json lists layer id {} twice", l.id);
+        }
+    }
+    // Folders nest, but a parent must be another existing folder, and parent chains must
+    // not loop: the first layer found on a cycle loses its parent.
+    let folders: std::collections::HashSet<LayerId> =
+        layers.iter().filter(|l| l.kind == crate::document::LayerKind::Folder).map(|l| l.id).collect();
+    for l in layers.iter_mut() {
+        let Some(p) = l.parent else { continue };
+        if p == l.id || !folders.contains(&p) {
+            log::warn!("layer {}: dropping invalid folder membership", l.id);
+            l.parent = None;
+        }
+    }
+    for i in 0..layers.len() {
+        let parent_of = |id: LayerId, ls: &[Layer]| ls.iter().find(|l| l.id == id).and_then(|l| l.parent);
+        let start = layers[i].id;
+        let mut cur = layers[i].parent;
+        let mut steps = 0;
+        while let Some(p) = cur {
+            if p == start {
+                log::warn!("layer {start}: folder membership forms a cycle; un-nesting it");
+                layers[i].parent = None;
+                break;
+            }
+            steps += 1;
+            if steps > layers.len() {
+                break;
+            }
+            cur = parent_of(p, layers);
+        }
+    }
+    Ok(())
+}
+
 /// Which channel an imported image fills.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportChannel {
@@ -312,7 +458,9 @@ impl ImportChannel {
 /// is fully opaque, every other channel is left empty (transparent). Grayscale maps use
 /// luminance; base color keeps the image's alpha.
 pub fn import_map(path: &Path, channel: ImportChannel, res: u32) -> Result<LayerPixels> {
-    let img = image::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    crate::robust::check_image_bytes(&bytes).with_context(|| format!("importing {}", path.display()))?;
+    let img = image::load_from_memory(&bytes).with_context(|| format!("decoding {}", path.display()))?;
     let img = if img.width() != res || img.height() != res {
         img.resize_exact(res, res, image::imageops::FilterType::Lanczos3)
     } else {

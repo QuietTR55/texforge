@@ -110,6 +110,7 @@ impl Engine {
     /// Registers an image under a given id (used when opening a project). Replaces any image
     /// already registered under that id.
     pub fn register_image(&mut self, id: ImageId, name: &str, bytes: Vec<u8>) -> Result<()> {
+        crate::robust::check_image_bytes(&bytes).with_context(|| format!("image '{name}'"))?;
         let mut rgba = decode_image(&bytes).with_context(|| format!("decoding image '{name}'"))?;
         let (mut w, mut h) = rgba.dimensions();
         if w == 0 || h == 0 {

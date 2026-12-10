@@ -65,6 +65,7 @@ impl TexForgeApp {
     /// Applies a smart material as one undo step.
     fn apply_smart_material(&mut self, sm: &SmartMaterial) {
         self.commit_layer_edit();
+        self.autosave_before_risky();
         match sm.apply(&mut self.engine, &mut self.doc) {
             Ok(ids) => self.status = format!("Applied '{}' ({} layers)", sm.name, ids.len()),
             Err(e) => self.status = format!("Could not apply '{}': {e:#}", sm.name),
