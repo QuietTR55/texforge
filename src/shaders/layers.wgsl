@@ -426,3 +426,63 @@ fn fs_thumb_mask(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let v = sum / f32(TAPS * TAPS);
     return vec4<f32>(v, v, v, 1.0);
 }
+
+// ---- Layer operations (engine/layerops.rs) ----------------------------------------------
+// Mask baking: the layer's mask times its generator (mask stack included), into an R8 target.
+@fragment
+fn fs_mask_bake(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(frag.xy);
+    return vec4<f32>(textureLoad(layer_mask, p, 0).r * generator(p), 0.0, 0.0, 1.0);
+}
+
+// Mask from the layer's coverage: the alpha of its color (a constant fill's color alpha).
+@fragment
+fn fs_mask_alpha(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(frag.xy);
+    var a = textureLoad(layer_a, p, 0).a;
+    if (lu.params.x > 0.5 && lu.fill_vals.w < 0.5) {
+        a = lu.fill_color.a;
+    }
+    return vec4<f32>(a, 0.0, 0.0, 1.0);
+}
+
+struct RasterOut {
+    @location(0) a: vec4<f32>,
+    @location(1) b: vec4<f32>,
+    @location(2) h: vec4<f32>,
+};
+
+// Rasterizes a fill into paint-layer pixels: the same values fs_composite reads from a fill,
+// with the mask and generator folded into the alpha channels (the paint layer keeps its mask
+// at 1). Opacity, blend mode and height_add stay on the layer.
+@fragment
+fn fs_rasterize(@builtin(position) frag: vec4<f32>) -> RasterOut {
+    let p = vec2<i32>(frag.xy);
+    let m = textureLoad(layer_mask, p, 0).r * generator(p);
+    var col = lu.fill_color.rgb;
+    var col_a = lu.fill_color.a;
+    var rough = lu.fill_vals.x;
+    var metal = lu.fill_vals.y;
+    var rough_a = lu.fill_en.x;
+    var metal_a = lu.fill_en.y;
+    var height = lu.fill_vals.z;
+    var height_a = lu.fill_en.z;
+    if (lu.fill_vals.w > 0.5) {
+        let A = textureLoad(layer_a, p, 0);
+        let B = textureLoad(layer_b, p, 0);
+        let H = textureLoad(layer_h, p, 0);
+        col = A.rgb;
+        col_a = A.a;
+        rough = B.x;
+        metal = B.y;
+        rough_a = B.z;
+        metal_a = B.w;
+        height = H.x;
+        height_a = H.y;
+    }
+    var o: RasterOut;
+    o.a = vec4<f32>(col, col_a * m);
+    o.b = vec4<f32>(rough, metal, rough_a * m, metal_a * m);
+    o.h = vec4<f32>(height, height_a * m, 0.0, 0.0);
+    return o;
+}

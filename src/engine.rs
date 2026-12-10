@@ -16,6 +16,7 @@ mod smudge;
 mod io;
 pub use io::Padding;
 pub mod bake;
+pub mod layerops;
 pub mod hpbake;
 
 pub const FMT_A: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm; // color rgb + alpha
@@ -209,6 +210,7 @@ impl LayerGpu {
 }
 
 /// Raw pixels of one layer, used for saving/loading projects.
+#[derive(Clone)]
 pub struct LayerPixels {
     pub size: u32,
     /// Rgba8 (color + alpha); empty for fill layers
@@ -233,6 +235,7 @@ impl UndoEntry {
         match self {
             UndoEntry::Pixels(s) => s.textures.iter().map(Tex::bytes).sum(),
             UndoEntry::Layers { stash, .. } => stash.values().map(LayerGpu::bytes).sum(),
+            UndoEntry::Group(steps) => steps.iter().map(UndoEntry::bytes).sum(),
         }
     }
 }
@@ -245,6 +248,8 @@ enum UndoEntry {
     /// The layer stack and selection from the other side of a structural or property change.
     /// GPU layers that exist on only one side wait in `stash` while the other side is live.
     Layers { layers: Vec<Layer>, selected: Option<LayerId>, stash: HashMap<LayerId, LayerGpu> },
+    /// Several steps that undo and redo together, applied in order.
+    Group(Vec<UndoEntry>),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -453,6 +458,8 @@ pub struct Engine {
     fx: ViewportFx,
     /// Smudge and blur brushes: pipelines, scratch textures (`engine/smudge.rs`).
     smudge: smudge::SmudgeState,
+    /// Layer-operation pipelines: mask bake, mask from alpha, rasterize (`engine/layerops.rs`).
+    ops: layerops::OpsState,
 }
 
 // --------------------------------------------------------------------------------------------
@@ -924,6 +931,7 @@ impl Engine {
             fill: Default::default(),
             ext: Default::default(),
             smudge: Default::default(),
+            ops: Default::default(),
             uv,
             materials: Default::default(),
             brushmat: Default::default(),
@@ -1434,6 +1442,13 @@ impl Engine {
                 std::mem::swap(&mut doc.selected, selected);
                 self.sync_layers(&doc.layers, stash);
             }
+            UndoEntry::Group(steps) => {
+                for step in steps.iter_mut() {
+                    if !self.swap_entry(step, doc) {
+                        return false;
+                    }
+                }
+            }
         }
         true
     }
@@ -1701,6 +1716,27 @@ impl Engine {
 
     /// Changes texture resolution, resampling every layer and every layer snapshot in the
     /// undo history, so the history survives the change.
+    /// Resamples the GPU data of one undo step to `res` (see `set_resolution`).
+    fn resample_entry(&self, entry: &mut UndoEntry, res: u32) {
+        match entry {
+            UndoEntry::Pixels(snap) => {
+                for t in snap.textures.iter_mut() {
+                    *t = self.resampled(t, res);
+                }
+            }
+            UndoEntry::Layers { stash, .. } => {
+                for l in stash.values_mut() {
+                    self.resample_layer(l, res);
+                }
+            }
+            UndoEntry::Group(steps) => {
+                for step in steps.iter_mut() {
+                    self.resample_entry(step, res);
+                }
+            }
+        }
+    }
+
     pub fn set_resolution(&mut self, res: u32) {
         if res == self.res {
             return;
@@ -1714,18 +1750,7 @@ impl Engine {
         self.layers = layers;
         let mut stacks = [std::mem::take(&mut self.undo_stack), std::mem::take(&mut self.redo_stack)];
         for entry in stacks.iter_mut().flatten() {
-            match entry {
-                UndoEntry::Pixels(snap) => {
-                    for t in snap.textures.iter_mut() {
-                        *t = self.resampled(t, res);
-                    }
-                }
-                UndoEntry::Layers { stash, .. } => {
-                    for l in stash.values_mut() {
-                        self.resample_layer(l, res);
-                    }
-                }
-            }
+            self.resample_entry(entry, res);
         }
         [self.undo_stack, self.redo_stack] = stacks;
         self.res = res;

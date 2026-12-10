@@ -47,6 +47,8 @@ pub enum Action {
     LayoutSplit,
     PanHold,
     Help,
+    CopyLayer,
+    PasteLayer,
 }
 
 const CMD: u8 = 1;
@@ -55,7 +57,7 @@ const ALT: u8 = 4;
 
 impl Action {
     /// All actions, in the order the editor lists them.
-    pub const ALL: [Action; 35] = [
+    pub const ALL: [Action; 37] = [
         Action::ToolPaint,
         Action::ToolErase,
         Action::ToolClone,
@@ -91,6 +93,8 @@ impl Action {
         Action::LayoutSplit,
         Action::PanHold,
         Action::Help,
+        Action::CopyLayer,
+        Action::PasteLayer,
     ];
 
     /// The (id, description, default key name, default modifiers) of the action. The id is
@@ -132,6 +136,8 @@ impl Action {
             Action::LayoutSplit => ("layout_split", "3D and 2D side by side", "F4", 0),
             Action::PanHold => ("pan_hold", "2D view: hold and drag to pan", "Space", 0),
             Action::Help => ("help", "Controls window", "F1", 0),
+            Action::CopyLayer => ("copy_layer", "Copy the selected layer (and its folder contents)", "C", CMD),
+            Action::PasteLayer => ("paste_layer", "Paste copied layers above the selected layer", "V", CMD),
         }
     }
 
