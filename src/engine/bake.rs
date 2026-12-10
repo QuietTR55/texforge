@@ -23,7 +23,7 @@ use super::{
     begin_pass, bgl, bind_group, color_attachment, create_tex, shader, target, vertex_layout, Bind, Engine, Res, Tex,
     FMT_DEPTH, LAYER_USAGE,
 };
-use crate::document::{ColorSelectParams, GeneratorParams, Layer, MaskGenerator, WorldGenParams, COLOR_SELECT_MAX};
+use crate::document::{GeneratorParams, Layer, MaskGenerator, MaskOp, WorldGenParams, COLOR_SELECT_MAX, MASK_STACK_MAX};
 use crate::wgpu;
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -129,24 +129,73 @@ struct GenUniform {
     colors: [[f32; 4]; COLOR_SELECT_MAX],
     /// x: number of colors, y: tolerance, z: softness, w unused
     select: [f32; 4],
+    /// The extra effects of the mask stack (`MaskEffect`), one `ENT_ROWS` block each:
+    /// 0: mode, level, contrast, invert · 1: noise scale, noise amount, op, opacity ·
+    /// 2: axis xyz, range · 3: light xyz, wrap · 4: offset, edge width, AO influence,
+    /// enabled · 5: anchor valid, anchor source.
+    ents: [[[f32; 4]; ENT_ROWS]; MASK_STACK_MAX],
+    /// The primary generator's anchor: x = valid, y = source (same layout as `ents[..][5]`).
+    anchor: [f32; 4],
+}
+
+const ENT_ROWS: usize = 6;
+
+/// The world-space rows (axis, light, gradient/edge/AO params) of `w`, normalized the way the
+/// shader expects them.
+fn world_rows(w: &WorldGenParams) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let norm = |v: [f32; 3], fallback: Vec3| Vec3::from(v).try_normalize().unwrap_or(fallback);
+    let a = norm(w.axis, Vec3::Y);
+    let l = norm(w.light_dir, Vec3::Y);
+    (
+        [a.x, a.y, a.z, w.axis_range.max(0.01)],
+        [l.x, l.y, l.z, w.light_wrap.clamp(0.0, 1.0)],
+        [w.axis_offset, w.edge_width.max(1e-4), w.ao_influence.clamp(0.0, 1.0), 0.0],
+    )
+}
+
+/// Rows of one stack entry (see `GenUniform::ents`). `anchor_ok` is whether this entry may
+/// read the layer's anchor.
+fn entry_rows(g: &GeneratorParams, w: &WorldGenParams, op: MaskOp, opacity: f32, enabled: bool, anchor_ok: bool) -> [[f32; 4]; ENT_ROWS] {
+    let (axis, light, params) = world_rows(w);
+    [
+        [g.mode.index() as f32, g.level, g.contrast, g.invert as u32 as f32],
+        [g.noise_scale, g.noise_amount, op.index() as f32, opacity.clamp(0.0, 1.0)],
+        axis,
+        light,
+        [params[0], params[1], params[2], enabled as u32 as f32],
+        [anchor_ok as u32 as f32, w.anchor_source.index() as f32, 0.0, 0.0],
+    ]
 }
 
 impl GenUniform {
-    fn new(w: &WorldGenParams, cs: &ColorSelectParams) -> Self {
-        let norm = |v: [f32; 3], fallback: Vec3| Vec3::from(v).try_normalize().unwrap_or(fallback);
-        let a = norm(w.axis, Vec3::Y);
-        let l = norm(w.light_dir, Vec3::Y);
+    /// `anchor_ok`: the layer's anchor layer exists and has textures to read.
+    fn new(layer: &Layer, anchor_ok: bool) -> Self {
+        let cs = &layer.color_select;
+        let (axis, light, params) = world_rows(&layer.world);
         let mut colors = [[0.0; 4]; COLOR_SELECT_MAX];
         let count = cs.colors.len().min(COLOR_SELECT_MAX);
         for (dst, c) in colors.iter_mut().zip(&cs.colors) {
             *dst = [c[0], c[1], c[2], 0.0];
         }
+        // Only the layer's one anchor layer is bound, so entries that name another one are
+        // invalid.
+        let target = layer.anchor_target();
+        let ok = |g: &GeneratorParams, w: &WorldGenParams| {
+            anchor_ok && target.is_some() && g.mode == MaskGenerator::Anchor && w.anchor_layer == target
+        };
+        let mut ents = [[[0.0; 4]; ENT_ROWS]; MASK_STACK_MAX];
+        for (dst, e) in ents.iter_mut().zip(&layer.mask_stack) {
+            *dst = entry_rows(&e.generator, &e.world, e.op, e.opacity, e.enabled, ok(&e.generator, &e.world));
+        }
+        let primary_ok = ok(&layer.generator, &layer.world);
         GenUniform {
-            axis: [a.x, a.y, a.z, w.axis_range.max(0.01)],
-            light: [l.x, l.y, l.z, w.light_wrap.clamp(0.0, 1.0)],
-            params: [w.axis_offset, w.edge_width.max(1e-4), w.ao_influence.clamp(0.0, 1.0), 0.0],
+            axis,
+            light,
+            params,
             colors,
             select: [count as f32, cs.tolerance.max(0.0), cs.soft.max(0.0), 0.0],
+            ents,
+            anchor: [primary_ok as u32 as f32, layer.world.anchor_source.index() as f32, 0.0, 0.0],
         }
     }
 }
@@ -204,7 +253,7 @@ fn flags_buf(device: &wgpu::Device, f: [f32; 4]) -> wgpu::Buffer {
 
 impl Bakes {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, res: u32) -> Bakes {
-        let comp_layout = bgl(device, "bake_maps_comp", &[Bind::TexFilter, Bind::Uniform, Bind::TexLoad]);
+        let comp_layout = bgl(device, "bake_maps_comp", &[Bind::TexFilter, Bind::Uniform, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad]);
         let vp_layout = bgl(device, "bake_maps_vp", &[Bind::TexFilter, Bind::TexLoad, Bind::TexFilter]);
         let maps = Self::create_maps(device, queue, res);
         Bakes { maps, ao_valid: false, th_valid: false, settings: BakeSettings::default(), job: None, pipes: None, comp_layout, vp_layout }
@@ -235,19 +284,28 @@ impl Bakes {
         bind_group(device, &self.vp_layout, &[Res::View(&self.maps.view), Res::View(id_view), Res::View(hp_normal)])
     }
 
-    /// `@group(1)` for one layer's composite pass: the baked maps, the layer's world-space
-    /// and color selection parameters, and the color ID map.
-    pub(super) fn composite_group(&self, device: &wgpu::Device, layer: &Layer, id_view: &wgpu::TextureView) -> wgpu::BindGroup {
-        let u = GenUniform::new(&layer.world, &layer.color_select);
+    /// `@group(1)` for one layer's composite pass: the baked maps, the layer's generator
+    /// parameters (primary and mask stack), the color ID map, and the anchor layer's color
+    /// (`anchor` = [A, H] views) or `dummy` = [A, H] placeholders when there is no anchor.
+    pub(super) fn composite_group(
+        &self,
+        device: &wgpu::Device,
+        layer: &Layer,
+        id_view: &wgpu::TextureView,
+        anchor: Option<[&wgpu::TextureView; 2]>,
+        dummy: [&wgpu::TextureView; 2],
+    ) -> wgpu::BindGroup {
+        let u = GenUniform::new(layer, anchor.is_some());
         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("bake_gen"),
             contents: bytemuck::bytes_of(&u),
             usage: wgpu::BufferUsages::UNIFORM,
         });
+        let [anchor_a, anchor_h] = anchor.unwrap_or(dummy);
         bind_group(
             device,
             &self.comp_layout,
-            &[Res::View(&self.maps.view), Res::Buf(&buf), Res::View(id_view)],
+            &[Res::View(&self.maps.view), Res::Buf(&buf), Res::View(id_view), Res::View(anchor_a), Res::View(anchor_h)],
         )
     }
 

@@ -1505,6 +1505,17 @@ impl Engine {
         self.composite_dirty = false;
     }
 
+    /// `@group(1)` of a layer's composite-style passes: its generator parameters and the
+    /// anchor layer's color and height, or placeholders when the layer has no anchor.
+    pub(super) fn gen_group(&self, layer: &Layer) -> wgpu::BindGroup {
+        let anchor = layer.anchor_target().and_then(|id| {
+            let gpu = self.layers.get(&id)?;
+            let [a, _, h] = self.content_views(id, gpu);
+            Some([a, h])
+        });
+        self.bakes.composite_group(&self.device, layer, &self.ids.tex.view, anchor, [&self.dummy[0].view, &self.dummy[2].view])
+    }
+
     /// One layer's compositing pass: blends it onto `src` (the material accumulated so far)
     /// and writes the result to `dst`.
     fn composite_layer(&self, enc: &mut wgpu::CommandEncoder, layer: &Layer, gpu: &LayerGpu, src: [&wgpu::TextureView; 2], dst: [&wgpu::TextureView; 2]) {
@@ -1523,7 +1534,7 @@ impl Engine {
             Res::View(&self.bake0.view),
             Res::View(&self.bake1.view),
         ]);
-        let bake_bg = self.bakes.composite_group(&self.device, layer, &self.ids.tex.view);
+        let bake_bg = self.gen_group(layer);
         let mut pass = begin_pass(enc, "composite", &[color_attachment(dst[0], None), color_attachment(dst[1], None)], None);
         pass.set_pipeline(&self.pipes.composite);
         pass.set_bind_group(0, &bg, &[]);
