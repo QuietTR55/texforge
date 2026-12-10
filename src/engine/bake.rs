@@ -238,8 +238,8 @@ pub struct Bakes {
     /// Layout of `@group(1)` in the composite pass: the maps, the generator uniform and the
     /// color ID map (binding 2, `engine/idmask.rs`).
     pub(super) comp_layout: wgpu::BindGroupLayout,
-    /// Layout of `@group(2)` in the viewport pass: the maps, the color ID map (binding 1) and
-    /// the high-poly baked normal (binding 2).
+    /// Layout of `@group(2)` in the viewport pass: the maps, the color ID map (binding 1), the
+    /// high-poly baked normal (binding 2) and the texel density map (binding 3).
     vp_layout: wgpu::BindGroupLayout,
 }
 
@@ -254,7 +254,7 @@ fn flags_buf(device: &wgpu::Device, f: [f32; 4]) -> wgpu::Buffer {
 impl Bakes {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, res: u32) -> Bakes {
         let comp_layout = bgl(device, "bake_maps_comp", &[Bind::TexFilter, Bind::Uniform, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad]);
-        let vp_layout = bgl(device, "bake_maps_vp", &[Bind::TexFilter, Bind::TexLoad, Bind::TexFilter]);
+        let vp_layout = bgl(device, "bake_maps_vp", &[Bind::TexFilter, Bind::TexLoad, Bind::TexFilter, Bind::TexLoad]);
         let maps = Self::create_maps(device, queue, res);
         Bakes { maps, ao_valid: false, th_valid: false, settings: BakeSettings::default(), job: None, pipes: None, comp_layout, vp_layout }
     }
@@ -279,9 +279,16 @@ impl Bakes {
         &self.vp_layout
     }
 
-    /// `@group(2)` for the viewport pass: the baked maps and the color ID map.
-    pub(super) fn viewport_group(&self, device: &wgpu::Device, id_view: &wgpu::TextureView, hp_normal: &wgpu::TextureView) -> wgpu::BindGroup {
-        bind_group(device, &self.vp_layout, &[Res::View(&self.maps.view), Res::View(id_view), Res::View(hp_normal)])
+    /// `@group(2)` for the viewport pass: the baked maps, the color ID map, the high-poly
+    /// normal and the texel density map.
+    pub(super) fn viewport_group(
+        &self,
+        device: &wgpu::Device,
+        id_view: &wgpu::TextureView,
+        hp_normal: &wgpu::TextureView,
+        density_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        bind_group(device, &self.vp_layout, &[Res::View(&self.maps.view), Res::View(id_view), Res::View(hp_normal), Res::View(density_view)])
     }
 
     /// `@group(1)` for one layer's composite pass: the baked maps, the layer's generator

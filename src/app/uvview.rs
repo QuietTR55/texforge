@@ -29,7 +29,7 @@ impl ViewLayout {
 pub struct UvPanel {
     layout: ViewLayout,
     /// Pan and zoom, in pixels of the panel (the same units the engine paints in).
-    view: UvView,
+    pub(super) view: UvView,
     /// False until the view has been fitted to a real panel size (or after "Fit").
     fitted: bool,
     opts: UvViewOptions,
@@ -336,6 +336,7 @@ impl TexForgeApp {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
             }
         }
+        self.uv_island_overlay_2d(&painter, rect, ppp, hover_pos);
         let layer_name = self.doc.selected_layer().map(|l| l.name.clone()).unwrap_or_else(|| "no layer".into());
         let on_mask = self.target == PaintTarget::Mask || self.doc.selected_layer().is_some_and(Layer::is_mask_only);
         let mut info = format!("{layer_name}{} · {:.0}%", if on_mask { " · mask" } else { "" }, self.uv.view.texel_px(res) * 100.0);
