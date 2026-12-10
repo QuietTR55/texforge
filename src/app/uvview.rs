@@ -1,0 +1,292 @@
+//! The 2D texture view panel: the composited texture as a flat image with pan/zoom, a UV
+//! wireframe, and painting directly in UV space. See `engine/uvview.rs` for the GPU side.
+
+use super::*;
+use texforge::engine::{UvMode, UvView, UvViewOptions};
+
+/// Which of the two views the central area shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ViewLayout {
+    #[default]
+    ThreeD,
+    TwoD,
+    /// 3D on the left, 2D on the right.
+    Split,
+}
+
+impl ViewLayout {
+    fn label(self) -> &'static str {
+        match self {
+            ViewLayout::ThreeD => "3D",
+            ViewLayout::TwoD => "2D",
+            ViewLayout::Split => "3D | 2D",
+        }
+    }
+}
+
+/// UI state of the 2D view.
+pub struct UvPanel {
+    layout: ViewLayout,
+    /// Pan and zoom, in pixels of the panel (the same units the engine paints in).
+    view: UvView,
+    /// False until the view has been fitted to a real panel size (or after "Fit").
+    fitted: bool,
+    opts: UvViewOptions,
+    tex: Option<egui::TextureId>,
+    generation: u64,
+    /// A 2D stroke is in progress.
+    stroking: bool,
+    /// Where the last 2D stroke ended, in UV, for Shift+click lines.
+    last_end: Option<[f32; 2]>,
+    /// `engine.revision` after the last frame, to redraw the 2D view when a 3D stroke ends.
+    seen_revision: u64,
+}
+
+impl Default for UvPanel {
+    fn default() -> Self {
+        UvPanel {
+            layout: ViewLayout::default(),
+            view: UvView::fit(512, 512),
+            fitted: false,
+            opts: UvViewOptions::default(),
+            tex: None,
+            generation: 0,
+            stroking: false,
+            last_end: None,
+            seen_revision: 0,
+        }
+    }
+}
+
+impl TexForgeApp {
+    /// The central area: the 3D view, the 2D view, or both side by side.
+    pub(super) fn view_panels(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.layout_shortcuts(&ctx);
+        if self.uv.layout == ViewLayout::Split {
+            let half = ui.available_width() * 0.5;
+            egui::Panel::right("uv2d").resizable(true).default_size(half).frame(egui::Frame::NONE).show(ui, |ui| self.uv_viewport(ui));
+        }
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| match self.uv.layout {
+            ViewLayout::TwoD => self.uv_viewport(ui),
+            _ => self.viewport(ui),
+        });
+        // A 3D stroke that ended this frame is applied after the 2D panel was drawn.
+        if self.engine.revision != self.uv.seen_revision {
+            self.uv.seen_revision = self.engine.revision;
+            ctx.request_repaint();
+        }
+    }
+
+    /// The 3D / 2D / split switcher for the menu bar.
+    pub(super) fn layout_switcher(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.label("Layout:");
+        for l in [ViewLayout::ThreeD, ViewLayout::TwoD, ViewLayout::Split] {
+            ui.selectable_value(&mut self.uv.layout, l, l.label());
+        }
+    }
+
+    /// F2 / F3 / F4 pick 3D / 2D / split (F1 is the help window).
+    fn layout_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() || self.confirm.is_some() || self.recovery_offer.is_some() {
+            return;
+        }
+        ctx.input(|i| {
+            for (key, l) in [(Key::F2, ViewLayout::ThreeD), (Key::F3, ViewLayout::TwoD), (Key::F4, ViewLayout::Split)] {
+                if i.key_pressed(key) {
+                    self.uv.layout = l;
+                }
+            }
+        });
+    }
+
+    /// Eyedropper for the 2D view: like `pick_material`, but the point is a pixel of the view.
+    fn pick_uv(&mut self, px: Pos2) {
+        self.picking = false;
+        let uv = self.uv.view.px_to_uv([px.x, px.y]);
+        if !(0.0..1.0).contains(&uv[0]) || !(0.0..1.0).contains(&uv[1]) {
+            self.status = "Nothing to pick there".into();
+            return;
+        }
+        if self.engine.composite_dirty {
+            self.engine.composite(&self.doc);
+        }
+        let (color, rough, metal, height) = self.engine.sample_material(uv);
+        let m = &mut self.brush.material;
+        m.color = color.map(|c| c.clamp(0.0, 1.0));
+        m.roughness = rough.clamp(0.0, 1.0);
+        m.metallic = metal.clamp(0.0, 1.0);
+        m.height = height.clamp(0.0, 1.0);
+        self.status = format!(
+            "Picked color #{:02X}{:02X}{:02X}, roughness {rough:.2}, metallic {metal:.2}",
+            (m.color[0] * 255.0).round() as u8,
+            (m.color[1] * 255.0).round() as u8,
+            (m.color[2] * 255.0).round() as u8,
+        );
+    }
+
+    fn uv_viewport(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            ui.label("2D view");
+            egui::ComboBox::from_id_salt("uvmode").selected_text(self.uv.opts.mode.label()).show_ui(ui, |ui| {
+                for m in UvMode::ALL {
+                    ui.selectable_value(&mut self.uv.opts.mode, m, m.label());
+                }
+            });
+            ui.checkbox(&mut self.uv.opts.wireframe, "UV edges");
+            ui.checkbox(&mut self.uv.opts.checker, "Checker");
+            if ui.button("Fit").on_hover_text("Show the whole texture (Home)").clicked() {
+                self.uv.fitted = false;
+            }
+            ui.weak("brush size in texels · no symmetry");
+        });
+        let rect = ui.available_rect_before_wrap();
+        let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+        let ppp = ctx.pixels_per_point();
+        let (px_w, px_h) = (((rect.width() * ppp).round() as u32).max(8), ((rect.height() * ppp).round() as u32).max(8));
+        let res = self.engine.res;
+        if !self.uv.stroking {
+            if !self.uv.fitted || (resp.hovered() && ctx.input(|i| i.key_pressed(Key::Home))) {
+                self.uv.view = UvView::fit(px_w, px_h);
+                self.uv.fitted = true;
+            }
+            self.uv.view.width = px_w;
+            self.uv.view.height = px_h;
+        }
+
+        let (alt, scroll, pointer, space, shift) =
+            ctx.input(|i| (i.modifiers.alt, i.smooth_scroll_delta.y, i.pointer.clone(), i.key_down(Key::Space), i.modifiers.shift));
+        let to_px = |p: Pos2| Pos2::new((p.x - rect.min.x) * ppp, (p.y - rect.min.y) * ppp);
+        let hover_pos = pointer.hover_pos().filter(|p| rect.contains(*p));
+
+        // Pan (middle drag, or Space + drag) and zoom around the cursor. Not mid-stroke: the
+        // engine paints through the view the stroke started with.
+        if !self.uv.stroking {
+            let pan = resp.dragged_by(egui::PointerButton::Middle) || (space && resp.dragged_by(egui::PointerButton::Primary));
+            if pan {
+                let d = pointer.delta();
+                self.uv.view.pan(d.x * ppp, d.y * ppp);
+            }
+            if let (true, Some(p)) = (scroll != 0.0 && resp.hovered(), hover_pos) {
+                let c = to_px(p);
+                self.uv.view.zoom_at([c.x, c.y], (scroll * 0.002).exp(), res);
+            }
+        }
+
+        // Painting
+        let press_pos = hover_pos.filter(|_| !self.uv.stroking && !self.painting && !space && !alt && pointer.primary_pressed() && resp.hovered());
+        if let (true, Some(p)) = (self.picking, press_pos) {
+            self.pick_uv(to_px(p));
+        } else if let Some(press_pos) = press_pos {
+            if let Some(id) = self.doc.selected {
+                let is_fill = self.doc.layer(id).is_some_and(Layer::is_mask_only);
+                let target = if is_fill { PaintTarget::Mask } else { self.target };
+                self.commit_layer_edit();
+                let view = self.uv.view;
+                if self.engine.begin_stroke_uv(id, target, &view) {
+                    self.uv.stroking = true;
+                    self.last_pointer = None;
+                    self.lazy_pos = Some(press_pos);
+                    let texel = view.texel_px(res);
+                    if let Some(end) = self.uv.last_end.filter(|_| shift) {
+                        let e = view.uv_to_px(end);
+                        self.queue_dabs_to(Pos2::new(e[0], e[1]), texel);
+                    }
+                    self.queue_dabs_to(to_px(press_pos), texel);
+                }
+            } else {
+                self.status = "Select or add a layer first".into();
+            }
+        } else if self.uv.stroking {
+            let texel = self.uv.view.texel_px(res);
+            if let Some(p) = pointer.latest_pos() {
+                let brush_pos = match self.lazy_pos {
+                    Some(lp) if self.lazy_radius > 0.0 => {
+                        let d = p - lp;
+                        let len = d.length();
+                        let np = if len > self.lazy_radius { lp + d * ((len - self.lazy_radius) / len) } else { lp };
+                        self.lazy_pos = Some(np);
+                        np
+                    }
+                    _ => p,
+                };
+                self.queue_dabs_to(to_px(brush_pos), texel);
+            }
+            if !pointer.primary_down() {
+                self.uv.stroking = false;
+                self.uv.last_end = self.last_pointer.map(|p| self.uv.view.px_to_uv([p.x, p.y]));
+            }
+        }
+        if !self.pending_dabs.is_empty() && self.engine.is_uv_stroke() {
+            let dabs = std::mem::take(&mut self.pending_dabs);
+            self.engine.stroke_dabs(&dabs, &self.brush, self.tool);
+        }
+        if !self.uv.stroking && self.engine.is_uv_stroke() {
+            self.engine.end_stroke();
+        }
+
+        // Render
+        if self.engine.composite_dirty {
+            self.engine.composite(&self.doc);
+        }
+        self.uv.opts.layer = self.doc.selected;
+        self.uv.opts.normal_strength = self.view.normal_strength;
+        self.engine.render_uv_view(&self.uv.view, &self.uv.opts);
+        if self.engine.uv_view_generation() != self.uv.generation {
+            let view = self.engine.uv_view_texture().unwrap();
+            let mut r = self.render_state.renderer.write();
+            match self.uv.tex {
+                None => self.uv.tex = Some(r.register_native_texture(&self.render_state.device, view, wgpu::FilterMode::Linear)),
+                Some(id) => r.update_egui_texture_from_wgpu_texture(&self.render_state.device, view, wgpu::FilterMode::Linear, id),
+            }
+            self.uv.generation = self.engine.uv_view_generation();
+        }
+        let painter = ui.painter_at(rect);
+        if let Some(id) = self.uv.tex {
+            painter.image(id, rect, egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        }
+
+        // Cursor: the brush circle (its size is in texels), or the eyedropper
+        let brush_pos = if self.uv.stroking && self.lazy_radius > 0.0 { self.lazy_pos } else { hover_pos };
+        if let Some(p) = brush_pos {
+            if space || resp.dragged_by(egui::PointerButton::Middle) {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+            } else if self.picking {
+                painter.circle_stroke(p, 6.0, Stroke::new(1.5, Color32::WHITE));
+                painter.circle_stroke(p, 7.5, Stroke::new(1.0, Color32::BLACK));
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            } else {
+                let col = match self.tool {
+                    Tool::Paint => Color32::from_white_alpha(200),
+                    Tool::Erase => Color32::from_rgb(255, 120, 120),
+                };
+                let r = self.brush.radius * self.uv.view.texel_px(res) / ppp;
+                painter.circle_stroke(p, r, Stroke::new(1.2, col));
+                painter.circle_stroke(p, r * self.brush.hardness.max(0.02), Stroke::new(1.0, col.gamma_multiply(0.4)));
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+        }
+        let layer_name = self.doc.selected_layer().map(|l| l.name.clone()).unwrap_or_else(|| "no layer".into());
+        let on_mask = self.target == PaintTarget::Mask || self.doc.selected_layer().is_some_and(Layer::is_mask_only);
+        let mut info = format!("{layer_name}{} · {:.0}%", if on_mask { " · mask" } else { "" }, self.uv.view.texel_px(res) * 100.0);
+        if let Some(p) = hover_pos {
+            let c = to_px(p);
+            let uv = self.uv.view.px_to_uv([c.x, c.y]);
+            if (0.0..1.0).contains(&uv[0]) && (0.0..1.0).contains(&uv[1]) {
+                info += &format!(" · UV {:.3}, {:.3} · texel {}, {}", uv[0], uv[1], (uv[0] * res as f32) as u32, (uv[1] * res as f32) as u32);
+            }
+        }
+        painter.text(
+            rect.left_top() + Vec2::new(10.0, 8.0),
+            egui::Align2::LEFT_TOP,
+            info,
+            egui::FontId::proportional(13.0),
+            Color32::from_white_alpha(140),
+        );
+        if self.uv.stroking || resp.dragged() {
+            ctx.request_repaint();
+        }
+    }
+}

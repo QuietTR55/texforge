@@ -11,6 +11,8 @@ use texforge::export::{export_textures, ExportSettings, FileFormat, MapKind, Pre
 use texforge::project::{import_map, load_project, save_project, ImportChannel, MeshSource};
 use texforge::wgpu;
 
+mod uvview;
+
 const RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
 
 /// An action that throws away the current project, held back while the user decides what
@@ -111,6 +113,8 @@ pub struct TexForgeApp {
     recovery_offer: Option<PathBuf>,
     /// Most recent first.
     recent: Vec<PathBuf>,
+    /// The 2D texture view and the view layout.
+    uv: uvview::UvPanel,
 }
 
 impl TexForgeApp {
@@ -163,6 +167,7 @@ impl TexForgeApp {
             autosaved: (0, std::time::Instant::now()),
             recovery_offer: recovery_dir().filter(|d| is_project_dir(d)),
             recent: cc.storage.and_then(|s| eframe::get_value(s, RECENT_KEY)).unwrap_or_default(),
+            uv: Default::default(),
         };
         if let Some(mb) = cc.storage.and_then(|s| eframe::get_value::<u64>(s, UNDO_BUDGET_KEY)) {
             app.engine.undo_budget = mb << 20;
@@ -839,6 +844,7 @@ impl TexForgeApp {
                     ui.selectable_value(&mut self.view.mode, m, m.label());
                 }
             });
+            self.layout_switcher(ui);
         });
     }
 
@@ -1294,7 +1300,7 @@ impl TexForgeApp {
             let dabs = std::mem::take(&mut self.pending_dabs);
             self.engine.stroke_dabs(&dabs, &self.brush, self.tool);
         }
-        if !self.painting && self.engine.is_stroking() {
+        if !self.painting && self.engine.is_stroking() && !self.engine.is_uv_stroke() {
             self.engine.end_stroke();
         }
 
@@ -1449,6 +1455,8 @@ impl TexForgeApp {
                     ("F", "Frame mesh"),
                     ("W", "Toggle wireframe"),
                     ("1 / 3 / 7", "Front / right / top view (Ctrl: opposite side)"),
+                    ("F2 / F3 / F4", "3D view / 2D texture view / both"),
+                    ("2D view: Space+drag, Middle drag", "Pan (scroll zooms; Home fits; brush size is in texels)"),
                     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / Redo"),
                     ("Ctrl+S", "Save project"),
                     ("Ctrl+E", "Export textures"),
@@ -1561,9 +1569,7 @@ impl eframe::App for TexForgeApp {
         egui::Panel::right("layers").resizable(true).default_size(320.0).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.layers_panel(ui));
         });
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ui, |ui| self.viewport(ui));
+        self.view_panels(ui);
         self.help_window(&ctx);
         self.export_window(&ctx);
         self.confirm_window(&ctx);
