@@ -13,6 +13,46 @@ pub enum LayerKind {
     /// Adjusts the layers below (hue, saturation, brightness, contrast, roughness,
     /// metallic), shaped by its mask and an optional generator.
     Adjustment,
+    /// Blurs or sharpens the composite of everything below it, shaped by its mask and an
+    /// optional generator.
+    Filter,
+    /// Groups the layers whose `parent` is this layer. The group composites together, then
+    /// blends into the stack with this layer's blend mode, opacity and mask.
+    Folder,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilterKind {
+    Blur,
+    Sharpen,
+}
+
+impl FilterKind {
+    pub const ALL: [FilterKind; 2] = [FilterKind::Blur, FilterKind::Sharpen];
+    pub fn label(self) -> &'static str {
+        match self {
+            FilterKind::Blur => "Blur",
+            FilterKind::Sharpen => "Sharpen",
+        }
+    }
+}
+
+/// Settings of a filter layer. Which channels it touches comes from the layer's
+/// `fill.enabled` flags (color, roughness, metallic, height).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilterSettings {
+    pub kind: FilterKind,
+    /// Blur radius in texels, at a 1024 texture (it scales with the resolution).
+    pub radius: f32,
+    /// Sharpen amount (unused by blur).
+    pub strength: f32,
+}
+
+impl Default for FilterSettings {
+    fn default() -> Self {
+        FilterSettings { kind: FilterKind::Blur, radius: 6.0, strength: 1.0 }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +193,19 @@ pub struct Layer {
     /// Used by adjustment layers. Older project files don't have it.
     #[serde(default)]
     pub adjust: Adjustments,
+    /// Locked layers refuse painting, mask operations and deletion.
+    #[serde(default)]
+    pub locked: bool,
+    /// The folder this layer belongs to. Ignored unless it names a `Folder` layer; folders
+    /// don't nest. Position in the flat list only orders layers within one group.
+    #[serde(default)]
+    pub parent: Option<LayerId>,
+    /// Folders only: hide the members in the layer panel.
+    #[serde(default)]
+    pub collapsed: bool,
+    /// Filter layers only.
+    #[serde(default)]
+    pub filter: FilterSettings,
 }
 
 impl Layer {
@@ -308,22 +361,55 @@ impl Document {
         let id = self.next_id;
         self.next_id += 1;
         let n = self.layers.iter().filter(|l| l.kind == kind).count() + 1;
+        let mut fill = Material::default();
+        if kind == LayerKind::Filter {
+            fill.enabled = [true; 4]; // channels the filter touches
+        }
         Layer {
             id,
             name: match kind {
                 LayerKind::Paint => format!("Paint {n}"),
                 LayerKind::Fill => format!("Fill {n}"),
                 LayerKind::Adjustment => format!("Adjustment {n}"),
+                LayerKind::Filter => format!("Filter {n}"),
+                LayerKind::Folder => format!("Folder {n}"),
             },
             kind,
             visible: true,
             opacity: 1.0,
             blend: BlendMode::Normal,
             height_add: false,
-            fill: Material::default(),
+            fill,
             generator: GeneratorParams::default(),
             adjust: Adjustments::default(),
+            locked: false,
+            parent: None,
+            collapsed: false,
+            filter: FilterSettings::default(),
         }
+    }
+
+    /// The folder `l` is a member of, if its `parent` names an existing folder.
+    pub fn folder_of(&self, l: &Layer) -> Option<LayerId> {
+        let p = l.parent?;
+        self.layer(p).filter(|f| f.kind == LayerKind::Folder && f.id != l.id).map(|f| f.id)
+    }
+
+    /// Indices into `layers` in the order the layer panel lists them, top first. Members of
+    /// a collapsed folder are left out.
+    pub fn display_order(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for i in (0..self.layers.len()).rev() {
+            let l = &self.layers[i];
+            if self.folder_of(l).is_some() {
+                continue;
+            }
+            out.push(i);
+            if l.kind == LayerKind::Folder && !l.collapsed {
+                out.extend((0..self.layers.len()).rev().filter(|&j| self.folder_of(&self.layers[j]) == Some(l.id)));
+            }
+        }
+        out
     }
 
     pub fn index_of(&self, id: LayerId) -> Option<usize> {

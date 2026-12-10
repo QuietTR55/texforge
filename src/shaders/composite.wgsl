@@ -98,6 +98,12 @@ fn generator(p: vec2<i32>) -> f32 {
     return g;
 }
 
+// Alpha of accum0 tracks how much of a folder's color the layers inside have touched (the
+// main stack starts at 1 and stays there). See layers.wgsl.
+fn union_alpha(prev: f32, cover: f32) -> f32 {
+    return 1.0 - (1.0 - prev) * (1.0 - clamp(cover, 0.0, 1.0));
+}
+
 struct CompOut {
     @location(0) o0: vec4<f32>,
     @location(1) o1: vec4<f32>,
@@ -139,14 +145,14 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> CompOut {
     if (lu.params.x > 1.5) {
         // Adjustment: change what's below, as far as the mask (and generator) reach.
         mask = mask * generator(p);
-        o.o0 = vec4<f32>(mix(c0.rgb, adjust_color(c0.rgb), mask), 1.0);
+        o.o0 = vec4<f32>(mix(c0.rgb, adjust_color(c0.rgb), mask), union_alpha(c0.a, mask));
         let ar = clamp(c1.x + lu.adj2.x, 0.0, 1.0);
         let am = clamp(c1.y + lu.adj2.y, 0.0, 1.0);
         o.o1 = vec4<f32>(mix(c1.x, ar, mask), mix(c1.y, am, mask), c1.z, 1.0);
         return o;
     }
     let blended = blend_color(u32(lu.params.y + 0.5), c0.rgb, col);
-    o.o0 = vec4<f32>(mix(c0.rgb, blended, col_a * mask), 1.0);
+    o.o0 = vec4<f32>(mix(c0.rgb, blended, col_a * mask), union_alpha(c0.a, col_a * mask));
     let r = mix(c1.x, rough, rough_a * mask);
     let m = mix(c1.y, metal, metal_a * mask);
     var h = mix(c1.z, height, height_a * mask);
