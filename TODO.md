@@ -1,6 +1,6 @@
 # TexForge TODO
 
-Last updated 2026-12-11 (second batch).
+Last updated 2026-12-11 (fourth batch).
 
 ## Done
 
@@ -39,6 +39,26 @@ import, mipmapped viewport sampling, export presets dialog, 21 tests.
 - [x] Release workflow (Linux, Windows, macOS arm64 + x86_64), CHANGELOG, headless demo
       covers the newer features
 
+2026-12-11, third and fourth batches (16 feature branches, 283 tests):
+- [x] Clone and stencils in the 2D view; textured brush materials (pick up a fill, paint
+      with a smart material)
+- [x] Gradient map, color balance, invert, posterize/threshold adjustments; noise, warp and
+      directional blur filters
+- [x] Mask generator stacks and Anchor generator
+- [x] High-poly AO, curvature and ID bakes; mesh map export
+- [x] Preferences window, customizable shortcuts (exact modifiers), New project dialog
+- [x] `texforge-bench`; parallel project PNG IO
+- [x] 22 color blend modes; per-channel blend for roughness, metallic, height
+- [x] Symmetry center, radial symmetry, UV mirror and wrap painting
+- [x] Camera bookmarks, turntable and beauty renders, reference images
+- [x] UV tools: texel density view, seams on the model, island highlight, UV stats
+- [x] Layer copy/paste, mask operations, rasterize fill, move commands; grouped undo steps
+- [x] Robustness: log file, GPU error/device-loss handling, crash markers, atomic saves,
+      GPU memory warning, input validation
+- [x] Emissive and opacity: GPU core (painting, composite, viewport); save/export/UI pending
+- [x] User guide (`docs/USER_GUIDE.md`) and UI review notes (`docs/guide-review-notes.md`)
+- [x] Fix: adjustment generators were applied twice
+
 ## Needs a human
 
 Nobody has clicked through any of the new UI. Engine-side behavior is covered by tests; the
@@ -68,6 +88,12 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
       folder drag and drop and indentation; Levels sliders; ground + grid look, turntable,
       Save viewport image…, HDRI drop, settings restored after restart; an ASCII FBX from
       Maya/3ds Max.
+- [ ] Third/fourth batches: textured brush ("Paint with", pick up); symmetry & tiling section
+      and "Set from cursor"; blend combo groups and the Channels row; Cameras section,
+      turntable/beauty windows, Reference window; UV info section and island hover; layer
+      context menu (copy/paste, Mask submenu, rasterize, move); Preferences and shortcut
+      editor; New project dialog; device-lost modal and memory warning; Emissive/Opacity views
+      and opacity modes.
 - [ ] Release workflow has never run: try a `workflow_dispatch` run before the first tag.
 - [ ] `cargo fmt`: the code doesn't match rustfmt at any width. One big formatting commit
       (with a `rustfmt.toml`, e.g. `max_width = 130`) then `fmt --check` in CI?
@@ -75,10 +101,15 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
 
 ## Known limits of what was built
 
-- Clone and stencils don't work in the 2D view (both are defined in 3D screen space).
 - Non-Normal folder blend modes are approximate for multi-layer groups. Locking a folder
   doesn't lock its members. Folders deeper than 8 levels composite flat.
 - Merge down needs a paint layer below.
+- Emissive is stored as 8-bit 0–1 (no HDR intensity). Folder emissive mixes by the folder
+  mask without a blend mode. Blended opacity in the viewport writes depth, so transparent
+  surfaces hide what's behind them.
+- The memory warning is an estimate (wgpu reports no VRAM size) and only guards resolution
+  changes. Two editors running at once make the second one think the first crashed.
+- Turntable renders write PNG frames, not GIF/video.
 - Thickness bake is approximate for meshes with holes; the Light generator casts no shadows.
 - FBX: 7.x only (FBX 6 ASCII is refused); only the XYZ rotation order is tested. "Reload mesh" re-reads the project's own copy
   once saved.
@@ -92,18 +123,16 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
 ## Next
 
 Painting
-- [ ] Emissive and opacity channels (paint, fill, composite, export, viewport)
-- [ ] Clone / stencil in the 2D view
+- [ ] Emissive and opacity: project save/load, export channels, brush/fill UI, image sources
 
 Layers
-- [ ] Anchors
 - [ ] Normal-map channel in the composite (image fills, painting)
 
 Baking & meshes
-- [ ] High → low poly AO, curvature and ID bakes (the normal bake exists)
 - [ ] Texture sets / multiple materials per mesh, UDIMs
 
 Engine & quality
-- [ ] Profile 4096² painting; avoid full-screen apply/composite per dab batch (dirty rects)
+- [ ] 4096² painting: reuse the composite below the painted layer during a stroke, then
+      dirty rects (`texforge-bench` measures it: about 2.5 ms per layer per composite)
 
 Constraint for all of the above: render passes only, `Features::empty()`, default limits (see CLAUDE.md).

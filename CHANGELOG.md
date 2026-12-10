@@ -20,33 +20,47 @@ All notable changes to TexForge are listed here. The format follows
 - Brush alphas: built-in stamps (Square, Spatter, Grunge, Scratches) or any image, with
   rotation, follow-stroke, angle and size jitter, and scatter.
 - Stencils: a screen-space image that masks the brush, movable, scalable and rotatable.
-- Clone tool with a source offset set by Ctrl+click.
+- Clone tool with a source offset set by Ctrl+click, in the 3D and 2D views; stencils also
+  work in the 2D view.
+- Textured brushes: paint with a material whose channels come from images or procedural
+  patterns, picked up from a fill layer or a smart material.
 - Polygon fill of a triangle, a connected mesh part, a UV island or the whole mesh, on
   content or masks, with rectangle drag for many faces.
 - Smudge (`U`) and Blur (`J`) brushes, in the 3D and 2D views, on content and masks.
-- Symmetry across X, Y and Z, lazy mouse, Shift+click straight lines, and an eyedropper.
+- Symmetry across X, Y and Z through a movable center, radial symmetry (up to 32 copies),
+  U/V mirroring and wrap-around painting in the 2D view, lazy mouse, Shift+click straight
+  lines, and an eyedropper.
+- Emissive and opacity channels in painting, compositing and the viewport (cutout or blended
+  opacity, Emissive and Opacity views).
 
 ### Layers & materials
 
 - Paint, fill, adjustment and filter layers, plus folders. Every layer has a mask, visibility
-  (Alt+click to solo), opacity, blend modes (Normal, Multiply, Screen, Overlay, Add) and
-  additive height.
+  (Alt+click to solo), opacity, 22 color blend modes (including Soft Light, Difference, Hue,
+  Saturation, Color and Luminosity) and separate blend modes for roughness, metallic and
+  height.
 - Drag to reorder (also into and out of folders), double-click to rename, lock layers, and
   show layer thumbnails.
 - Folders blend their contents as one, with their own blend mode, opacity, mask and generator,
   and nest inside each other.
 - Merge down and flatten, both undoable.
+- Copy and paste layers and folders (also between projects and resolutions), move to
+  top/bottom or into a new folder, rasterize a fill, export a layer, and mask operations
+  (invert, clear, from alpha, from the color ID selection, bake generators into the mask,
+  import, export).
 - Adjustment layers: hue, saturation, brightness, contrast, roughness and metallic offsets, and
-  Levels on color, roughness, metallic or height.
-- Filter layers: blur and sharpen.
+  Levels on color, roughness, metallic or height, gradient map, color balance, invert,
+  posterize and threshold.
+- Filter layers: blur, sharpen, noise, warp and directional blur.
 - Fill layers take each channel from a constant, an image (UV projection with tiling, offset
   and rotation, or triplanar) or a procedural pattern (noise, cells, fractal noise).
 - Smart materials: save fill and adjustment layers as a `.tfmat` in a library and apply them
   in one undoable step. Six built-ins: painted metal, rusty iron, worn plastic, dusty
   surface, gold, rubber.
 - Mask generators: Edges, Cavity, Top, Noise, Gradient, AO dirt, Thickness, world-space
-  gradient, edge wear with a width in world units, a directional Light, and Color selection
-  from the ID map.
+  gradient, edge wear with a width in world units, a directional Light, Color selection
+  from the ID map, and Anchor (reuse another layer's painted alpha, height or luminance).
+  Up to three more generators can be stacked on a mask.
 - Undo and redo for strokes, fills, mask operations and every layer change. History is capped
   by GPU memory (1.5 GB by default) and survives resolution changes.
 
@@ -56,7 +70,8 @@ All notable changes to TexForge are listed here. The format follows
   the project, and used by the AO dirt and thickness generators.
 - Baked AO shades the viewport and is included in exports.
 - High → low poly normal baking from a loaded high-poly mesh, shown in the viewport, blended
-  into the exported normal map and saved with the project.
+  into the exported normal map and saved with the project. It also bakes high-poly AO,
+  curvature and an ID map, and all mesh maps can be exported as 16-bit PNGs.
 - Color ID map from mesh parts, UV islands, file materials or a loaded ID texture, with a
   "Color ID" view.
 
@@ -73,7 +88,10 @@ All notable changes to TexForge are listed here. The format follows
   checker.
 - Ground plane with the mesh's shadow and an optional grid; environment turntable.
 - Drop an `.hdr`/`.exr` onto the window; display settings persist across sessions.
-- Viewport screenshots at window size, 2× or 4K.
+- Viewport screenshots at window size, 2× or 4K; beauty shots up to 8K with an optional
+  transparent background; turntable renders as PNG frames.
+- Camera bookmarks saved with the project, and a floating reference image window.
+- UV inspection: texel density view, UV seams on the model, island highlight, UV statistics.
 
 ### Files & export
 
@@ -89,12 +107,26 @@ All notable changes to TexForge are listed here. The format follows
 - Meshes load from OBJ, glTF/GLB and FBX 7 (binary or ASCII, with pivots, geometric offsets
   and axis settings). The mesh can be reloaded from disk while
   keeping the layers.
-- Resolution from 512 to 4096. Changing it resamples every layer.
+- Resolution from 512 to 4096. Changing it resamples every layer and warns first if the
+  estimated GPU memory gets too high.
+- Atomic project saves; parallel PNG encoding and decoding makes save and load 2–3× faster.
+- Preferences window (UI scale, theme, autosave, defaults, undo memory) with customizable
+  keyboard shortcuts that match modifiers exactly, and a New project dialog.
+- Log file with rotation, "Copy system info", GPU error and device-loss handling, crash
+  markers, and validation of projects, meshes and images on load.
+- Copy/paste layer shortcuts (Ctrl+C / Ctrl+V).
 - Drop a mesh or a `.tfproj` folder onto the window to open it.
+
+### Fixed
+
+- Adjustment layers with a generator applied it twice, so their effect came out squared.
 
 ### Tooling
 
 - `texforge-export` command-line tool: exports a project's textures from a build pipeline.
+- `texforge-bench` benchmark for strokes, compositing, undo, resolution changes and project
+  IO.
+- User guide in `docs/USER_GUIDE.md`.
 - `texforge-headless` scripted demo, run in CI, that paints, renders, saves and loads a
   project, exports, and exercises the newer features.
 - CI: clippy with warnings as errors, and the test suite on a software Vulkan driver. It fails

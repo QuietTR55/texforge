@@ -233,9 +233,9 @@ fn gpu_memory_estimate_is_linear_in_layers_and_quadratic_in_resolution() {
     assert_eq!(e(1024, 2) - e(512, 2), 3 * (base(512) + 2 * (e(512, 1) - e(512, 0))));
     // The undo budget adds on top, unchanged.
     assert_eq!(robust::estimate_bytes(512, 2, 1 << 20), e(512, 2) + (1 << 20));
-    // 52 MB per layer at 2048, as the README states.
-    assert_eq!(step, 13 * 512 * 512);
-    assert_eq!(robust::LAYER_BYTES_PER_TEXEL * 2048 * 2048 / (1 << 20), 52);
+    // 76 MB per layer at 2048, as the README states.
+    assert_eq!(step, 19 * 512 * 512);
+    assert_eq!(robust::LAYER_BYTES_PER_TEXEL * 2048 * 2048 / (1 << 20), 76);
 }
 
 #[test]

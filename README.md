@@ -52,29 +52,43 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   rotation, follow-stroke, angle/size jitter and scatter.
 - **Stencils:** a screen-space image that masks the brush; move, scale and rotate it in the
   viewport, tiled or not.
-- **Clone tool:** copy a layer's content from a source offset you set with Ctrl+click.
+- **Clone tool:** copy a layer's content from a source offset you set with Ctrl+click, in
+  the 3D and the 2D view (stencils work in both views too).
+- **Textured brushes:** paint with a material whose channels come from images or procedural
+  patterns: pick up a fill layer as the brush material, or paint with a smart material.
 - **Smudge and Blur brushes:** drag paint along the stroke or soften it, in the 3D and 2D
   views, on content or masks.
 - **Polygon fill:** fill a triangle, a connected mesh part, a UV island or the whole mesh
   with the brush material (or clear it), on content or masks. Drag a rectangle to fill many
   faces; the faces under the cursor are highlighted first.
-- **Symmetry** across the object's X, Y and Z planes, **lazy mouse**, Shift+click straight
-  lines, and an **eyedropper** that copies the material under the cursor into the brush.
+- **Symmetry** across the object's X, Y and Z planes through a movable center (or "set from
+  cursor"), **radial symmetry** with up to 32 copies around an axis, and in the 2D view
+  mirroring across U/V plus **wrap-around painting** for tileable textures.
+- **Lazy mouse**, Shift+click straight lines, and an **eyedropper** that copies the material
+  under the cursor into the brush.
 
 ### Layers and materials
 
 - **Layers:** paint, fill, adjustment and filter layers, and folders. Every layer has a
-  paintable mask, plus visibility (Alt+click to solo), opacity, color blend modes
-  (Normal/Multiply/Screen/Overlay/Add) and additive height. Drag to reorder (also into and
+  paintable mask, plus visibility (Alt+click to solo), opacity, 22 color blend modes
+  (Normal, Multiply, Screen, Overlay, Add, Darken, Lighten, dodges and burns, Soft/Hard/Vivid/
+  Linear Light, Difference, Exclusion, Subtract, Divide, Hue, Saturation, Color, Luminosity)
+  and separate blend modes for roughness, metallic and height. Drag to reorder (also into and
   out of folders), double-click to rename, lock, thumbnails. Images can be imported as a
   paint layer in any channel.
+- **Layer operations:** copy and paste layers and folders (also between projects, at any
+  resolution), move to top/bottom or into a new folder, rasterize a fill into a paint layer,
+  export a layer's content, and mask operations: invert, clear, mask from alpha or from the
+  color ID selection, bake the generators into a paintable mask, import and export masks.
 - **Folders** blend their contents as one, with their own blend mode, opacity, mask and
   generator. Folders nest.
 - **Merge down and flatten**, both undoable.
 - **Adjustment layers:** hue, saturation, brightness, contrast, roughness and metallic
-  offsets, and Levels (input/output range and gamma on color, roughness, metallic or
-  height), applied to everything below, shaped by the layer's mask and generator.
-- **Filter layers:** blur and sharpen everything below, shaped by a mask and generator.
+  offsets, Levels (input/output range and gamma on color, roughness, metallic or height),
+  gradient map, color balance, invert, posterize and threshold, applied to everything below,
+  shaped by the layer's mask and generator.
+- **Filter layers:** blur, sharpen, noise, warp and directional blur of everything below,
+  shaped by a mask and generator.
 - **Fill layers** take each channel from a constant, an image (UV projection with tiling,
   offset and rotation, or triplanar) or a procedural pattern (noise, cells, fractal noise).
 - **Smart materials:** save fill and adjustment layers (with their generators and images) as
@@ -84,20 +98,23 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
 - **Mask generators** (fill, adjustment, filter layers and folders): Edges (wear), Cavity
   (dirt), Top (dust), Noise, Gradient (height), AO dirt, Thickness, World-space gradient,
   Edge wear with a width in world units, a directional Light, and Color selection (pick
-  colors from the ID map, with tolerance and softness). Each has level, contrast,
-  noise breakup and invert.
+  colors from the ID map, with tolerance and softness), and **Anchor** (reuse the painted
+  alpha, height or luminance of another layer). Each has level, contrast, noise breakup and
+  invert, and a layer can stack up to three more generators (multiply, add, subtract, max,
+  min, replace).
 - **Mesh map baking:** ambient occlusion and thickness, baked on the GPU in the background
   and saved with the project. Baked AO also shades the viewport and can be exported.
 - **High → low poly normal baking:** load a high-poly mesh and bake its detail into a
   tangent-space normal map on the paint mesh (front/rear ray distances, background job with
   progress). The baked normal shades the viewport, combines with painted height in the
-  exported normal map, and is saved with the project.
+  exported normal map, and is saved with the project. The same bake also produces
+  high-poly AO, curvature and an ID map; all mesh maps can be exported as 16-bit PNGs.
 - **Color ID map** from mesh parts, UV islands, the file's materials, or an ID texture you
   load, shown in the "Color ID" view and used by the Color selection generator.
 - **Undo/redo** for strokes, fills, mask operations and every layer change: adding, deleting,
   duplicating, reordering, merging and editing properties. Pixel undo swaps GPU snapshots, so
   nothing is read back to the CPU, and a deleted layer keeps its textures until its undo step
-  expires. History is capped by GPU memory (1.5 GB by default, Edit menu) and survives
+  expires. History is capped by GPU memory (1.5 GB by default, Preferences > Painting) and survives
   resolution changes.
 
 ### Viewport
@@ -113,8 +130,13 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   between sessions.
 - Save a viewport screenshot at the window size, 2× or 4K (View menu).
 - Trilinear/anisotropic mipmapped sampling, normals derived from height, a wireframe
-  overlay, and views for base color, roughness, metallic, height, normal, curvature and a UV
-  checker.
+  overlay, and views for base color, roughness, metallic, height, normal, curvature, a UV
+  checker, color ID and texel density.
+- **UV inspection:** UV seams drawn on the model, the island under the cursor highlighted in
+  3D and 2D, and UV statistics (islands, coverage, overlap, faces outside 0–1, flipped faces).
+- **Camera bookmarks** saved with the project, **turntable renders** (PNG frames), **beauty
+  shots** up to 8K with an optional transparent background, and a floating **reference
+  image** window.
 
 ### Files and export
 
@@ -128,7 +150,15 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
 - **Projects:** a `.tfproj` folder holding JSON, the mesh, one PNG per layer texture (16-bit
   height), the images used by fills, and the baked maps. Unsaved changes are guarded on
   close/new/open, autosaved every three minutes for crash recovery, and recent projects are
-  one click away. Drop a mesh or a `.tfproj` folder on the window to open it.
+  one click away. Drop a mesh or a `.tfproj` folder on the window to open it. Saves are
+  atomic: a failed or interrupted save never damages the previous one.
+- **Preferences:** UI scale, theme, autosave interval, default export preset and resolution,
+  pen pressure defaults, undo memory, and **customizable keyboard shortcuts**. File > New
+  project asks for the mesh, texture size, normal convention, preset and baking.
+- **Robustness:** a rotating log file (Help > Open log folder), "Copy system info" for bug
+  reports, GPU errors in the status bar, a clear message when the GPU device is lost, a
+  warning before resolution changes that would exceed GPU memory, and validation of
+  projects, meshes and images on load.
 - **Meshes:** OBJ, glTF/GLB and FBX 7 (binary or ASCII, with pivots and geometric offsets);
   reload the mesh from disk while keeping layers.
 - **Resolution:** 512 to 4096. Changing it resamples every layer.
@@ -136,6 +166,9 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   don't bleed across seams.
 
 ### Controls
+
+Every key can be changed in Edit > Preferences > Shortcuts. Shortcuts match modifiers
+exactly, so `B` doesn't fire while Ctrl is held.
 
 | Input | Action |
 |---|---|
@@ -160,6 +193,7 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
 | `W` | Toggle wireframe |
 | `1` / `3` / `7` | Front / right / top view (Ctrl: opposite side) |
 | Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z | Undo / Redo |
+| Ctrl/Cmd+C, Ctrl/Cmd+V | Copy / paste the selected layer |
 | Ctrl/Cmd+S, Ctrl/Cmd+E | Save project / Export textures |
 
 ## Architecture
@@ -167,7 +201,9 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
 ```
 src/
   engine.rs      GPU core: bake, dab stamping, stroke apply, composite, dilate, viewport, readback
-  engine/        Engine features in child modules: brush (stencil, clone), fill (polygon fill),
+  engine/        Engine features in child modules: brush (stencil, clone), brushmat (textured
+                 brush), symmetry, layerops (copy/paste, mask ops, rasterize), uvtools,
+                 memguard (GPU memory estimate), fill (polygon fill),
                  layers (folders, filters, merge, thumbnails), materials (image fills),
                  bake (AO, thickness), hpbake (high-poly normal), idmask (color ID map),
                  smudge (smudge/blur), viewport (IBL, shadows, SSAO, ground), uvview (2D view), io
@@ -182,7 +218,11 @@ src/
   environment.rs HDRI loading and built-in environments; display_prefs.rs: saved display settings
   export.rs      Texture-set export; export_template.rs: channel-packing templates
   smart_material.rs  Smart materials (.tfmat)
-  project.rs     Save/load .tfproj, map import
+  project.rs     Save/load .tfproj (atomic), map import
+  shortcuts.rs   Rebindable shortcuts; prefs.rs: preferences; logging.rs, robust.rs: log
+                 file, crash markers, input checks
+  uv_stats.rs    UV statistics and texel density; mesh_maps.rs: mesh map export;
+                 turntable.rs: turntable renders
   app.rs, app/   egui editor
   shaders/       WGSL, one file per pass family
 ```
@@ -202,17 +242,17 @@ src/
 5. `mip`: the material's mip chain is rebuilt with 2×2 box-filter passes, for the viewport's
    trilinear sampling.
 
-**Layer storage at 2048²:** about 52 MB per paint layer: RGBA8 color+alpha, RGBA8
-roughness/metallic with their alphas, RG16F height+alpha, and an R8 mask. Fill layers
-store only the mask (4 MB).
+**Layer storage at 2048²:** about 76 MB per paint layer: RGBA8 color+alpha, RGBA8
+roughness/metallic with their alphas, RG16F height+alpha, RGBA8 emissive+coverage, RG8
+opacity+coverage, and an R8 mask. Fill layers store only the mask (4 MB).
 
 ## Roadmap (not implemented yet)
 
-- Emissive and opacity channels
+- Emissive and opacity channels: painting, compositing and the viewport work; saving them in
+  projects, exporting them and their brush/fill controls are in progress
 - Texture sets / multiple materials per mesh, UDIMs
-- High-poly AO, curvature and ID bakes (the normal bake exists)
-- Anchors; clone and stencils in the 2D view
-- Dirty-rect painting for faster 4096² strokes
+- A normal-map channel in layers (image fills, painting)
+- Faster 4096² strokes (reusing the composite below the painted layer, dirty rects)
 
 ## License
 

@@ -13,10 +13,11 @@ pub const MAX_TRIANGLES: usize = 16_000_000;
 /// Default GPU memory budget for the warning dialog. wgpu doesn't expose VRAM size.
 pub const DEFAULT_GPU_BUDGET: u64 = 6 << 30;
 
-/// Bytes per texel of one paint layer: A RGBA8 + B RGBA8 + H RG16F + mask R8 = 13.
-pub const LAYER_BYTES_PER_TEXEL: u64 = 13;
-/// Composite ping-pong targets (two RGBA16F materials, two buffers each) plus mips (+1/3).
-pub const COMPOSITE_BYTES_PER_TEXEL: u64 = 32 * 4 / 3;
+/// Bytes per texel of one paint layer: A RGBA8 + B RGBA8 + H RG16F + E RGBA8 + O RG8 +
+/// mask R8 = 19.
+pub const LAYER_BYTES_PER_TEXEL: u64 = 19;
+/// Composite ping-pong targets (three RGBA16F materials, two buffers each) plus mips (+1/3).
+pub const COMPOSITE_BYTES_PER_TEXEL: u64 = 48 * 4 / 3;
 /// Baked mesh maps (AO, thickness, position, normal, curvature) and the stroke mask.
 pub const BAKE_BYTES_PER_TEXEL: u64 = 16;
 
