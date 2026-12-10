@@ -70,7 +70,9 @@ impl SmartMaterial {
     /// Builds a smart material from layers, dropping paint layers and embedding the images the
     /// fill layers use. Fails if no fill or adjustment layer is left.
     pub fn from_layers(engine: &Engine, name: &str, layers: &[Layer]) -> Result<SmartMaterial> {
-        let layers: Vec<Layer> = layers.iter().filter(|l| l.is_mask_only()).cloned().collect();
+        // Anchors read paint layers, which a smart material never holds: their references are
+        // dropped here so they don't dangle when the material is applied elsewhere.
+        let layers: Vec<Layer> = layers.iter().filter(|l| l.is_mask_only()).cloned().map(strip_anchors).collect();
         if layers.is_empty() {
             bail!("nothing to save: smart materials hold fill and adjustment layers, not paint layers");
         }
@@ -138,6 +140,9 @@ impl SmartMaterial {
             layer.height_add = src.height_add;
             layer.fill = src.fill;
             layer.generator = src.generator;
+            layer.world = src.world;
+            layer.color_select = src.color_select.clone();
+            layer.mask_stack = src.mask_stack.clone();
             layer.adjust = src.adjust;
             layer.sources = src.sources;
             for c in layer.sources.channels.iter_mut() {
@@ -158,6 +163,16 @@ impl SmartMaterial {
 
 /// The color a smart material is shown with: the topmost fill layer that covers everything,
 /// or failing that the lowest fill layer.
+/// A copy of `layer` without anchor references (the primary generator's and every stack
+/// entry's `anchor_layer`).
+fn strip_anchors(mut layer: Layer) -> Layer {
+    layer.world.anchor_layer = None;
+    for e in layer.mask_stack.iter_mut() {
+        e.world.anchor_layer = None;
+    }
+    layer
+}
+
 fn default_swatch(layers: &[Layer]) -> [f32; 3] {
     let fills = || layers.iter().filter(|l| l.kind == LayerKind::Fill);
     fills()

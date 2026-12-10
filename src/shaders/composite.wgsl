@@ -91,11 +91,19 @@ struct GenUniform {
     params: vec4<f32>,  // x: gradient offset, y: edge width, z: AO influence on edge wear
     colors: array<vec4<f32>, 8>, // color selection: rgb of each selected id color
     select: vec4<f32>,  // x: number of colors, y: tolerance, z: softness
+    // Mask stack entries, 6 rows each: 0 mode, level, contrast, invert · 1 noise scale, noise
+    // amount, op, opacity · 2 axis, range · 3 light, wrap · 4 offset, edge width, AO influence,
+    // enabled · 5 anchor valid, anchor source.
+    ents: array<array<vec4<f32>, 6>, 3>,
+    anchor: vec4<f32>,  // primary generator: x = anchor valid, y = anchor source
 };
 @group(1) @binding(0) var bake_maps: texture_2d<f32>;
 @group(1) @binding(1) var<uniform> gx: GenUniform;
 // Color ID map (engine/idmask.rs): rgb = id color, a = 0 where there is no id.
 @group(1) @binding(2) var id_map: texture_2d<f32>;
+// The anchor layer's color+alpha (A) and height (H), read by the Anchor mode.
+@group(1) @binding(3) var anchor_a: texture_2d<f32>;
+@group(1) @binding(4) var anchor_h: texture_2d<f32>;
 
 // Color selection: 1 where the id color is one of the selected colors (within the tolerance,
 // with a soft falloff), 0 elsewhere and on texels without an id.
@@ -167,8 +175,10 @@ fn world_curvature(p: vec2<i32>, b0: vec4<f32>, n: vec3<f32>, width: f32) -> f32
     return select(0.0, best, best > -1e8);
 }
 
-fn generator(p: vec2<i32>) -> f32 {
-    let mode = u32(lu.gen.x + 0.5);
+// One generator evaluated with the given parameters (the primary generator of the layer, or
+// one entry of its mask stack). `anc_ok` / `anc_src`: the Anchor mode reads anchor_a / anchor_h
+// when the layer's anchor is valid for this entry.
+fn generator_eval(p: vec2<i32>, mode: u32, level: f32, contrast: f32, noise_scale: f32, noise_amount: f32, invert: bool, axis: vec4<f32>, light: vec4<f32>, params: vec4<f32>, anc_ok: bool, anc_src: u32) -> f32 {
     if (mode == 0u) {
         return 1.0;
     }
@@ -176,10 +186,26 @@ fn generator(p: vec2<i32>) -> f32 {
     let b1 = textureLoad(bake1, p, 0);
     if (mode == 11u) {
         let sel = color_select_mask(p);
-        return select(sel, 1.0 - sel, lu.gen.w > 0.5);
+        return select(sel, 1.0 - sel, invert);
+    }
+    // Anchor: the anchor paint layer's alpha, height or luminance at this texel, unfiltered.
+    if (mode == 12u) {
+        if (!anc_ok) {
+            return 0.0;
+        }
+        let a = textureLoad(anchor_a, p, 0);
+        let h = textureLoad(anchor_h, p, 0);
+        var v = a.a;
+        if (anc_src == 1u) {
+            v = h.x;
+        } else if (anc_src == 2u) {
+            v = dot(a.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        }
+        let c = clamp(v, 0.0, 1.0);
+        return select(c, 1.0 - c, invert);
     }
     let maps = textureLoad(bake_maps, p, 0);
-    let noise = fbm(b0.xyz * lu.gen2.x + vec3<f32>(3.1, 7.7, 1.3));
+    let noise = fbm(b0.xyz * noise_scale + vec3<f32>(3.1, 7.7, 1.3));
     var feature = 0.0;
     switch mode {
         case 1u: { feature = clamp((b1.w - 0.5) * 2.0, 0.0, 1.0); }
@@ -192,30 +218,62 @@ fn generator(p: vec2<i32>) -> f32 {
         case 7u: { feature = clamp(maps.y, 0.0, 1.0); }
         // World gradient along an axis, centered on an offset
         case 8u: {
-            let t = (dot(b0.xyz, normalize(gx.axis.xyz)) - gx.params.x) / (2.0 * gx.axis.w);
+            let t = (dot(b0.xyz, normalize(axis.xyz)) - params.x) / (2.0 * axis.w);
             feature = clamp(0.5 + t, 0.0, 1.0);
         }
         // Edge wear: curvature at a world-space width, kept off occluded edges by AO
         case 9u: {
             let n = normalize(b1.xyz);
-            let c = world_curvature(p, b0, n, gx.params.y) * gx.params.y;
-            feature = clamp(c, 0.0, 1.0) * mix(1.0, maps.x * maps.x, gx.params.z);
+            let c = world_curvature(p, b0, n, params.y) * params.y;
+            feature = clamp(c, 0.0, 1.0) * mix(1.0, maps.x * maps.x, params.z);
         }
         // Directional light, N . L with optional wrap
         case 10u: {
-            let nl = dot(normalize(b1.xyz), normalize(gx.light.xyz));
-            feature = clamp((nl + gx.light.w) / (1.0 + gx.light.w), 0.0, 1.0);
+            let nl = dot(normalize(b1.xyz), normalize(light.xyz));
+            feature = clamp((nl + light.w) / (1.0 + light.w), 0.0, 1.0);
         }
         default: { feature = noise; }
     }
     if (mode != 4u) {
-        feature = feature + (noise - 0.5) * lu.gen2.y * 2.0;
+        feature = feature + (noise - 0.5) * noise_amount * 2.0;
     }
-    let width = (1.0 - lu.gen.z) * 0.5 + 0.005;
-    let threshold = 1.0 - lu.gen.y;
+    let width = (1.0 - contrast) * 0.5 + 0.005;
+    let threshold = 1.0 - level;
     var g = smoothstep(threshold - width, threshold + width, feature);
-    if (lu.gen.w > 0.5) {
+    if (invert) {
         g = 1.0 - g;
+    }
+    return g;
+}
+
+// The primary generator of the layer (`LayerUniform.gen*`, world parameters in `GenUniform`).
+fn generator_primary(p: vec2<i32>) -> f32 {
+    return generator_eval(p, u32(lu.gen.x + 0.5), lu.gen.y, lu.gen.z, lu.gen2.x, lu.gen2.y, lu.gen.w > 0.5, gx.axis, gx.light, gx.params, gx.anchor.x > 0.5, u32(gx.anchor.y + 0.5));
+}
+
+// Combines the value so far with an effect's value (`MaskOp` order).
+fn combine_op(g: f32, v: f32, op: u32) -> f32 {
+    switch op {
+        case 1u: { return min(g + v, 1.0); }
+        case 2u: { return max(g - v, 0.0); }
+        case 3u: { return max(g, v); }
+        case 4u: { return min(g, v); }
+        case 5u: { return v; }
+        default: { return g * v; }
+    }
+}
+
+// The layer's mask value at p: the primary generator, then each enabled mask-stack effect
+// (`ents`, at most 3), mixed in by its opacity.
+fn generator(p: vec2<i32>) -> f32 {
+    var g = generator_primary(p);
+    for (var i = 0; i < 3; i = i + 1) {
+        let e = gx.ents[i];
+        if (e[4].w < 0.5) {
+            continue;
+        }
+        let v = generator_eval(p, u32(e[0].x + 0.5), e[0].y, e[0].z, e[1].x, e[1].y, e[0].w > 0.5, e[2], e[3], e[4], e[5].x > 0.5, u32(e[5].y + 0.5));
+        g = mix(g, combine_op(g, v, u32(e[1].z + 0.5)), e[1].w);
     }
     return g;
 }

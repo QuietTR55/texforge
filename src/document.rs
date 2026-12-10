@@ -108,10 +108,13 @@ pub enum MaskGenerator {
     /// Texels whose color id is one of the selected colors (needs an ID map, see
     /// `engine::idmask`). Parameters in `Layer::color_select`.
     ColorSelect,
+    /// The painted content of an anchor layer (`Layer::anchor`), read from the source in
+    /// `WorldGenParams::anchor_source`. Parameters in the entry's `world`.
+    Anchor,
 }
 
 impl MaskGenerator {
-    pub const ALL: [MaskGenerator; 12] = [
+    pub const ALL: [MaskGenerator; 13] = [
         MaskGenerator::None,
         MaskGenerator::Edges,
         MaskGenerator::Cavity,
@@ -124,6 +127,7 @@ impl MaskGenerator {
         MaskGenerator::EdgeWear,
         MaskGenerator::Light,
         MaskGenerator::ColorSelect,
+        MaskGenerator::Anchor,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -139,8 +143,36 @@ impl MaskGenerator {
             MaskGenerator::EdgeWear => "Edge wear (world width)",
             MaskGenerator::Light => "Light (directional)",
             MaskGenerator::ColorSelect => "Color selection (ID)",
+            MaskGenerator::Anchor => "Anchor (paint layer)",
         }
     }
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|b| *b == self).unwrap() as u32
+    }
+}
+
+/// Which channel of an anchor layer an `Anchor` generator reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnchorSource {
+    /// The anchor's painted coverage (its alpha).
+    #[default]
+    Alpha,
+    /// The anchor's height channel.
+    Height,
+    /// The luminance of the anchor's color.
+    Luminance,
+}
+
+impl AnchorSource {
+    pub const ALL: [AnchorSource; 3] = [AnchorSource::Alpha, AnchorSource::Height, AnchorSource::Luminance];
+    pub fn label(self) -> &'static str {
+        match self {
+            AnchorSource::Alpha => "Alpha (painted)",
+            AnchorSource::Height => "Height",
+            AnchorSource::Luminance => "Luminance",
+        }
+    }
+    /// 0 alpha, 1 height, 2 luminance (as read by `composite.wgsl`).
     pub fn index(self) -> u32 {
         Self::ALL.iter().position(|b| *b == self).unwrap() as u32
     }
@@ -184,6 +216,10 @@ pub struct WorldGenParams {
     pub edge_width: f32,
     /// Edge wear: how much baked AO keeps occluded edges from wearing, 0..1.
     pub ao_influence: f32,
+    /// Anchor generator: the anchor paint layer whose content is read.
+    pub anchor_layer: Option<LayerId>,
+    /// Anchor generator: which channel of the anchor is read.
+    pub anchor_source: AnchorSource,
 }
 
 impl Default for WorldGenParams {
@@ -196,6 +232,8 @@ impl Default for WorldGenParams {
             light_wrap: 0.0,
             edge_width: 0.05,
             ao_influence: 0.5,
+            anchor_layer: None,
+            anchor_source: AnchorSource::Alpha,
         }
     }
 }
@@ -240,6 +278,63 @@ impl LevelsTarget {
     /// 0 color, 1 roughness, 2 metallic, 3 height (as read by `composite.wgsl`).
     pub fn index(self) -> u32 {
         Self::ALL.iter().position(|b| *b == self).unwrap() as u32
+    }
+}
+
+/// The most extra effects a layer's mask stack can hold (on top of its primary generator).
+pub const MASK_STACK_MAX: usize = 3;
+
+/// How a mask-stack effect combines with the value accumulated so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MaskOp {
+    #[default]
+    Multiply,
+    Add,
+    Subtract,
+    Max,
+    Min,
+    Replace,
+}
+
+impl MaskOp {
+    pub const ALL: [MaskOp; 6] = [MaskOp::Multiply, MaskOp::Add, MaskOp::Subtract, MaskOp::Max, MaskOp::Min, MaskOp::Replace];
+    pub fn label(self) -> &'static str {
+        match self {
+            MaskOp::Multiply => "Multiply",
+            MaskOp::Add => "Add",
+            MaskOp::Subtract => "Subtract",
+            MaskOp::Max => "Max",
+            MaskOp::Min => "Min",
+            MaskOp::Replace => "Replace",
+        }
+    }
+    /// Index as read by `composite.wgsl`.
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|b| *b == self).unwrap() as u32
+    }
+}
+
+/// One extra generator of a layer's mask stack. The stack is evaluated after the layer's
+/// primary generator: `m = combine(m, value, op)`, mixed by `opacity`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaskEffect {
+    pub generator: GeneratorParams,
+    pub world: WorldGenParams,
+    pub op: MaskOp,
+    pub opacity: f32,
+    pub enabled: bool,
+}
+
+impl Default for MaskEffect {
+    fn default() -> Self {
+        MaskEffect {
+            generator: GeneratorParams { mode: MaskGenerator::Noise, ..GeneratorParams::default() },
+            world: WorldGenParams::default(),
+            op: MaskOp::Multiply,
+            opacity: 1.0,
+            enabled: true,
+        }
     }
 }
 
@@ -486,12 +581,33 @@ pub struct Layer {
     /// Parameters of the color selection generator (`MaskGenerator::ColorSelect`).
     #[serde(default)]
     pub color_select: ColorSelectParams,
+    /// Extra generators combined with the primary one (at most `MASK_STACK_MAX`).
+    #[serde(default)]
+    pub mask_stack: Vec<MaskEffect>,
+    /// Paint layers only: this layer's content can be referenced by `Anchor` generators.
+    #[serde(default)]
+    pub anchor: bool,
 }
 
 impl Layer {
     /// Fill and adjustment layers have no pixels of their own, only a mask.
     pub fn is_mask_only(&self) -> bool {
         self.kind != LayerKind::Paint
+    }
+
+    /// The anchor layer that this layer's `Anchor` generators read: the first enabled one
+    /// in the order primary, then the stack. Every `Anchor` entry must name the same layer;
+    /// entries naming another layer evaluate to 0.
+    pub fn anchor_target(&self) -> Option<LayerId> {
+        if self.generator.mode == MaskGenerator::Anchor {
+            if let Some(id) = self.world.anchor_layer {
+                return Some(id);
+            }
+        }
+        self.mask_stack
+            .iter()
+            .filter(|e| e.enabled && e.generator.mode == MaskGenerator::Anchor)
+            .find_map(|e| e.world.anchor_layer)
     }
 }
 
@@ -702,6 +818,8 @@ impl Document {
             filter: FilterSettings::default(),
             world: WorldGenParams::default(),
             color_select: ColorSelectParams::default(),
+            mask_stack: Vec::new(),
+            anchor: false,
         }
     }
 

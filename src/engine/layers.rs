@@ -160,7 +160,7 @@ impl Engine {
         layer: &Layer,
         dst: &[&wgpu::TextureView],
     ) {
-        let bake_bg = self.bakes.composite_group(&self.device, layer, &self.ids.tex.view);
+        let bake_bg = self.gen_group(layer);
         let colors: Vec<_> = dst.iter().map(|v| color_attachment(v, None)).collect();
         let mut pass = begin_pass(enc, label, &colors, None);
         pass.set_pipeline(pipe);

@@ -18,6 +18,7 @@ mod export;
 mod layers;
 mod bake;
 mod idmask;
+mod masks;
 mod viewport;
 
 const RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
@@ -1145,10 +1146,11 @@ impl TexForgeApp {
                         }
                         Self::layer_row_prefix(ui, l, depth, thumbs, i, &mut collapse);
                         let tag = match l.kind {
+                            LayerKind::Paint if l.anchor => "paint · anchor",
                             LayerKind::Paint => "paint",
-                            LayerKind::Fill if l.generator.mode != MaskGenerator::None => "fill · gen",
+                            LayerKind::Fill if l.generator.mode != MaskGenerator::None || !l.mask_stack.is_empty() => "fill · gen",
                             LayerKind::Fill => "fill",
-                            LayerKind::Adjustment if l.generator.mode != MaskGenerator::None => "adjust · gen",
+                            LayerKind::Adjustment if l.generator.mode != MaskGenerator::None || !l.mask_stack.is_empty() => "adjust · gen",
                             LayerKind::Adjustment => "adjust",
                             LayerKind::Filter => "filter",
                             LayerKind::Folder => "folder",
@@ -1227,6 +1229,7 @@ impl TexForgeApp {
 
         let folders = self.doc.selected.map(|id| Self::folder_list(&self.doc, id)).unwrap_or_default();
         let bake_status = self.engine.bake_status();
+        let anchors = self.doc.selected.map(|id| masks::anchor_choices(&self.doc, id)).unwrap_or_default();
         if let Some(id) = self.doc.selected {
             if let Some(layer) = self.doc.layer_mut(id) {
                 ui.add_space(6.0);
@@ -1257,6 +1260,11 @@ impl TexForgeApp {
                     }
                 });
                 Self::stack_props(ui, layer, &folders);
+                if layer.kind == LayerKind::Paint {
+                    ui.checkbox(&mut layer.anchor, "Anchor").on_hover_text(
+                        "Other layers can reuse this layer's painted content through an Anchor mask generator. Keep the referencing layer above this one.",
+                    );
+                }
                 if layer.kind == LayerKind::Adjustment {
                     ui.separator();
                     ui.label("Adjust layers below");
@@ -1320,35 +1328,12 @@ impl TexForgeApp {
                     }
                     ui.separator();
                     ui.label("Mask generator");
-                    let g = &mut layer.generator;
-                    egui::ComboBox::from_id_salt("gen").selected_text(g.mode.label()).show_ui(ui, |ui| {
-                        for m in MaskGenerator::ALL {
-                            ui.selectable_value(&mut g.mode, m, m.label());
-                        }
-                    });
-                    if g.mode != MaskGenerator::None {
-                        egui::Grid::new("gen_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                            ui.label("Level");
-                            ui.add(egui::Slider::new(&mut g.level, 0.0..=1.0));
-                            ui.end_row();
-                            ui.label("Contrast");
-                            ui.add(egui::Slider::new(&mut g.contrast, 0.0..=1.0));
-                            ui.end_row();
-                            ui.label("Noise scale");
-                            ui.add(egui::Slider::new(&mut g.noise_scale, 0.5..=40.0).logarithmic(true));
-                            ui.end_row();
-                            if g.mode != MaskGenerator::Noise {
-                                ui.label("Noise amount");
-                                ui.add(egui::Slider::new(&mut g.noise_amount, 0.0..=1.0));
-                                ui.end_row();
-                            }
-                            ui.label("Invert");
-                            ui.checkbox(&mut g.invert, "");
-                            ui.end_row();
-                        });
-                        if Self::bake_generator_ui(ui, g.mode, &mut layer.world, &bake_status) {
-                            self.bake_ui.show = true;
-                        }
+                    if masks::generator_editor(ui, "gen", &mut layer.generator, &mut layer.world, &bake_status, &anchors) {
+                        self.bake_ui.show = true;
+                    }
+                    ui.separator();
+                    if masks::effects_editor(ui, &mut layer.mask_stack, &bake_status, &anchors) {
+                        self.bake_ui.show = true;
                     }
                     if layer.generator.mode == MaskGenerator::ColorSelect {
                         ui.separator();
