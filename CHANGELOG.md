@@ -23,6 +23,7 @@ All notable changes to TexForge are listed here. The format follows
 - Clone tool with a source offset set by Ctrl+click.
 - Polygon fill of a triangle, a connected mesh part, a UV island or the whole mesh, on
   content or masks, with rectangle drag for many faces.
+- Smudge (`U`) and Blur (`J`) brushes, in the 3D and 2D views, on content and masks.
 - Symmetry across X, Y and Z, lazy mouse, Shift+click straight lines, and an eyedropper.
 
 ### Layers & materials
@@ -32,9 +33,11 @@ All notable changes to TexForge are listed here. The format follows
   additive height.
 - Drag to reorder (also into and out of folders), double-click to rename, lock layers, and
   show layer thumbnails.
-- Folders blend their contents as one, with their own blend mode, opacity, mask and generator.
+- Folders blend their contents as one, with their own blend mode, opacity, mask and generator,
+  and nest inside each other.
 - Merge down and flatten, both undoable.
-- Adjustment layers: hue, saturation, brightness, contrast, roughness and metallic offsets.
+- Adjustment layers: hue, saturation, brightness, contrast, roughness and metallic offsets, and
+  Levels on color, roughness, metallic or height.
 - Filter layers: blur and sharpen.
 - Fill layers take each channel from a constant, an image (UV projection with tiling, offset
   and rotation, or triplanar) or a procedural pattern (noise, cells, fractal noise).
@@ -42,7 +45,8 @@ All notable changes to TexForge are listed here. The format follows
   in one undoable step. Six built-ins: painted metal, rusty iron, worn plastic, dusty
   surface, gold, rubber.
 - Mask generators: Edges, Cavity, Top, Noise, Gradient, AO dirt, Thickness, world-space
-  gradient, edge wear with a width in world units, and a directional Light.
+  gradient, edge wear with a width in world units, a directional Light, and Color selection
+  from the ID map.
 - Undo and redo for strokes, fills, mask operations and every layer change. History is capped
   by GPU memory (1.5 GB by default) and survives resolution changes.
 
@@ -51,6 +55,10 @@ All notable changes to TexForge are listed here. The format follows
 - Ambient occlusion and thickness bakes, computed on the GPU in the background, saved with
   the project, and used by the AO dirt and thickness generators.
 - Baked AO shades the viewport and is included in exports.
+- High → low poly normal baking from a loaded high-poly mesh, shown in the viewport, blended
+  into the exported normal map and saved with the project.
+- Color ID map from mesh parts, UV islands, file materials or a loaded ID texture, with a
+  "Color ID" view.
 
 ### Viewport
 
@@ -63,6 +71,9 @@ All notable changes to TexForge are listed here. The format follows
 - Trilinear and anisotropic mipmapped sampling, normals derived from height, a wireframe
   overlay, and views for base color, roughness, metallic, height, normal, curvature and a UV
   checker.
+- Ground plane with the mesh's shadow and an optional grid; environment turntable.
+- Drop an `.hdr`/`.exr` onto the window; display settings persist across sessions.
+- Viewport screenshots at window size, 2× or 4K.
 
 ### Files & export
 
@@ -75,7 +86,8 @@ All notable changes to TexForge are listed here. The format follows
 - Projects are `.tfproj` folders with JSON, the mesh, one PNG per layer (16-bit height), the
   images used by fills, and the baked maps. Autosave every three minutes, a recovery offer
   after a crash, an unsaved-changes guard, and a recent-projects list.
-- Meshes load from OBJ, glTF/GLB and binary FBX. The mesh can be reloaded from disk while
+- Meshes load from OBJ, glTF/GLB and FBX 7 (binary or ASCII, with pivots, geometric offsets
+  and axis settings). The mesh can be reloaded from disk while
   keeping the layers.
 - Resolution from 512 to 4096. Changing it resamples every layer.
 - Drop a mesh or a `.tfproj` folder onto the window to open it.

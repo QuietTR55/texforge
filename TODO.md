@@ -1,6 +1,6 @@
 # TexForge TODO
 
-Last updated 2026-12-11.
+Last updated 2026-12-11 (second batch).
 
 ## Done
 
@@ -26,6 +26,19 @@ import, mipmapped viewport sampling, export presets dialog, 21 tests.
       `texforge-export` CLI
 - [x] 2D UV view with painting, 3D / 2D / split layouts
 
+2026-12-11, second batch (7 feature branches, 159 tests):
+- [x] High → low poly normal baking (CPU BVH ray casts, background job, viewport, export,
+      project)
+- [x] Color ID map (mesh parts / UV islands / file materials / image) + Color selection
+      generator with pick-from-model, "Color ID" view
+- [x] Smudge and Blur brushes (3D and 2D, content and masks)
+- [x] Nested folders, Levels adjustment
+- [x] Ground plane shadow catcher + grid, .hdr/.exr drop, persisted display settings,
+      viewport screenshots, turntable
+- [x] ASCII FBX, FBX pivots / offsets / geometric transform / axis settings
+- [x] Release workflow (Linux, Windows, macOS arm64 + x86_64), CHANGELOG, headless demo
+      covers the newer features
+
 ## Needs a human
 
 Nobody has clicked through any of the new UI. Engine-side behavior is covered by tests; the
@@ -49,6 +62,13 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
       EXR opened in another tool, settings restored after reopen, FBX drop/pick, Reload mesh.
 - [ ] 2D view: split layout width/resizing, brush circle size vs. dab size, eyedropper,
       layer-mask mode, toolbar on narrow windows.
+- [ ] Second batch: High poly section of the bake window (load, bake, cancel, reopen project);
+      Color ID section + generator Pick toggle (click adds a swatch, doesn't paint); U / J
+      smudge and blur feel with a mouse and a pen (smudge uses one motion per batch); nested
+      folder drag and drop and indentation; Levels sliders; ground + grid look, turntable,
+      Save viewport image…, HDRI drop, settings restored after restart; an ASCII FBX from
+      Maya/3ds Max.
+- [ ] Release workflow has never run: try a `workflow_dispatch` run before the first tag.
 - [ ] `cargo fmt`: the code doesn't match rustfmt at any width. One big formatting commit
       (with a `rustfmt.toml`, e.g. `max_width = 130`) then `fmt --check` in CI?
 - [ ] Push and watch CI (new deps: `fbxcel`, `exr`; macOS/Windows builds).
@@ -56,36 +76,34 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
 ## Known limits of what was built
 
 - Clone and stencils don't work in the 2D view (both are defined in 3D screen space).
-- Folders don't nest; non-Normal folder blend modes are approximate for multi-layer groups.
+- Non-Normal folder blend modes are approximate for multi-layer groups. Locking a folder
+  doesn't lock its members. Folders deeper than 8 levels composite flat.
 - Merge down needs a paint layer below.
 - Thickness bake is approximate for meshes with holes; the Light generator casts no shadows.
-- FBX: binary 7.x only, no pivots/offsets. "Reload mesh" re-reads the project's own copy
+- FBX: 7.x only (FBX 6 ASCII is refused); only the XYZ rotation order is tested. "Reload mesh" re-reads the project's own copy
   once saved.
 - Smart materials exclude paint layers and hand-painted masks.
-- Fill layers have no normal-map channel (normals come from height).
-- `headless.rs` doesn't exercise any of the new features.
+- Fill layers have no normal-map channel (normals come from height plus the baked high-poly
+  normal). The high-poly bake makes normals only; GPU copy is 8-bit.
+- Smudge carries no paint between batches beyond the strength mix; blur weights roughness,
+  metallic and height by the color alpha.
+- The Color selection generator ignores level/contrast/noise.
 
 ## Next
 
 Painting
-- [ ] Smudge tool (needs per-dab feedback passes)
+- [ ] Emissive and opacity channels (paint, fill, composite, export, viewport)
 - [ ] Clone / stencil in the 2D view
 
 Layers
-- [ ] Nested folders, anchors
+- [ ] Anchors
 - [ ] Normal-map channel in the composite (image fills, painting)
 
-Viewport
-- [ ] Ground plane shadows; drop an .hdr onto the window; persist the HDRI choice
-
 Baking & meshes
-- [ ] High → low poly baking: normal, AO, curvature, ID (BVH in a storage buffer, ray cast in
-      a fragment shader)
+- [ ] High → low poly AO, curvature and ID bakes (the normal bake exists)
 - [ ] Texture sets / multiple materials per mesh, UDIMs
-- [ ] ASCII FBX
 
 Engine & quality
 - [ ] Profile 4096² painting; avoid full-screen apply/composite per dab batch (dirty rects)
-- [ ] Prebuilt release binaries (Linux/macOS/Windows) and a CHANGELOG
 
 Constraint for all of the above: render passes only, `Features::empty()`, default limits (see CLAUDE.md).
