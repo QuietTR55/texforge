@@ -78,7 +78,7 @@ struct BrushUniform {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
 struct LayerUniform {
     fill_color: [f32; 4],
     fill_vals: [f32; 4],
@@ -92,6 +92,21 @@ struct LayerUniform {
     levels: [f32; 4],
     /// Levels: output black, output white.
     levels_out: [f32; 4],
+    /// Gradient map: stop positions (8, packed two per vec4; sorted).
+    grad_pos: [[f32; 4]; 2],
+    /// Gradient map: stop colors (sRGB rgb, w unused).
+    grad_col: [[f32; 4]; 8],
+    /// Gradient map: x = stop count, y = mix (0 when off), z, w unused.
+    grad_info: [f32; 4],
+    /// Color balance: rgb shifts for the shadows, midtones and highlights (w unused).
+    balance: [[f32; 4]; 3],
+    /// x = posterize levels (0 off), y = threshold on (0/1), z = threshold level.
+    post: [f32; 4],
+    /// Inversion flags: color, roughness, metallic, height (1 = invert).
+    invert: [f32; 4],
+    /// Filters: x = noise grain (texels), y = warp feature size (texels), z = monochrome noise,
+    /// w = directional blur angle (radians).
+    fx: [f32; 4],
 }
 
 #[repr(C)]
@@ -1870,6 +1885,31 @@ fn layer_uniform(layer: &Layer) -> LayerUniform {
             layer.adjust.levels_target.index() as f32,
         ],
         levels_out: [layer.adjust.levels_out[0], layer.adjust.levels_out[1], 0.0, 0.0],
+        ..gradient_uniform(layer)
+    }
+}
+
+/// The gradient map, color balance, inversion and posterize/threshold fields of
+/// `LayerUniform` (the filter fields are set by `Engine::layer_uniform_for`).
+fn gradient_uniform(layer: &Layer) -> LayerUniform {
+    let a = &layer.adjust;
+    let stops = a.gradient_stops();
+    let mut grad_pos = [[0.0; 4]; 2];
+    let mut grad_col = [[0.0; 4]; 8];
+    for (i, s) in stops.iter().enumerate() {
+        grad_pos[i / 4][i % 4] = s.pos;
+        grad_col[i] = [s.color[0], s.color[1], s.color[2], 0.0];
+    }
+    let en = |b: bool| if b { 1.0 } else { 0.0 };
+    let b = a.balance;
+    LayerUniform {
+        grad_pos,
+        grad_col,
+        grad_info: [stops.len() as f32, if a.gradient_enabled { a.gradient_mix.clamp(0.0, 1.0) } else { 0.0 }, 0.0, 0.0],
+        balance: [[b[0][0], b[0][1], b[0][2], 0.0], [b[1][0], b[1][1], b[1][2], 0.0], [b[2][0], b[2][1], b[2][2], 0.0]],
+        post: [if a.posterize >= 2 { a.posterize as f32 } else { 0.0 }, en(a.threshold_enabled), a.threshold, 0.0],
+        invert: a.invert.map(en),
+        ..Default::default()
     }
 }
 

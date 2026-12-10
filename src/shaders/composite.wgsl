@@ -12,6 +12,13 @@ struct LayerUniform {
     adj2: vec4<f32>,        // roughness offset, metallic offset
     levels: vec4<f32>,      // levels: input black, input white, 1/gamma, target (0 color, 1 rough, 2 metal, 3 height)
     levels_out: vec4<f32>,  // levels: output black, output white
+    grad_pos: array<vec4<f32>, 2>, // gradient map: stop positions (8)
+    grad_col: array<vec4<f32>, 8>, // gradient map: stop colors (rgb)
+    grad_info: vec4<f32>,   // gradient map: stop count, mix (0 when off), _, _
+    balance: array<vec4<f32>, 3>,  // color balance: shadows, midtones, highlights (rgb)
+    post: vec4<f32>,        // posterize levels (0 off), threshold on, threshold level, _
+    invert: vec4<f32>,      // invert color, roughness, metallic, height (1 = invert)
+    fx: vec4<f32>,          // filters: noise grain, warp feature size (texels), monochrome, angle (rad)
 };
 
 fn rgb_to_hsv(c: vec3<f32>) -> vec3<f32> {
@@ -57,6 +64,70 @@ fn levels1(v: f32) -> f32 {
 
 fn levels3(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(levels1(c.x), levels1(c.y), levels1(c.z));
+}
+
+// Color ops of an adjustment layer, after HSV/BC and Levels: color balance, gradient map,
+// invert, then posterize / threshold. Luminance is Rec. 709 on the stored sRGB values, the same
+// space as the other adjustments (no linearization).
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// Color balance: shadows, midtones and highlights get the RGB shifts of their tonal range.
+// The weights are triangular in luminance (shadows: 1 at black, 0 at mid-gray; highlights: 1
+// at white, 0 at mid-gray; midtones: the rest), so they add up to 1 at every luminance.
+fn color_balance(c: vec3<f32>) -> vec3<f32> {
+    let l = clamp(luma(c), 0.0, 1.0);
+    let hi = clamp((l - 0.5) * 2.0, 0.0, 1.0);
+    let sh = clamp((0.5 - l) * 2.0, 0.0, 1.0);
+    let mid = 1.0 - sh - hi;
+    let shift = sh * lu.balance[0].rgb + mid * lu.balance[1].rgb + hi * lu.balance[2].rgb;
+    return clamp(c + shift, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn grad_pos_at(i: u32) -> f32 {
+    return lu.grad_pos[i / 4u][i % 4u];
+}
+
+// Gradient map: the luminance selects a color from the stops (piecewise linear, clamped at the
+// ends), which replaces the color by `grad_info.y` of the way.
+fn gradient_map(c: vec3<f32>) -> vec3<f32> {
+    let n = u32(lu.grad_info.x + 0.5);
+    let amt = lu.grad_info.y;
+    if (amt <= 0.0 || n < 2u) {
+        return c;
+    }
+    let t = clamp(luma(c), 0.0, 1.0);
+    var g = lu.grad_col[0].rgb;
+    if (t >= grad_pos_at(n - 1u)) {
+        g = lu.grad_col[n - 1u].rgb;
+    } else {
+        for (var i = 0u; i + 1u < n; i = i + 1u) {
+            let a = grad_pos_at(i);
+            let b = grad_pos_at(i + 1u);
+            if (t >= a && t < b) {
+                g = mix(lu.grad_col[i].rgb, lu.grad_col[i + 1u].rgb, (t - a) / max(b - a, 1e-5));
+                break;
+            }
+        }
+    }
+    return mix(c, g, amt);
+}
+
+// The color steps that follow Levels (see the comment above).
+fn color_post(c: vec3<f32>) -> vec3<f32> {
+    var o = gradient_map(color_balance(c));
+    if (lu.invert.x > 0.5) {
+        o = vec3<f32>(1.0) - o;
+    }
+    let levels = lu.post.x;
+    if (levels >= 2.0) {
+        o = min(floor(o * levels), vec3<f32>(levels - 1.0)) / (levels - 1.0);
+    }
+    if (lu.post.y > 0.5) {
+        o = vec3<f32>(step(lu.post.z, luma(o)));
+    }
+    return o;
 }
 
 @group(0) @binding(0) var<uniform> lu: LayerUniform;
@@ -286,6 +357,7 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> CompOut {
         if (tgt == 0u) {
             adj = levels3(adj);
         }
+        adj = color_post(adj);
         o.o0 = vec4<f32>(mix(c0.rgb, adj, mask), union_alpha(c0.a, mask));
         var ar = clamp(c1.x + lu.adj2.x, 0.0, 1.0);
         var am = clamp(c1.y + lu.adj2.y, 0.0, 1.0);
@@ -293,6 +365,9 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> CompOut {
         if (tgt == 1u) { ar = levels1(ar); }
         if (tgt == 2u) { am = levels1(am); }
         if (tgt == 3u) { ah = levels1(ah); }
+        if (lu.invert.y > 0.5) { ar = 1.0 - ar; }
+        if (lu.invert.z > 0.5) { am = 1.0 - am; }
+        if (lu.invert.w > 0.5) { ah = 1.0 - ah; }
         o.o1 = vec4<f32>(mix(c1.x, ar, mask), mix(c1.y, am, mask), mix(c1.z, ah, mask), 1.0);
         return o;
     }

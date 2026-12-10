@@ -58,9 +58,9 @@ fn fs_group_end(@builtin(position) frag: vec4<f32>) -> CompOut {
 // background doesn't bleed into the islands. Radius in texels is lu.adj.y; the kernel takes at
 // most 32 taps per side and strides past that.
 
-fn blur_axis(p: vec2<i32>, dir: vec2<i32>, use_layer: bool) -> array<vec4<f32>, 2> {
+// Gaussian blur along `dir` (texels, may be fractional) over `radius` texels either side.
+fn blur_line(p: vec2<i32>, dir: vec2<f32>, radius: f32, use_layer: bool) -> array<vec4<f32>, 2> {
     let dims = textureDimensions(bake0);
-    let radius = max(lu.adj.y, 0.0);
     var taps = i32(min(ceil(radius), 32.0));
     var step = 1.0;
     if (radius > 32.0) {
@@ -72,7 +72,7 @@ fn blur_axis(p: vec2<i32>, dir: vec2<i32>, use_layer: bool) -> array<vec4<f32>, 
     var sum1 = vec4<f32>(0.0);
     var wsum = 0.0;
     for (var i = -taps; i <= taps; i = i + 1) {
-        let off = vec2<i32>(i32(round(f32(i) * step))) * dir;
+        let off = vec2<i32>(round(f32(i) * step * dir));
         let q = tex_clamp(p + off, dims);
         if (textureLoad(bake0, q, 0).a < 0.5) {
             continue;
@@ -95,6 +95,109 @@ fn blur_axis(p: vec2<i32>, dir: vec2<i32>, use_layer: bool) -> array<vec4<f32>, 
         return array<vec4<f32>, 2>(textureLoad(prev0, p, 0), textureLoad(prev1, p, 0));
     }
     return array<vec4<f32>, 2>(sum0 / wsum, sum1 / wsum);
+}
+
+fn blur_axis(p: vec2<i32>, dir: vec2<i32>, use_layer: bool) -> array<vec4<f32>, 2> {
+    return blur_line(p, vec2<f32>(dir), max(lu.adj.y, 0.0), use_layer);
+}
+
+// Writes a filtered result over the stack below: each enabled channel is mixed with the
+// filtered value by the mask (the same rule as the blur's second pass).
+fn filtered_out(c0: vec4<f32>, c1: vec4<f32>, f0: vec3<f32>, f1: vec3<f32>, mask: f32) -> CompOut {
+    var o: CompOut;
+    o.o0 = vec4<f32>(mix(c0.rgb, f0, mask * lu.fill_color.a), c0.a);
+    o.o1 = vec4<f32>(
+        mix(c1.x, f1.x, mask * lu.fill_en.x),
+        mix(c1.y, f1.y, mask * lu.fill_en.y),
+        mix(c1.z, f1.z, mask * lu.fill_en.z),
+        1.0
+    );
+    return o;
+}
+
+// ---- Noise ------------------------------------------------------------------------------
+// Deterministic per-cell grain in -1..1: an integer hash of the cell, so every composite gives
+// the same texels. Cells are lu.fx.x texels wide. Monochrome: all channels share one value.
+// Amount: lu.adj.z (0..1). Channels: lu.fill_color.a, lu.fill_en.xyz as for blur.
+
+fn grain_hash(c: vec2<i32>, salt: u32) -> f32 {
+    var h = ((bitcast<u32>(c.x) * 0x27d4eb2du) ^ (bitcast<u32>(c.y) * 0x165667b1u)) ^ (salt * 0x9e3779b9u);
+    h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+    h = (h ^ (h >> 12u)) * 0x297a2d39u;
+    h = h ^ (h >> 15u);
+    return f32(h) / 4294967296.0 * 2.0 - 1.0;
+}
+
+// Channel k: 0-2 color rgb, 3 roughness, 4 metallic, 5 height.
+fn grain(cell: vec2<i32>, k: u32, mono: bool) -> f32 {
+    return grain_hash(cell, select(k, 0u, mono));
+}
+
+@fragment
+fn fs_noise(@builtin(position) frag: vec4<f32>) -> CompOut {
+    let p = vec2<i32>(frag.xy);
+    let c0 = textureLoad(prev0, p, 0);
+    let c1 = textureLoad(prev1, p, 0);
+    let cell = vec2<i32>(floor(vec2<f32>(p) / lu.fx.x));
+    let mono = lu.fx.z > 0.5;
+    let amt = lu.adj.z;
+    let mask = textureLoad(layer_mask, p, 0).r * lu.params.z * generator(p);
+    let f0 = clamp(c0.rgb + amt * vec3<f32>(grain(cell, 0u, mono), grain(cell, 1u, mono), grain(cell, 2u, mono)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let f1 = clamp(c1.xyz + amt * vec3<f32>(grain(cell, 3u, mono), grain(cell, 4u, mono), grain(cell, 5u, mono)), vec3<f32>(0.0), vec3<f32>(1.0));
+    return filtered_out(c0, c1, f0, f1, mask);
+}
+
+// ---- Warp -------------------------------------------------------------------------------
+// Each texel reads the stack below from a displaced position: two smooth noise fields (feature
+// size lu.fx.y texels) give the displacement, of up to lu.adj.y texels. The read is a bilinear
+// blend weighted by the coverage (bake0 alpha), so content is not pulled across UV islands from
+// empty texels, and a texel with no covered neighbours keeps its value.
+
+@fragment
+fn fs_warp(@builtin(position) frag: vec4<f32>) -> CompOut {
+    let p = vec2<i32>(frag.xy);
+    let dims = vec2<i32>(textureDimensions(bake0));
+    let c0 = textureLoad(prev0, p, 0);
+    let c1 = textureLoad(prev1, p, 0);
+    let q = vec2<f32>(p) / lu.fx.y;
+    let d = vec2<f32>(value_noise(vec3<f32>(q, 0.0)), value_noise(vec3<f32>(q + vec2<f32>(17.3, 5.1), 0.0))) * 2.0 - 1.0;
+    let src = vec2<f32>(p) + d * lu.adj.y;
+    let base = floor(src);
+    let f = src - base;
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var j = 0; j < 2; j = j + 1) {
+        for (var i = 0; i < 2; i = i + 1) {
+            let t = clamp(vec2<i32>(base) + vec2<i32>(i, j), vec2<i32>(0), dims - vec2<i32>(1));
+            let w = select(1.0 - f.x, f.x, i == 1) * select(1.0 - f.y, f.y, j == 1) * textureLoad(bake0, t, 0).a;
+            acc0 = acc0 + w * textureLoad(prev0, t, 0);
+            acc1 = acc1 + w * textureLoad(prev1, t, 0);
+            wsum = wsum + w;
+        }
+    }
+    var w0 = c0;
+    var w1 = c1;
+    if (wsum > 1e-6) {
+        w0 = acc0 / wsum;
+        w1 = acc1 / wsum;
+    }
+    let mask = textureLoad(layer_mask, p, 0).r * lu.params.z * generator(p);
+    return filtered_out(c0, c1, w0.rgb, w1.xyz, mask);
+}
+
+// ---- Directional blur -------------------------------------------------------------------
+// Blur along the angle lu.fx.w (radians) over lu.adj.y texels. One pass over the stack below.
+
+@fragment
+fn fs_dir_blur(@builtin(position) frag: vec4<f32>) -> CompOut {
+    let p = vec2<i32>(frag.xy);
+    let c0 = textureLoad(prev0, p, 0);
+    let c1 = textureLoad(prev1, p, 0);
+    let dir = vec2<f32>(cos(lu.fx.w), sin(lu.fx.w));
+    let b = blur_line(p, dir, max(lu.adj.y, 0.0), false);
+    let mask = textureLoad(layer_mask, p, 0).r * lu.params.z * generator(p);
+    return filtered_out(c0, c1, b[0].rgb, b[1].xyz, mask);
 }
 
 // Horizontal pass: prev0/1 -> scratch.
@@ -176,13 +279,12 @@ fn fs_merge_ab(@builtin(position) frag: vec4<f32>) -> MergeABOut {
     var o: MergeABOut;
     if (lu.params.x > 1.5) {
         // Adjustment layer: change what the paint layer holds.
-        o.a = vec4<f32>(mix(ba.rgb, adjust_color(ba.rgb), sm), bca);
-        o.b = vec4<f32>(
-            mix(bb.x, clamp(bb.x + lu.adj2.x, 0.0, 1.0), sm),
-            mix(bb.y, clamp(bb.y + lu.adj2.y, 0.0, 1.0), sm),
-            bra,
-            bma
-        );
+        o.a = vec4<f32>(mix(ba.rgb, color_post(adjust_color(ba.rgb)), sm), bca);
+        var nr = clamp(bb.x + lu.adj2.x, 0.0, 1.0);
+        var nm = clamp(bb.y + lu.adj2.y, 0.0, 1.0);
+        if (lu.invert.y > 0.5) { nr = 1.0 - nr; }
+        if (lu.invert.z > 0.5) { nm = 1.0 - nm; }
+        o.b = vec4<f32>(mix(bb.x, nr, sm), mix(bb.y, nm, sm), bra, bma);
         return o;
     }
     var col = lu.fill_color.rgb;
@@ -224,7 +326,9 @@ fn fs_merge_h(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let bh = textureLoad(prev0, p, 0);
     let ba = bh.y * bm;
     if (lu.params.x > 1.5) {
-        return vec4<f32>(bh.x, ba, 0.0, 1.0);
+        var nh = bh.x;
+        if (lu.invert.w > 0.5) { nh = 1.0 - nh; }
+        return vec4<f32>(mix(bh.x, nh, merge_mask(p)), ba, 0.0, 1.0);
     }
     var height = lu.fill_vals.z;
     var height_a = lu.fill_en.z;

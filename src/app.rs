@@ -16,6 +16,7 @@ mod uvview;
 mod materials;
 mod export;
 mod layers;
+mod adjust2;
 mod bake;
 mod idmask;
 mod viewport;
@@ -1307,6 +1308,9 @@ impl TexForgeApp {
                         ui.add(egui::Slider::new(&mut a.levels_out[1], 0.0..=1.0));
                         ui.end_row();
                     });
+                    ui.add_space(4.0);
+                    Self::adjust_more_ui(ui, a);
+                    ui.add_space(4.0);
                     if ui.button("Reset").clicked() {
                         *a = Adjustments::default();
                     }

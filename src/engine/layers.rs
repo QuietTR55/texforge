@@ -16,6 +16,9 @@ struct LayerPipes {
     group_end: wgpu::RenderPipeline,
     blur_h: wgpu::RenderPipeline,
     blur_v: wgpu::RenderPipeline,
+    noise: wgpu::RenderPipeline,
+    warp: wgpu::RenderPipeline,
+    dir_blur: wgpu::RenderPipeline,
     merge_ab: wgpu::RenderPipeline,
     merge_h: wgpu::RenderPipeline,
     flatten: wgpu::RenderPipeline,
@@ -34,7 +37,7 @@ pub(super) struct LayerState {
     /// Scratch pairs for the members of folders, one level per folder depth (`group[d]` holds
     /// the members of the folders at depth `d`). Allocated as deep as the document needs.
     group: Vec<[[Tex; 2]; 2]>,
-    /// Intermediate of the separable blur, allocated with the first filter layer.
+    /// Intermediate of the separable blur (Blur and Sharpen), allocated with the first filter layer.
     scratch: Option<[Tex; 2]>,
     locked: HashSet<LayerId>,
     thumbs: HashMap<LayerId, Thumb>,
@@ -57,6 +60,9 @@ impl LayerState {
             group_end: pipe("group_end", "fs_group_end", &mat2),
             blur_h: pipe("blur_h", "fs_blur_h", &mat2),
             blur_v: pipe("blur_v", "fs_blur_v", &mat2),
+            noise: pipe("noise", "fs_noise", &mat2),
+            warp: pipe("warp", "fs_warp", &mat2),
+            dir_blur: pipe("dir_blur", "fs_dir_blur", &mat2),
             merge_ab: pipe("merge_ab", "fs_merge_ab", &[target(FMT_A), target(FMT_B)]),
             merge_h: pipe("merge_h", "fs_merge_h", &[target(FMT_H)]),
             flatten: pipe("flatten", "fs_flatten", &[target(FMT_A), target(FMT_B), target(FMT_H)]),
@@ -174,7 +180,18 @@ impl Engine {
         let mut lu = layer_uniform(layer);
         if layer.kind == LayerKind::Filter {
             let f = &layer.filter;
-            lu.adj = [(f.kind == crate::document::FilterKind::Sharpen) as u32 as f32, f.radius * self.res as f32 / 1024.0, f.strength, 0.0];
+            let px = |v: f32| v * self.res as f32 / 1024.0;
+            use crate::document::FilterKind;
+            let kind = match f.kind {
+                FilterKind::Blur => 0.0,
+                FilterKind::Sharpen => 1.0,
+                FilterKind::Noise => 2.0,
+                FilterKind::Warp => 3.0,
+                FilterKind::DirectionalBlur => 4.0,
+            };
+            lu.adj = [kind, px(f.radius), f.strength, 0.0];
+            // Grain and warp features are at least a texel.
+            lu.fx = [px(f.noise_scale).max(1.0), px(f.warp_scale).max(1.0), f.monochrome as u32 as f32, f.angle.to_radians()];
         }
         lu
     }
@@ -279,10 +296,21 @@ impl Engine {
 
     /// Blur / sharpen of `src` into `dst`.
     fn filter_pass(&self, enc: &mut wgpu::CommandEncoder, layer: &Layer, gpu: &LayerGpu, src: [&wgpu::TextureView; 2], dst: [&wgpu::TextureView; 2]) {
-        let Some(scratch) = &self.lx.scratch else { return };
         self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&self.layer_uniform_for(layer)));
         let h = Inputs { prev: src, a: src[0], b: src[1], h: src[0], mask: &gpu.mask.view };
         let bg = self.inputs_bind_group(&gpu.uniform, &h);
+        // Noise, warp and directional blur read the stack below in one pass.
+        let single = match layer.filter.kind {
+            crate::document::FilterKind::Noise => Some((&self.lx.pipes.noise, "noise")),
+            crate::document::FilterKind::Warp => Some((&self.lx.pipes.warp, "warp")),
+            crate::document::FilterKind::DirectionalBlur => Some((&self.lx.pipes.dir_blur, "dir_blur")),
+            crate::document::FilterKind::Blur | crate::document::FilterKind::Sharpen => None,
+        };
+        if let Some((pipe, label)) = single {
+            self.full_pass(enc, label, pipe, &bg, layer, &dst);
+            return;
+        }
+        let Some(scratch) = &self.lx.scratch else { return };
         self.full_pass(enc, "blur_h", &self.lx.pipes.blur_h, &bg, layer, &[&scratch[0].view, &scratch[1].view]);
         let v = Inputs { prev: src, a: &scratch[0].view, b: &scratch[1].view, h: src[0], mask: &gpu.mask.view };
         let bg = self.inputs_bind_group(&gpu.uniform, &v);

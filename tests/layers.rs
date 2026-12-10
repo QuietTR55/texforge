@@ -367,7 +367,7 @@ fn blur_and_sharpen_filter_layers() {
     let plain = material(&mut engine, &doc);
 
     let mut blur = doc.new_layer(LayerKind::Filter);
-    blur.filter = FilterSettings { kind: FilterKind::Blur, radius: 40.0, strength: 1.0 };
+    blur.filter = FilterSettings { kind: FilterKind::Blur, radius: 40.0, strength: 1.0, ..Default::default() };
     let blur_id = push(&mut engine, &mut doc, blur);
     let blurred = material(&mut engine, &doc);
     let (r0, r1) = (roughness_of(&plain), roughness_of(&blurred));
@@ -389,7 +389,7 @@ fn blur_and_sharpen_filter_layers() {
 
     // Sharpen adds contrast to a blurred input: blur, then sharpen on top.
     let mut sharp = doc.new_layer(LayerKind::Filter);
-    sharp.filter = FilterSettings { kind: FilterKind::Sharpen, radius: 20.0, strength: 2.0 };
+    sharp.filter = FilterSettings { kind: FilterKind::Sharpen, radius: 20.0, strength: 2.0, ..Default::default() };
     push(&mut engine, &mut doc, sharp);
     let sharpened = material(&mut engine, &doc);
     assert!(roughness_of(&sharpened) > r1 * 1.2, "sharpen restores detail: {r1} -> {}", roughness_of(&sharpened));
@@ -456,7 +456,7 @@ fn layer_fields_round_trip_in_projects_and_default_for_old_files() {
     let mut filter = doc.new_layer(LayerKind::Filter);
     filter.parent = Some(fid);
     filter.locked = true;
-    filter.filter = FilterSettings { kind: FilterKind::Sharpen, radius: 9.5, strength: 2.5 };
+    filter.filter = FilterSettings { kind: FilterKind::Sharpen, radius: 9.5, strength: 2.5, ..Default::default() };
     filter.fill.enabled = [true, false, true, true];
     push(&mut engine, &mut doc, filter);
     let dir = std::env::temp_dir().join(format!("texforge-layers-{}", std::process::id()));
