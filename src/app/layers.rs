@@ -162,9 +162,40 @@ impl TexForgeApp {
                     }
                 });
                 ui.end_row();
-                ui.label("Radius");
-                ui.add(egui::Slider::new(&mut f.radius, 0.5..=40.0).logarithmic(true));
-                ui.end_row();
+                match f.kind {
+                    FilterKind::Blur | FilterKind::Sharpen => {
+                        ui.label("Radius");
+                        ui.add(egui::Slider::new(&mut f.radius, 0.5..=40.0).logarithmic(true));
+                        ui.end_row();
+                    }
+                    FilterKind::DirectionalBlur => {
+                        ui.label("Length");
+                        ui.add(egui::Slider::new(&mut f.radius, 0.5..=40.0).logarithmic(true));
+                        ui.end_row();
+                        ui.label("Angle");
+                        ui.add(egui::Slider::new(&mut f.angle, -180.0..=180.0).suffix("°"));
+                        ui.end_row();
+                    }
+                    FilterKind::Warp => {
+                        ui.label("Amount");
+                        ui.add(egui::Slider::new(&mut f.radius, 0.5..=40.0).logarithmic(true).suffix(" px@1024"));
+                        ui.end_row();
+                        ui.label("Feature size");
+                        ui.add(egui::Slider::new(&mut f.warp_scale, 8.0..=256.0).logarithmic(true).suffix(" px@1024"));
+                        ui.end_row();
+                    }
+                    FilterKind::Noise => {
+                        ui.label("Amount");
+                        ui.add(egui::Slider::new(&mut f.strength, 0.0..=1.0));
+                        ui.end_row();
+                        ui.label("Grain size");
+                        ui.add(egui::Slider::new(&mut f.noise_scale, 1.0..=16.0).logarithmic(true).suffix(" px@1024"));
+                        ui.end_row();
+                        ui.label("");
+                        ui.checkbox(&mut f.monochrome, "Monochrome");
+                        ui.end_row();
+                    }
+                }
                 if f.kind == FilterKind::Sharpen {
                     ui.label("Strength");
                     ui.add(egui::Slider::new(&mut f.strength, 0.0..=4.0));

@@ -172,7 +172,7 @@ fn extra_features(out: &Path) -> Result<()> {
     let mut blur = doc.new_layer(LayerKind::Filter);
     blur.name = "Blur".into();
     blur.parent = Some(fid);
-    blur.filter = FilterSettings { kind: FilterKind::Blur, radius: 40.0, strength: 1.0 };
+    blur.filter = FilterSettings { kind: FilterKind::Blur, radius: 40.0, strength: 1.0, ..Default::default() };
     push_layer(&mut e, &mut doc, blur);
     e.composite(&doc);
     let diff = material_diff(&before, &e.read_material());

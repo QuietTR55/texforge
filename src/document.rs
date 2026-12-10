@@ -26,14 +26,23 @@ pub enum LayerKind {
 pub enum FilterKind {
     Blur,
     Sharpen,
+    /// Per-texel grain added to the enabled channels.
+    Noise,
+    /// Displaces the lookup of the layers below by a smooth noise vector field.
+    Warp,
+    /// Blur along one angle only.
+    DirectionalBlur,
 }
 
 impl FilterKind {
-    pub const ALL: [FilterKind; 2] = [FilterKind::Blur, FilterKind::Sharpen];
+    pub const ALL: [FilterKind; 5] = [FilterKind::Blur, FilterKind::Sharpen, FilterKind::Noise, FilterKind::Warp, FilterKind::DirectionalBlur];
     pub fn label(self) -> &'static str {
         match self {
             FilterKind::Blur => "Blur",
             FilterKind::Sharpen => "Sharpen",
+            FilterKind::Noise => "Noise",
+            FilterKind::Warp => "Warp",
+            FilterKind::DirectionalBlur => "Directional blur",
         }
     }
 }
@@ -46,13 +55,23 @@ pub struct FilterSettings {
     pub kind: FilterKind,
     /// Blur radius in texels, at a 1024 texture (it scales with the resolution).
     pub radius: f32,
-    /// Sharpen amount (unused by blur).
+    /// Sharpen amount, and the noise amount (0..1) for Noise.
     pub strength: f32,
+    /// Noise: one grain value shared by the channels (true) or one per channel.
+    pub monochrome: bool,
+    /// Directional blur: direction in degrees (0 = along +U, 90 = along +V).
+    pub angle: f32,
+    /// Noise: grain size in texels at a 1024 texture.
+    pub noise_scale: f32,
+    /// Warp: size of the noise features in texels at a 1024 texture.
+    pub warp_scale: f32,
 }
 
+// Blur and Warp / Directional blur take their extent from `radius` (texels at 1024: the blur
+// radius, the warp displacement, the directional blur length). See `layer_uniform_for`.
 impl Default for FilterSettings {
     fn default() -> Self {
-        FilterSettings { kind: FilterKind::Blur, radius: 6.0, strength: 1.0 }
+        FilterSettings { kind: FilterKind::Blur, radius: 6.0, strength: 1.0, monochrome: true, angle: 0.0, noise_scale: 2.0, warp_scale: 96.0 }
     }
 }
 
@@ -288,7 +307,68 @@ pub struct Adjustments {
     pub levels_out: [f32; 2],
     /// Levels: the channel the levels apply to.
     pub levels_target: LevelsTarget,
+    /// Gradient map is applied (off = no change).
+    pub gradient_enabled: bool,
+    /// Gradient map: how much of the mapped color replaces the original (0..1).
+    pub gradient_mix: f32,
+    /// Gradient map: the stops; only the first `gradient_count` are used (2..=8).
+    pub gradient: [GradientStop; MAX_GRADIENT_STOPS],
+    pub gradient_count: usize,
+    /// Color balance: RGB shifts (−1..1, added to 0..1 colors) for the shadows, midtones and
+    /// highlights. Zero = neutral.
+    pub balance: [[f32; 3]; 3],
+    /// Invert per channel: color, roughness, metallic, height.
+    pub invert: [bool; 4],
+    /// Posterize to this many levels per color channel. 0 = off.
+    pub posterize: u32,
+    /// Threshold the color to black or white at `threshold` (luminance).
+    pub threshold_enabled: bool,
+    pub threshold: f32,
 }
+
+/// Upper limit of the gradient map's stops (the shader holds this many).
+pub const MAX_GRADIENT_STOPS: usize = 8;
+
+/// One stop of a gradient map: a position on the 0..1 luminance axis and a color (sRGB).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GradientStop {
+    pub pos: f32,
+    pub color: [f32; 3],
+}
+
+impl Adjustments {
+    /// The gradient stops in use, sorted by position.
+    pub fn gradient_stops(&self) -> Vec<GradientStop> {
+        let n = self.gradient_count.clamp(2, MAX_GRADIENT_STOPS);
+        let mut s = self.gradient[..n].to_vec();
+        s.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+        s
+    }
+
+    /// The gradient map at luminance `t` (0..1), piecewise linear between the sorted stops and
+    /// clamped to the first and last stop outside them. This is the same evaluation the
+    /// composite shader does, so UI previews match the result.
+    pub fn gradient_at(&self, t: f32) -> [f32; 3] {
+        let s = self.gradient_stops();
+        if t <= s[0].pos {
+            return s[0].color;
+        }
+        for w in s.windows(2) {
+            if t <= w[1].pos {
+                let k = (t - w[0].pos) / (w[1].pos - w[0].pos).max(1e-5);
+                return [0, 1, 2].map(|i| w[0].color[i] + (w[1].color[i] - w[0].color[i]) * k);
+            }
+        }
+        s[s.len() - 1].color
+    }
+}
+
+/// Stops of the default gradient: black at 0, white at 1.
+const DEFAULT_GRADIENT: [GradientStop; MAX_GRADIENT_STOPS] = {
+    let mut g = [GradientStop { pos: 0.0, color: [0.0; 3] }; MAX_GRADIENT_STOPS];
+    g[1] = GradientStop { pos: 1.0, color: [1.0; 3] };
+    g
+};
 
 impl Default for Adjustments {
     fn default() -> Self {
@@ -303,6 +383,15 @@ impl Default for Adjustments {
             levels_gamma: 1.0,
             levels_out: [0.0, 1.0],
             levels_target: LevelsTarget::Color,
+            gradient_enabled: false,
+            gradient_mix: 1.0,
+            gradient: DEFAULT_GRADIENT,
+            gradient_count: 2,
+            balance: [[0.0; 3]; 3],
+            invert: [false; 4],
+            posterize: 0,
+            threshold_enabled: false,
+            threshold: 0.5,
         }
     }
 }
