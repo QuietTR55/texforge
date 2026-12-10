@@ -306,7 +306,7 @@ impl TexForgeApp {
             st.params.center = [rect.width() / 2.0, rect.height() / 2.0];
             st.placed = true;
         }
-        let held = ctx.input(|i| i.key_down(Key::S) && !i.modifiers.command);
+        let held = self.prefs_ui.capture.is_none() && ctx.input(|i| self.keymap.held(Action::Stencil, i));
         if !held || !st.enabled || !(resp.hovered() || resp.dragged()) {
             return false;
         }

@@ -89,12 +89,12 @@ impl TexForgeApp {
 
     /// F2 / F3 / F4 pick 3D / 2D / split (F1 is the help window).
     fn layout_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() || self.confirm.is_some() || self.recovery_offer.is_some() {
+        if ctx.egui_wants_keyboard_input() || self.confirm.is_some() || self.recovery_offer.is_some() || self.new_dialog.is_some() || self.prefs_ui.capture.is_some() {
             return;
         }
         ctx.input(|i| {
-            for (key, l) in [(Key::F2, ViewLayout::ThreeD), (Key::F3, ViewLayout::TwoD), (Key::F4, ViewLayout::Split)] {
-                if i.key_pressed(key) {
+            for (action, l) in [(Action::Layout3d, ViewLayout::ThreeD), (Action::Layout2d, ViewLayout::TwoD), (Action::LayoutSplit, ViewLayout::Split)] {
+                if self.keymap.matches(action, i) {
                     self.uv.layout = l;
                 }
             }
@@ -148,7 +148,7 @@ impl TexForgeApp {
         let (px_w, px_h) = (((rect.width() * ppp).round() as u32).max(8), ((rect.height() * ppp).round() as u32).max(8));
         let res = self.engine.res;
         if !self.uv.stroking {
-            if !self.uv.fitted || (resp.hovered() && ctx.input(|i| i.key_pressed(Key::Home))) {
+            if !self.uv.fitted || (resp.hovered() && ctx.input(|i| self.keymap.matches(Action::FrameHome, i))) {
                 self.uv.view = UvView::fit(px_w, px_h);
                 self.uv.fitted = true;
             }
@@ -156,8 +156,10 @@ impl TexForgeApp {
             self.uv.view.height = px_h;
         }
 
-        let (alt, scroll, pointer, space, shift) =
-            ctx.input(|i| (i.modifiers.alt, i.smooth_scroll_delta.y, i.pointer.clone(), i.key_down(Key::Space), i.modifiers.shift));
+        let (alt, scroll, pointer, space, shift) = ctx.input(|i| {
+            let space = self.prefs_ui.capture.is_none() && self.keymap.held(Action::PanHold, i);
+            (i.modifiers.alt, i.smooth_scroll_delta.y, i.pointer.clone(), space, i.modifiers.shift)
+        });
         let to_px = |p: Pos2| Pos2::new((p.x - rect.min.x) * ppp, (p.y - rect.min.y) * ppp);
         let hover_pos = pointer.hover_pos().filter(|p| rect.contains(*p));
 
