@@ -304,7 +304,7 @@ pub fn base64_decode(text: &str) -> Result<Vec<u8>> {
 fn fill(d: &mut Document, name: &str, color: [f32; 3], roughness: f32, metallic: f32) -> Layer {
     let mut l = d.new_layer(LayerKind::Fill);
     l.name = name.into();
-    l.fill = Material { color, roughness, metallic, height: 0.5, enabled: [true, true, true, false] };
+    l.fill = Material { color, roughness, metallic, height: 0.5, enabled: [true, true, true, false], ..Default::default() };
     l
 }
 

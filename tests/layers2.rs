@@ -28,7 +28,7 @@ fn push(engine: &mut Engine, doc: &mut Document, layer: Layer) -> LayerId {
 
 fn fill(doc: &mut Document, color: [f32; 3]) -> Layer {
     let mut l = doc.new_layer(LayerKind::Fill);
-    l.fill = Material { color, roughness: 0.3, metallic: 0.2, height: 0.5, enabled: [true, true, true, false] };
+    l.fill = Material { color, roughness: 0.3, metallic: 0.2, height: 0.5, enabled: [true, true, true, false], ..Default::default() };
     l
 }
 

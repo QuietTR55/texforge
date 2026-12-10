@@ -351,7 +351,7 @@ fn sample_material_reads_the_composite() {
     let mut engine = Engine::new(device, queue, mesh, 64);
     let mut doc = Document::default();
     let mut fill = doc.new_layer(LayerKind::Fill);
-    fill.fill = Material { color: [0.2, 0.6, 0.9], roughness: 0.3, metallic: 1.0, height: 0.5, enabled: [true; 4] };
+    fill.fill = Material { color: [0.2, 0.6, 0.9], roughness: 0.3, metallic: 1.0, height: 0.5, enabled: [true; 4], ..Default::default() };
     engine.add_layer(&fill);
     doc.layers.push(fill);
     engine.composite(&doc);
@@ -515,7 +515,7 @@ fn adjustment_layers_change_the_layers_below() {
     let mut engine = Engine::new(device, queue, mesh, 64);
     let mut doc = Document::default();
     let mut base = doc.new_layer(LayerKind::Fill);
-    base.fill = Material { color: [0.8, 0.2, 0.2], roughness: 0.4, metallic: 0.0, height: 0.5, enabled: [true; 4] };
+    base.fill = Material { color: [0.8, 0.2, 0.2], roughness: 0.4, metallic: 0.0, height: 0.5, enabled: [true; 4], ..Default::default() };
     let adj = doc.new_layer(LayerKind::Adjustment);
     engine.add_layer(&base);
     engine.add_layer(&adj);

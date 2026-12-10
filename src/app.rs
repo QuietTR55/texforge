@@ -234,7 +234,7 @@ impl TexForgeApp {
     fn default_layers(&mut self) {
         let mut base = self.doc.new_layer(LayerKind::Fill);
         base.name = "Base material".into();
-        base.fill = Material { color: [0.5, 0.5, 0.5], roughness: 0.55, metallic: 0.0, height: 0.5, enabled: [true, true, true, false] };
+        base.fill = Material { color: [0.5, 0.5, 0.5], roughness: 0.55, metallic: 0.0, height: 0.5, enabled: [true, true, true, false], ..Default::default() };
         self.engine.add_layer(&base);
         self.doc.layers.push(base);
         let paint = self.doc.new_layer(LayerKind::Paint);

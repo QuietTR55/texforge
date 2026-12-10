@@ -126,7 +126,7 @@ fn checker_png() -> Result<Vec<u8>> {
 fn extra_features(out: &Path) -> Result<()> {
     let cam = OrbitCamera::default();
     let view = ViewSettings::default();
-    let gold = Material { color: [1.0, 0.77, 0.34], roughness: 0.22, metallic: 1.0, height: 0.75, enabled: [true; 4] };
+    let gold = Material { color: [1.0, 0.77, 0.34], roughness: 0.22, metallic: 1.0, height: 0.75, enabled: [true; 4], ..Default::default() };
     let brush = Brush { radius: 28.0, hardness: 0.6, material: gold, ..Brush::default() };
     let quick = || BakeSettings { samples: 128, depth_size: 512, ..BakeSettings::default() };
 
@@ -146,7 +146,7 @@ fn extra_features(out: &Path) -> Result<()> {
     let mut doc = Document::default();
     let mut dirt = doc.new_layer(LayerKind::Fill);
     dirt.name = "AO dirt".into();
-    dirt.fill = Material { color: [0.2, 0.17, 0.13], roughness: 0.9, metallic: 0.0, height: 0.5, enabled: [true, true, true, false] };
+    dirt.fill = Material { color: [0.2, 0.17, 0.13], roughness: 0.9, metallic: 0.0, height: 0.5, enabled: [true, true, true, false], ..Default::default() };
     dirt.generator = GeneratorParams { mode: MaskGenerator::AoDirt, level: 0.7, contrast: 0.9, noise_scale: 6.0, noise_amount: 0.0, invert: false };
     push_layer(&mut e, &mut doc, dirt);
     e.composite(&doc);
@@ -164,7 +164,7 @@ fn extra_features(out: &Path) -> Result<()> {
     let mut noise = doc.new_layer(LayerKind::Fill);
     noise.name = "Noise".into();
     noise.parent = Some(fid);
-    noise.fill = Material { color: [0.8, 0.3, 0.1], roughness: 0.4, metallic: 0.0, height: 0.5, enabled: [true, true, true, false] };
+    noise.fill = Material { color: [0.8, 0.3, 0.1], roughness: 0.4, metallic: 0.0, height: 0.5, enabled: [true, true, true, false], ..Default::default() };
     noise.generator = GeneratorParams { mode: MaskGenerator::Noise, level: 0.5, contrast: 0.8, noise_scale: 14.0, noise_amount: 1.0, invert: false };
     push_layer(&mut e, &mut doc, noise);
     e.composite(&doc);
@@ -333,14 +333,14 @@ fn main() -> Result<()> {
     // 1. Red paint base
     let mut base = doc.new_layer(LayerKind::Fill);
     base.name = "Red paint".into();
-    base.fill = Material { color: [0.55, 0.07, 0.05], roughness: 0.42, metallic: 0.0, height: 0.5, enabled: [true, true, true, false] };
+    base.fill = Material { color: [0.55, 0.07, 0.05], roughness: 0.42, metallic: 0.0, height: 0.5, enabled: [true, true, true, false], ..Default::default() };
     engine.add_layer(&base);
     doc.layers.push(base);
 
     // 2. Edge wear: bare steel on convex edges
     let mut wear = doc.new_layer(LayerKind::Fill);
     wear.name = "Edge wear".into();
-    wear.fill = Material { color: [0.62, 0.62, 0.63], roughness: 0.3, metallic: 1.0, height: 0.5, enabled: [true, true, true, false] };
+    wear.fill = Material { color: [0.62, 0.62, 0.63], roughness: 0.3, metallic: 1.0, height: 0.5, enabled: [true, true, true, false], ..Default::default() };
     wear.generator = GeneratorParams { mode: MaskGenerator::Edges, level: 0.55, contrast: 0.75, noise_scale: 9.0, noise_amount: 0.6, invert: false };
     engine.add_layer(&wear);
     doc.layers.push(wear);
@@ -348,7 +348,7 @@ fn main() -> Result<()> {
     // 3. Dust on top
     let mut dust = doc.new_layer(LayerKind::Fill);
     dust.name = "Dust".into();
-    dust.fill = Material { color: [0.55, 0.5, 0.42], roughness: 0.95, metallic: 0.0, height: 0.5, enabled: [true, true, true, false] };
+    dust.fill = Material { color: [0.55, 0.5, 0.42], roughness: 0.95, metallic: 0.0, height: 0.5, enabled: [true, true, true, false], ..Default::default() };
     dust.generator = GeneratorParams { mode: MaskGenerator::Top, level: 0.35, contrast: 0.5, noise_scale: 5.0, noise_amount: 0.8, invert: false };
     dust.opacity = 0.7;
     engine.add_layer(&dust);
@@ -368,7 +368,7 @@ fn main() -> Result<()> {
     let brush = Brush {
         radius: 28.0,
         hardness: 0.6,
-        material: Material { color: [1.0, 0.77, 0.34], roughness: 0.22, metallic: 1.0, height: 0.75, enabled: [true, true, true, true] },
+        material: Material { color: [1.0, 0.77, 0.34], roughness: 0.22, metallic: 1.0, height: 0.75, enabled: [true, true, true, true], ..Default::default() },
         ..Brush::default()
     };
     let t = Instant::now();
@@ -380,7 +380,7 @@ fn main() -> Result<()> {
     soft.hardness = 0.0;
     soft.flow = 0.35;
     soft.opacity = 0.8;
-    soft.material = Material { color: [0.05, 0.04, 0.03], roughness: 0.9, metallic: 0.0, height: 0.5, enabled: [true, true, false, false] };
+    soft.material = Material { color: [0.05, 0.04, 0.03], roughness: 0.9, metallic: 0.0, height: 0.5, enabled: [true, true, false, false], ..Default::default() };
     let dabs2 = line((420.0, 520.0), (560.0, 230.0), &soft);
     paint(&mut engine, pid, PaintTarget::Content, &dabs2, &soft, Tool::Paint);
     // Engraved groove: lowered height only.
