@@ -23,6 +23,9 @@ pub struct MaterialsUi {
     below: usize,
     /// Sphere previews of presets, built-ins, library files and the save preview.
     thumbs: ThumbCache,
+    /// The save preview's material and the inputs it was built from (layers JSON, name), so
+    /// it is rebuilt only when they change, not every frame.
+    draft: Option<(String, Option<(u64, SmartMaterial)>)>,
 }
 
 impl Default for MaterialsUi {
@@ -36,6 +39,7 @@ impl Default for MaterialsUi {
             scope: ScopeChoice::Selected,
             below: 2,
             thumbs: ThumbCache::default(),
+            draft: None,
         }
     }
 }
@@ -173,9 +177,15 @@ impl TexForgeApp {
             let scope = scope_of(self.materials.scope, self.materials.below);
             let layers = smart_material::pick_layers(&self.doc, scope);
             let name = if self.materials.save_name.trim().is_empty() { "My material".to_string() } else { self.materials.save_name.clone() };
-            SmartMaterial::from_layers(&self.engine, &name, &layers).ok()
+            let key = format!("{name}\u{0}{}", serde_json::to_string(&layers).unwrap_or_default());
+            if self.materials.draft.as_ref().map(|(k, _)| k) != Some(&key) {
+                let sm = SmartMaterial::from_layers(&self.engine, &name, &layers).ok();
+                self.materials.draft = Some((key, sm.map(|sm| (material_key(&sm), sm))));
+            }
+            self.materials.draft.as_ref().and_then(|(_, d)| d.as_ref())
         };
-        let draft_thumb = draft.as_ref().and_then(|sm| thumbs.by_key(ctx, &rs, material_key(sm), &|| Some(sm.clone())));
+        let draft_thumb = draft.and_then(|(k, sm)| thumbs.by_key(ctx, &rs, *k, &|| Some(sm.clone())));
+        let draft = draft.is_some().then_some(());
 
         let mut open = true;
         let mut action = None;
