@@ -1160,6 +1160,10 @@ pub struct Brush {
     /// Seed of the per-stroke jitter sequence. Equal seeds give the same sequence of strokes.
     #[serde(default)]
     pub jitter_seed: u32,
+    /// Draw the color / material variation for every dab instead of once per stroke
+    /// (`engine/dabjit.rs`). Off: each stroke gets one offset.
+    #[serde(default)]
+    pub jitter_per_dab: bool,
 }
 
 /// Most mirror and radial images a 3D stroke may paint per texel (mirror variants times copies).
@@ -1216,6 +1220,7 @@ impl Default for Brush {
             color_jitter: [0.0; 3],
             material_jitter: [0.0; 2],
             jitter_seed: 0,
+            jitter_per_dab: false,
         }
     }
 }

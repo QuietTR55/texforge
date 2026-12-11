@@ -352,6 +352,9 @@ impl TexForgeApp {
                 ui.label("Seed");
                 ui.add(egui::DragValue::new(&mut self.brush.jitter_seed)).on_hover_text("Same seed, same sequence of stroke variations");
                 ui.end_row();
+                ui.label("Per dab");
+                ui.checkbox(&mut self.brush.jitter_per_dab, "").on_hover_text("Each stamp gets its own color, otherwise each stroke");
+                ui.end_row();
             });
         });
         egui::CollapsingHeader::new("Material sources").show(ui, |ui| {

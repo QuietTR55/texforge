@@ -18,6 +18,8 @@ struct PaintUniform {
     dabs2: array<vec4<f32>, 128>, // rotation (radians), _, _, _
     stencil: array<vec4<f32>, 3>, // [center x, y, size x, y (px)], [cos, sin, enabled, flags (1 tile, 2 invert)], [strength, _, _, _]; in pixels of the panel being painted
     sym: array<vec4<f32>, 2>,     // [center xyz, radial copies (1 = off)], [radial axis (0 X, 1 Y, 2 Z), UV mirror U, UV mirror V, UV wrap]
+    jit: array<vec4<f32>, 128>,   // per dab color / material offsets (dabjit pass): h, s, v, roughness
+    jit2: array<vec4<f32>, 128>,  // per dab: metallic offset in x
 };
 
 @group(0) @binding(0) var<uniform> pu: PaintUniform;
@@ -173,14 +175,11 @@ fn paint_allowed(uv: vec2<f32>) -> bool {
     return textureLoad(paint_mask, texel, 0).r > 0.5;
 }
 
-@fragment
-fn fs_dab(i: DabOut) -> @location(0) vec4<f32> {
+// The brush coverage of dab `i.dab` at this texel, over all mirror and radial images.
+fn dab_cover(i: DabOut) -> f32 {
     let dab = pu.dabs[i.dab];
     let angle = pu.dabs2[i.dab].x;
     var a = 0.0;
-    if (!paint_allowed(i.uv)) {
-        discard;
-    }
     if (pu.params.w > 0.5) {
         // 2D view: a texel is painted when one of its images under the UV mirror (U and/or V
         // about 0.5) and the UV wrap (copies one tile away) is under the brush.
@@ -231,10 +230,41 @@ fn fs_dab(i: DabOut) -> @location(0) vec4<f32> {
             }
         }
     }
+    return a;
+}
+
+@fragment
+fn fs_dab(i: DabOut) -> @location(0) vec4<f32> {
+    if (!paint_allowed(i.uv)) {
+        discard;
+    }
+    let a = dab_cover(i);
     if (a <= 0.0) {
         discard;
     }
     return vec4<f32>(a, a, a, a);
+}
+
+// Per-dab variation map (`engine/dabjit.rs`): each texel takes the offsets of the last dab that
+// covers it (no blending; the later draw wins). Offsets are in -1..1, stored as 0..1 unorm.
+struct JitOut {
+    @location(0) hsvr: vec4<f32>,
+    @location(1) m: vec4<f32>,
+};
+
+@fragment
+fn fs_jit(i: DabOut) -> JitOut {
+    if (!paint_allowed(i.uv)) {
+        discard;
+    }
+    let a = dab_cover(i);
+    if (a <= 0.0) {
+        discard;
+    }
+    var o: JitOut;
+    o.hsvr = pu.jit[i.dab] * 0.5 + vec4<f32>(0.5);
+    o.m = vec4<f32>(pu.jit2[i.dab].x * 0.5 + 0.5, 0.0, 0.0, 0.0);
+    return o;
 }
 
 // Screen projection (`engine/screenproj.rs`): every texel whose projection lands inside the
