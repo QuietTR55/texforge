@@ -284,6 +284,14 @@ impl TexForgeApp {
         });
         egui::CollapsingHeader::new("Material sources").show(ui, |ui| {
             ui.label(RichText::new("Images or patterns replace the flat material per channel. Flat = all constant.").small().weak());
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.brush.normal, "Normal channel").on_hover_text("Strokes write the normal map: a constant tilt, or the Normal source below");
+                if self.brush.normal && self.brush.sources.normal.kind != SourceKind::Image {
+                    ui.label("Tilt");
+                    ui.add(egui::Slider::new(&mut self.brush.normal_tilt[0], 0.0..=1.0).text("x"));
+                    ui.add(egui::Slider::new(&mut self.brush.normal_tilt[1], 0.0..=1.0).text("y"));
+                }
+            });
             Self::sources_editor(ui, &mut self.engine, &mut self.status, &mut self.brush.sources, self.brush.material.enabled_all());
             if ui.button("Reset to flat").clicked() {
                 self.brush.sources = FillSources::default();

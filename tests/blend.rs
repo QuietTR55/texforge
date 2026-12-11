@@ -282,7 +282,7 @@ fn scalar_channel_modes_match_the_reference() {
             l.fill.height = top_v;
         }
         for mode in ScalarBlend::ALL {
-            doc.layer_mut(top).unwrap().channel_blend = ChannelBlend { rough: mode, metal: mode, height: mode };
+            doc.layer_mut(top).unwrap().channel_blend = ChannelBlend { rough: mode, metal: mode, height: mode, ..Default::default() };
             let (_, r, m, h) = sample(&mut engine, &doc);
             let (wr, wh) = (scalar_ref(mode, base_v, top_v), height_ref(mode, base_v, top_v));
             let what = format!("{mode:?} base={base_v} top={top_v}");
@@ -422,7 +422,7 @@ fn merge_down_with_new_modes_matches_the_composite() {
     top.blend = BlendMode::SoftLight;
     top.opacity = 0.7;
     top.fill.roughness = 0.35;
-    top.channel_blend = ChannelBlend { rough: ScalarBlend::Multiply, metal: ScalarBlend::Max, height: ScalarBlend::Add };
+    top.channel_blend = ChannelBlend { rough: ScalarBlend::Multiply, metal: ScalarBlend::Max, height: ScalarBlend::Add, ..Default::default() };
     top.fill.height = 0.8;
     let top = push(&mut engine, &mut doc, top);
 

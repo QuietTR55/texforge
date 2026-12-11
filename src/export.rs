@@ -224,7 +224,11 @@ struct Material {
 
 impl Material {
     /// `hp`: the high-poly baked normal (encoded 0..1), blended into the height normal.
-    fn new(n: usize, m0: Vec<f16>, m1: Vec<f16>, directx: bool, strength: f32, need_normal: bool, hp: Option<&[[f32; 3]]>) -> Self {
+    /// `layer`: the composited layer normal (rgba f16, x and y decoded -1..1; see
+    /// `Engine::read_material_normal_padded`), whiteout-combined onto the base normal where it is
+    /// non-zero. None, or zero texels, leave the base normal as it was.
+    #[allow(clippy::too_many_arguments)]
+    fn new(n: usize, m0: Vec<f16>, m1: Vec<f16>, directx: bool, strength: f32, need_normal: bool, hp: Option<&[[f32; 3]]>, layer: Option<&[f16]>) -> Self {
         let mut m = Material { n, m0, m1, normal: None, ao: None, ext: None };
         if need_normal {
             let h = |x: i64, y: i64| -> f32 {
@@ -245,6 +249,16 @@ impl Material {
                         let c = hp[i];
                         let a = glam::Vec3::new(c[0] * 2.0 - 1.0, -(c[1] * 2.0 - 1.0), c[2] * 2.0 - 1.0);
                         nv = glam::Vec3::new(a.x + nv.x, a.y + nv.y, a.z * nv.z).normalize();
+                    }
+                    // Layer normals: detail-oriented (whiteout) combine onto the base, where any
+                    // layer has tilted this texel.
+                    if let Some(l) = layer {
+                        let d = glam::Vec2::new(l[i * 4].to_f32(), l[i * 4 + 1].to_f32());
+                        if d != glam::Vec2::ZERO {
+                            let d = d.clamp_length_max(1.0);
+                            let dz = (1.0 - d.length_squared()).max(0.0).sqrt();
+                            nv = glam::Vec3::new(nv.x + d.x, nv.y + d.y, nv.z * dz).normalize();
+                        }
                     }
                     if directx {
                         nv.y = -nv.y;
@@ -383,7 +397,9 @@ fn material_for(engine: &Engine, t: &ExportTemplate, s: &ExportSettings) -> (Mat
     let n = engine.res as usize;
     let (m0, m1) = engine.read_material_padded(s.padding);
     let hp = engine.read_baked_normal();
-    let mut mat = Material::new(n, m0, m1, t.directx_normal, s.normal_strength, t.uses_normal(), hp.as_deref());
+    // The layer normals are read only for a template that writes a normal map.
+    let layer_normal = t.uses_normal().then(|| engine.read_material_normal_padded(s.padding));
+    let mut mat = Material::new(n, m0, m1, t.directx_normal, s.normal_strength, t.uses_normal(), hp.as_deref(), layer_normal.as_deref());
     // The bake resolve already pads AO past the islands, so it needs no extra dilation.
     if t.uses_ao() && engine.bake_status().ao {
         let ao = engine.read_bake_images().ao;

@@ -423,17 +423,21 @@ impl TexForgeApp {
                     }
                 });
             }
-                        for (c, name) in ["Color", "Roughness", "Metallic", "Height", "Emissive", "Opacity"].into_iter().enumerate() {
+                        for (c, name) in ["Color", "Roughness", "Metallic", "Height", "Emissive", "Opacity", "Normal"].into_iter().enumerate() {
                 ui.separator();
+                // The normal map (channel 6) has no flat constant: it is an image or nothing.
+                let normal = c == 6;
                 let ch = s.channel_mut(c);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(name).strong());
                     egui::ComboBox::from_id_salt(("src_kind", c)).selected_text(ch.kind.label()).show_ui(ui, |ui| {
                         for k in SourceKind::ALL {
-                            ui.selectable_value(&mut ch.kind, k, k.label());
+                            if !normal || k != SourceKind::Procedural {
+                                ui.selectable_value(&mut ch.kind, k, k.label());
+                            }
                         }
                     });
-                    if ch.kind != SourceKind::Constant && !enabled[c] {
+                    if ch.kind != SourceKind::Constant && !enabled.get(c).copied().unwrap_or(true) {
                         ui.label(RichText::new("(channel is off)").small().weak());
                     }
                 });
@@ -460,6 +464,13 @@ impl TexForgeApp {
                                 }
                             }
                         });
+                        if normal {
+                            ui.horizontal(|ui| {
+                                ui.label("Strength");
+                                ui.add(egui::Slider::new(&mut ch.contrast, 0.0..=2.0)).on_hover_text("Scales the tilt: 1 keeps the map, 0 flattens it");
+                            });
+                            ui.label(RichText::new("Tangent-space normal map (OpenGL, +Y up), used as stored.").small().weak());
+                        } else {
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut ch.invert, "Invert");
                             if c > 0 {
@@ -467,6 +478,7 @@ impl TexForgeApp {
                                 ui.add(egui::Slider::new(&mut ch.contrast, 0.1..=4.0).logarithmic(true));
                             }
                         });
+                        }
                         if c == 0 {
                             ui.label(RichText::new("Colors are used as stored (sRGB).").small().weak());
                         }

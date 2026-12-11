@@ -4,7 +4,8 @@
 //   lu               the layer's LayerUniform (blend modes: params.y, channel.xyz)
 //   prev0 / prev1    the accumulated material below (color, rough/metal/height)
 //   prev2            the accumulated emissive (rgb) and opacity (a)
-//   layer_a/b/h/e/o  the layer's own textures (or whatever a pass says they are)
+//   prev3            the accumulated normal xy (decoded)
+//   layer_a/b/h/e/o/n  the layer's own textures (or whatever a pass says they are)
 //   layer_mask       the layer's mask
 // Filters and folders pass emissive / opacity through (the filters don't touch them yet).
 
@@ -24,6 +25,7 @@ fn fs_group_begin(@builtin(position) frag: vec4<f32>) -> CompOut {
     o.o0 = vec4<f32>(textureLoad(prev0, p, 0).rgb, 0.0);
     o.o1 = textureLoad(prev1, p, 0);
     o.o2 = textureLoad(prev2, p, 0);
+    o.o3 = textureLoad(prev3, p, 0);
     return o;
 }
 
@@ -57,6 +59,9 @@ fn fs_group_end(@builtin(position) frag: vec4<f32>) -> CompOut {
     let g1 = textureLoad(layer_b, p, 0);
     // The group's emissive / opacity: `layer_e` holds the group's third accumulator.
     let g2 = textureLoad(layer_e, p, 0);
+    // The group's normal accumulator is `layer_n` (its fourth accumulator).
+    let g3 = textureLoad(layer_n, p, 0);
+    let c3 = textureLoad(prev3, p, 0);
     let mask = textureLoad(layer_mask, p, 0).r * lu.params.z * generator(p);
     let mode = u32(lu.params.y + 0.5);
     var col = mix(c0.rgb, g0.rgb, mask);
@@ -82,6 +87,7 @@ fn fs_group_end(@builtin(position) frag: vec4<f32>) -> CompOut {
     );
     // Emissive and opacity mix by the folder's mask (no blend mode for emissive yet).
     o.o2 = vec4<f32>(mix(c2.rgb, g2.rgb, mask), mix(c2.a, g2.a, mask));
+    o.o3 = vec4<f32>(mix(c3.xy, g3.xy, mask), 0.0, 0.0);
     return o;
 }
 
@@ -135,7 +141,7 @@ fn blur_axis(p: vec2<i32>, dir: vec2<i32>, use_layer: bool) -> array<vec4<f32>, 
 
 // Writes a filtered result over the stack below: each enabled channel is mixed with the
 // filtered value by the mask (the same rule as the blur's second pass).
-fn filtered_out(c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>, f0: vec3<f32>, f1: vec3<f32>, mask: f32) -> CompOut {
+fn filtered_out(c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>, c3: vec4<f32>, f0: vec3<f32>, f1: vec3<f32>, mask: f32) -> CompOut {
     var o: CompOut;
     o.o0 = vec4<f32>(mix(c0.rgb, f0, mask * lu.fill_color.a), c0.a);
     o.o1 = vec4<f32>(
@@ -145,6 +151,7 @@ fn filtered_out(c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>, f0: vec3<f32>, f1: 
         1.0
     );
     o.o2 = c2;
+    o.o3 = c3;
     return o;
 }
 
@@ -177,7 +184,7 @@ fn fs_noise(@builtin(position) frag: vec4<f32>) -> CompOut {
     let mask = textureLoad(layer_mask, p, 0).r * lu.params.z * generator(p);
     let f0 = clamp(c0.rgb + amt * vec3<f32>(grain(cell, 0u, mono), grain(cell, 1u, mono), grain(cell, 2u, mono)), vec3<f32>(0.0), vec3<f32>(1.0));
     let f1 = clamp(c1.xyz + amt * vec3<f32>(grain(cell, 3u, mono), grain(cell, 4u, mono), grain(cell, 5u, mono)), vec3<f32>(0.0), vec3<f32>(1.0));
-    return filtered_out(c0, c1, textureLoad(prev2, p, 0), f0, f1, mask);
+    return filtered_out(c0, c1, textureLoad(prev2, p, 0), textureLoad(prev3, p, 0), f0, f1, mask);
 }
 
 // ---- Warp -------------------------------------------------------------------------------
@@ -216,7 +223,7 @@ fn fs_warp(@builtin(position) frag: vec4<f32>) -> CompOut {
         w1 = acc1 / wsum;
     }
     let mask = textureLoad(layer_mask, p, 0).r * lu.params.z * generator(p);
-    return filtered_out(c0, c1, textureLoad(prev2, p, 0), w0.rgb, w1.xyz, mask);
+    return filtered_out(c0, c1, textureLoad(prev2, p, 0), textureLoad(prev3, p, 0), w0.rgb, w1.xyz, mask);
 }
 
 // ---- Directional blur -------------------------------------------------------------------
@@ -230,7 +237,7 @@ fn fs_dir_blur(@builtin(position) frag: vec4<f32>) -> CompOut {
     let dir = vec2<f32>(cos(lu.fx.w), sin(lu.fx.w));
     let b = blur_line(p, dir, max(lu.adj.y, 0.0), false);
     let mask = textureLoad(layer_mask, p, 0).r * lu.params.z * generator(p);
-    return filtered_out(c0, c1, textureLoad(prev2, p, 0), b[0].rgb, b[1].xyz, mask);
+    return filtered_out(c0, c1, textureLoad(prev2, p, 0), textureLoad(prev3, p, 0), b[0].rgb, b[1].xyz, mask);
 }
 
 struct BlurOut {
@@ -273,6 +280,7 @@ fn fs_blur_v(@builtin(position) frag: vec4<f32>) -> CompOut {
         1.0
     );
     o.o2 = textureLoad(prev2, p, 0);
+    o.o3 = textureLoad(prev3, p, 0);
     return o;
 }
 
@@ -432,8 +440,41 @@ fn fs_merge_h(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(r.x, r.y, 0.0, 1.0);
 }
 
+// ---- Normal merge -----------------------------------------------------------------------
+// Merges the normal of layer S (lu) into paint layer B: B's normal (prev0, rg encoded, a
+// coverage, with B's mask and opacity baked in) under S's, by S's coverage and the NormalBlend.
+// prev0 = B.n, layer_n = S.n (through `layer_normal`), layer_h = B.mask, layer_mask = S.mask.
+@fragment
+fn fs_merge_n(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(frag.xy);
+    let bm = textureLoad(layer_h, p, 0).r * lu.adj2.z;
+    let bn = textureLoad(prev0, p, 0);
+    let ba = bn.a * bm;
+    if (lu.params.x > 1.5) {
+        return vec4<f32>(bn.rg, ba, 0.0);
+    }
+    let sl = layer_normal(p);
+    let sa = sl.z * merge_mask(p);
+    let base = select(vec2<f32>(0.0), bn.rg * 2.0 - 1.0, ba > 0.0);
+    let xy = mix(base, normal_mix(base, sl.xy, u32(lu.channel.w + 0.5)), sa);
+    let oa = sa + ba * (1.0 - sa);
+    if (oa <= 1e-5) {
+        return vec4<f32>(0.5, 0.5, 0.0, 0.0);
+    }
+    return vec4<f32>(xy * 0.5 + 0.5, 0.0, oa);
+}
+
 // ---- Flatten ----------------------------------------------------------------------------
 // prev0/prev1 = the finished material (mat0/mat1). Writes an opaque paint layer.
+
+struct FlattenOut_all {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    h: vec4<f32>,
+    e: vec4<f32>,
+    o: vec4<f32>,
+    n: vec4<f32>,
+};
 
 struct FlattenOut {
     @location(0) a: vec4<f32>,
@@ -444,18 +485,19 @@ struct FlattenOut {
 };
 
 // prev2 = the finished emissive / opacity (mat2). Fully covered: the flat layer holds it all.
-@fragment
-fn fs_flatten(@builtin(position) frag: vec4<f32>) -> FlattenOut {
+fn fs_flatten_at(frag: vec4<f32>) -> FlattenOut_all {
     let p = vec2<i32>(frag.xy);
     let c0 = textureLoad(prev0, p, 0);
     let c1 = textureLoad(prev1, p, 0);
     let c2 = textureLoad(prev2, p, 0);
-    var o: FlattenOut;
+    var o: FlattenOut_all;
     o.a = vec4<f32>(clamp(c0.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     o.b = vec4<f32>(clamp(c1.x, 0.0, 1.0), clamp(c1.y, 0.0, 1.0), 1.0, 1.0);
     o.h = vec4<f32>(clamp(c1.z, 0.0, 1.0), 1.0, 0.0, 1.0);
     o.e = vec4<f32>(clamp(c2.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     o.o = vec4<f32>(clamp(c2.a, 0.0, 1.0), 1.0, 0.0, 1.0);
+    let c3 = textureLoad(prev3, p, 0);
+    o.n = vec4<f32>(clamp(c3.xy * 0.5 + 0.5, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0, 1.0);
     return o;
 }
 
@@ -537,6 +579,15 @@ fn fs_mask_alpha(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(a, 0.0, 0.0, 1.0);
 }
 
+struct RasterOut_all {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    h: vec4<f32>,
+    e: vec4<f32>,
+    o: vec4<f32>,
+    n: vec4<f32>,
+};
+
 struct RasterOut {
     @location(0) a: vec4<f32>,
     @location(1) b: vec4<f32>,
@@ -548,8 +599,7 @@ struct RasterOut {
 // Rasterizes a fill into paint-layer pixels: the same values fs_composite reads from a fill,
 // with the mask and generator folded into the alpha channels (the paint layer keeps its mask
 // at 1). Opacity, blend mode and height_add stay on the layer.
-@fragment
-fn fs_rasterize(@builtin(position) frag: vec4<f32>) -> RasterOut {
+fn fs_rasterize_at(frag: vec4<f32>) -> RasterOut_all {
     let p = vec2<i32>(frag.xy);
     let m = textureLoad(layer_mask, p, 0).r * generator(p);
     var col = lu.fill_color.rgb;
@@ -583,11 +633,52 @@ fn fs_rasterize(@builtin(position) frag: vec4<f32>) -> RasterOut {
         height = H.x;
         height_a = H.y;
     }
-    var o: RasterOut;
+    // Normal: an image fill's normal map (coverage from its enable flag), or none.
+    var nrm = vec4<f32>(0.5, 0.5, 0.0, 0.0);
+    if (lu.fill_vals.w > 0.5) {
+        let N = textureLoad(layer_n, p, 0);
+        nrm = vec4<f32>(N.rg, 0.0, N.a);
+    }
+    var o: RasterOut_all;
+    o.n = vec4<f32>(nrm.rg, 0.0, nrm.a * m);
     o.a = vec4<f32>(col, col_a * m);
     o.b = vec4<f32>(rough, metal, rough_a * m, metal_a * m);
     o.h = vec4<f32>(height, height_a * m, 0.0, 0.0);
     o.e = vec4<f32>(emis, emis_a * m);
     o.o = vec4<f32>(opac, opac_a * m, 0.0, 0.0);
     return o;
+}
+
+@fragment
+fn fs_rasterize(@builtin(position) frag: vec4<f32>) -> RasterOut {
+    let c = fs_rasterize_at(frag);
+    var o: RasterOut;
+    o.a = c.a;
+    o.b = c.b;
+    o.h = c.h;
+    o.e = c.e;
+    o.o = c.o;
+    return o;
+}
+
+@fragment
+fn fs_rasterize_n(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    return fs_rasterize_at(frag).n;
+}
+
+@fragment
+fn fs_flatten(@builtin(position) frag: vec4<f32>) -> FlattenOut {
+    let c = fs_flatten_at(frag);
+    var o: FlattenOut;
+    o.a = c.a;
+    o.b = c.b;
+    o.h = c.h;
+    o.e = c.e;
+    o.o = c.o;
+    return o;
+}
+
+@fragment
+fn fs_flatten_n(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    return fs_flatten_at(frag).n;
 }

@@ -16,6 +16,9 @@ struct Camera {
 @group(0) @binding(4) var bake1: texture_2d<f32>;
 // Composited emissive (rgb) and opacity (a), with mips like mat0 / mat1.
 @group(0) @binding(5) var mat2: texture_2d<f32>;
+// Composited normal xy (decoded -1..1, Rg16F) with mips like mat0 / mat1: the layers' normal
+// detail, combined onto the height and baked normals in fs_mesh.
+@group(0) @binding(6) var mat3: texture_2d<f32>;
 // Baked mesh maps (bake.rs): r = ambient occlusion, b = AO has been baked.
 @group(2) @binding(0) var bake_maps: texture_2d<f32>;
 // Color ID map (engine/idmask.rs), shown by the "Color ID" view mode.
@@ -267,7 +270,13 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
     // high-poly normal. With the flat fallback this is the height normal unchanged.
     let ts_h = normalize(vec3<f32>(-k * dhdu, -k * dhdv, 1.0));
     let hpn = textureSample(hp_normal, samp, i.uv).xyz * 2.0 - 1.0;
-    let ts = normalize(vec3<f32>(hpn.xy + ts_h.xy, hpn.z * ts_h.z));
+    var ts = normalize(vec3<f32>(hpn.xy + ts_h.xy, hpn.z * ts_h.z));
+    // The layers' normal detail goes on top (whiteout), where a layer has tilted the texel.
+    let nl = textureSampleGrad(mat3, samp, i.uv, gx, gy).xy;
+    if (any(nl != vec2<f32>(0.0, 0.0))) {
+        let zl = sqrt(max(0.0, 1.0 - dot(nl, nl)));
+        ts = normalize(vec3<f32>(ts.xy + nl, ts.z * zl));
+    }
     let n = normalize(tangent * ts.x + bitangent * ts.y + n_geo * ts.z);
 
     let mode = u32(cam.params.x + 0.5);

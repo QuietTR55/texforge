@@ -54,6 +54,16 @@ impl Engine {
         (self.pad_texels(&m0, padding, [f16::ZERO; 4]), self.pad_texels(&m1, padding, [f16::ZERO; 4]))
     }
 
+    /// The composited normal (`read_material_normal`) as rgba f16 per texel (x, y, 0, 0), padded
+    /// by `padding`. Texels with no normal content are zero, which leaves the base normal alone.
+    pub fn read_material_normal_padded(&self, padding: Padding) -> Vec<f16> {
+        let m: Vec<f16> = self.read_material_normal().chunks(2).flat_map(|c| [c[0], c[1], f16::ZERO, f16::ZERO]).collect();
+        if padding == Padding::ENGINE {
+            return m;
+        }
+        self.pad_texels(&m, padding, [f16::ZERO; 4])
+    }
+
     /// Like `read_material_ext`, padded by `padding` (see `read_material_padded`). Texels no
     /// island reaches are fully opaque with no emission, like an unpainted surface.
     pub fn read_material_ext_padded(&self, padding: Padding) -> Vec<f16> {

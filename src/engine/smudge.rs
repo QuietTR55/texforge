@@ -36,12 +36,15 @@ struct Scratch {
     h: Tex,
     e: Tex,
     o: Tex,
+    n: Tex,
     m: Tex,
     batch: Tex,
 }
 
 struct SmudgeGpu {
     content_pipe: wgpu::RenderPipeline,
+    /// The normal channel of the content write (`fs_content_n`), a pass of its own.
+    content_normal_pipe: wgpu::RenderPipeline,
     mask_pipe: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     buf: wgpu::Buffer,
@@ -81,6 +84,7 @@ impl Engine {
                 Bind::Sampler,
                 Bind::TexFilter,
                 Bind::TexFilter,
+                Bind::TexFilter,
             ]);
             let pl = layout(device, &bl);
             let content_pipe = make_pipeline(device, PipeDesc {
@@ -91,6 +95,16 @@ impl Engine {
                 fs: "fs_content",
                 mesh: false,
                 targets: &[target(FMT_A), target(FMT_B), target(FMT_H), target(FMT_E), target(FMT_O)],
+                depth: None,
+            });
+            let content_normal_pipe = make_pipeline(device, PipeDesc {
+                label: "smudge_content_normal",
+                layout: &pl,
+                module: &module,
+                vs: "vs_fullscreen",
+                fs: "fs_content_n",
+                mesh: false,
+                targets: &[target(FMT_N)],
                 depth: None,
             });
             let mask_pipe = make_pipeline(device, PipeDesc {
@@ -117,7 +131,7 @@ impl Engine {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             });
-            SmudgeGpu { content_pipe, mask_pipe, layout: bl, buf, sampler, scratch: None }
+            SmudgeGpu { content_pipe, content_normal_pipe, mask_pipe, layout: bl, buf, sampler, scratch: None }
         });
         if gpu.scratch.as_ref().is_none_or(|s| s.size != res) {
             let mk = |label: &str, fmt: wgpu::TextureFormat| create_tex(device, label, res, res, fmt, LAYER_USAGE);
@@ -128,6 +142,7 @@ impl Engine {
                 h: mk("smudge_h", FMT_H),
                 e: mk("smudge_e", FMT_E),
                 o: mk("smudge_o", FMT_O),
+                n: mk("smudge_n", FMT_N),
                 m: mk("smudge_m", FMT_MASK),
                 batch: mk("smudge_batch", FMT_STROKE),
             });
@@ -189,24 +204,25 @@ impl Engine {
         // 2. Copy the layer, then write it from the copies.
         let Some(layer) = self.layers.get(&id) else { return };
         let mut enc = self.device.create_command_encoder(&Default::default());
-        let (pipe, targets): (&wgpu::RenderPipeline, Vec<Option<wgpu::RenderPassColorAttachment>>) = match target {
+        let (pipe, targets, normal_pipe): (&wgpu::RenderPipeline, Vec<Option<wgpu::RenderPassColorAttachment>>, Option<&wgpu::RenderPipeline>) = match target {
             PaintTarget::Content => {
                 copy_tex(&mut enc, &layer.a, &scratch.a);
                 copy_tex(&mut enc, &layer.b, &scratch.b);
                 copy_tex(&mut enc, &layer.h, &scratch.h);
                 copy_tex(&mut enc, &layer.e, &scratch.e);
                 copy_tex(&mut enc, &layer.o, &scratch.o);
+                copy_tex(&mut enc, &layer.n, &scratch.n);
                 (&gpu.content_pipe, vec![
                     color_attachment(&layer.a.view, None),
                     color_attachment(&layer.b.view, None),
                     color_attachment(&layer.h.view, None),
                     color_attachment(&layer.e.view, None),
                     color_attachment(&layer.o.view, None),
-                ])
+                ], Some(&gpu.content_normal_pipe))
             }
             PaintTarget::Mask => {
                 copy_tex(&mut enc, &layer.mask, &scratch.m);
-                (&gpu.mask_pipe, vec![color_attachment(&layer.mask.view, None)])
+                (&gpu.mask_pipe, vec![color_attachment(&layer.mask.view, None)], None)
             }
         };
         let bg = bind_group(&self.device, &gpu.layout, &[
@@ -220,10 +236,17 @@ impl Engine {
             Res::Samp(&gpu.sampler),
             Res::View(&scratch.e.view),
             Res::View(&scratch.o.view),
+            Res::View(&scratch.n.view),
         ]);
         {
             let mut pass = begin_pass(&mut enc, "smudge", &targets, None);
             pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if let Some(normal_pipe) = normal_pipe {
+            let mut pass = begin_pass(&mut enc, "smudge_normal", &[color_attachment(&layer.n.view, None)], None);
+            pass.set_pipeline(normal_pipe);
             pass.set_bind_group(0, &bg, &[]);
             pass.draw(0..3, 0..1);
         }

@@ -27,6 +27,17 @@ struct SmudgeUniform {
 // blur filter them like the color.
 @group(0) @binding(8) var copy_e: texture_2d<f32>;
 @group(0) @binding(9) var copy_o: texture_2d<f32>;
+// Copy of the layer's normal (rg encoded, a coverage); it moves with the paint too.
+@group(0) @binding(10) var copy_n: texture_2d<f32>;
+
+struct SmudgeOut_all {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    h: vec4<f32>,
+    e: vec4<f32>,
+    o: vec4<f32>,
+    n: vec4<f32>,
+};
 
 struct SmudgeOut {
     @location(0) a: vec4<f32>,
@@ -42,6 +53,7 @@ struct Filt {
     h: vec4<f32>,
     e: vec4<f32>,
     o: vec4<f32>,
+    n: vec4<f32>,
 };
 
 // Screen position (px) of texel p, with z = 1 where the texel is covered. In the 2D view the
@@ -108,6 +120,7 @@ fn blur_content(p: vec2<i32>) -> Filt {
     var sh = vec4<f32>(0.0);
     var se = vec4<f32>(0.0);
     var so = vec4<f32>(0.0);
+    var sn = vec4<f32>(0.0);
     var wsum = 0.0;
     for (var j = -2; j <= 2; j = j + 1) {
         for (var i = -2; i <= 2; i = i + 1) {
@@ -120,6 +133,7 @@ fn blur_content(p: vec2<i32>) -> Filt {
             sh = sh + textureSampleLevel(copy_h, samp, uv, 0.0) * wa;
             se = se + textureSampleLevel(copy_e, samp, uv, 0.0) * wa;
             so = so + textureSampleLevel(copy_o, samp, uv, 0.0) * wa;
+            sn = sn + textureSampleLevel(copy_n, samp, uv, 0.0) * wa;
             wsum = wsum + wa;
         }
     }
@@ -130,12 +144,14 @@ fn blur_content(p: vec2<i32>) -> Filt {
         f.h = sh / wsum;
         f.e = se / wsum;
         f.o = so / wsum;
+        f.n = sn / wsum;
     } else {
         f.a = textureLoad(copy_a, p, 0);
         f.b = textureLoad(copy_b, p, 0);
         f.h = textureLoad(copy_h, p, 0);
         f.e = textureLoad(copy_e, p, 0);
         f.o = textureLoad(copy_o, p, 0);
+        f.n = textureLoad(copy_n, p, 0);
     }
     return f;
 }
@@ -157,20 +173,21 @@ fn blur_mask(p: vec2<i32>) -> f32 {
     return s / wsum;
 }
 
-@fragment
-fn fs_content(@builtin(position) frag: vec4<f32>) -> SmudgeOut {
+fn fs_content_at(frag: vec4<f32>) -> SmudgeOut_all {
     let p = vec2<i32>(frag.xy);
     let A = textureLoad(copy_a, p, 0);
     let B = textureLoad(copy_b, p, 0);
     let H = textureLoad(copy_h, p, 0);
     let E = textureLoad(copy_e, p, 0);
     let O = textureLoad(copy_o, p, 0);
-    var o: SmudgeOut;
+    let N = textureLoad(copy_n, p, 0);
+    var o: SmudgeOut_all;
     o.a = A;
     o.b = B;
     o.h = vec4<f32>(H.rg, 0.0, 1.0);
     o.e = E;
     o.o = O;
+    o.n = N;
     let k = clamp(textureLoad(batch, p, 0).r * su.motion.w, 0.0, 1.0);
     if (k <= 0.0) {
         return o;
@@ -183,6 +200,7 @@ fn fs_content(@builtin(position) frag: vec4<f32>) -> SmudgeOut {
         f.h = textureSampleLevel(copy_h, samp, uv, 0.0);
         f.e = textureSampleLevel(copy_e, samp, uv, 0.0);
         f.o = textureSampleLevel(copy_o, samp, uv, 0.0);
+        f.n = textureSampleLevel(copy_n, samp, uv, 0.0);
     } else {
         f = blur_content(p);
     }
@@ -203,6 +221,7 @@ fn fs_content(@builtin(position) frag: vec4<f32>) -> SmudgeOut {
     }
     o.e = mix(E, f.e, k);
     o.o = mix(O, f.o, k);
+    o.n = mix(N, f.n, k);
     return o;
 }
 
@@ -221,4 +240,21 @@ fn fs_mask(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         filtered = blur_mask(p);
     }
     return vec4<f32>(mix(m, filtered, k), 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_content(@builtin(position) frag: vec4<f32>) -> SmudgeOut {
+    let c = fs_content_at(frag);
+    var o: SmudgeOut;
+    o.a = c.a;
+    o.b = c.b;
+    o.h = c.h;
+    o.e = c.e;
+    o.o = c.o;
+    return o;
+}
+
+@fragment
+fn fs_content_n(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    return fs_content_at(frag).n;
 }
