@@ -66,6 +66,8 @@ pub enum Action {
     Bookmark8,
     Bookmark9,
     History,
+    GeoIsolate,
+    GeoUnhide,
 }
 
 const CMD: u8 = 1;
@@ -74,7 +76,7 @@ const ALT: u8 = 4;
 
 impl Action {
     /// All actions, in the order the editor lists them.
-    pub const ALL: [Action; 54] = [
+    pub const ALL: [Action; 56] = [
         Action::ToolPaint,
         Action::ToolErase,
         Action::ToolClone,
@@ -129,6 +131,8 @@ impl Action {
         Action::Bookmark8,
         Action::Bookmark9,
         Action::History,
+        Action::GeoIsolate,
+        Action::GeoUnhide,
     ];
 
     /// The (id, description, default key name, default modifiers) of the action. The id is
@@ -189,6 +193,8 @@ impl Action {
             Action::Bookmark8 => ("bookmark_8", "Go to camera bookmark 8", "8", CMD | ALT),
             Action::Bookmark9 => ("bookmark_9", "Go to camera bookmark 9", "9", CMD | ALT),
             Action::History => ("history", "History window (undo steps)", "H", CMD),
+            Action::GeoIsolate => ("geo_isolate", "Geometry mask: isolate selected parts (hide the rest)", "I", ALT),
+            Action::GeoUnhide => ("geo_unhide", "Geometry mask: unhide all parts", "H", ALT),
         }
     }
 

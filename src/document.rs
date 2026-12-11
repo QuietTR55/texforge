@@ -1227,12 +1227,52 @@ pub struct Document {
     pub layers: Vec<Layer>,
     pub selected: Option<LayerId>,
     pub next_id: LayerId,
+    /// Project-wide restriction of painting to mesh parts, and hidden parts (see `GeometryMask`).
+    pub geometry_mask: GeometryMask,
 }
 
 impl Default for Document {
     fn default() -> Self {
-        Document { layers: Vec::new(), selected: None, next_id: 1 }
+        Document { layers: Vec::new(), selected: None, next_id: 1, geometry_mask: GeometryMask::default() }
     }
+}
+
+/// Which mesh units a geometry mask selects. The units match the polygon fill modes, plus
+/// the file materials of OBJ and glTF meshes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GeomMode {
+    /// Mesh parts (connected elements).
+    #[default]
+    Parts,
+    /// UV islands.
+    Islands,
+    /// File materials (per-face material index).
+    Materials,
+}
+
+impl GeomMode {
+    pub const ALL: [GeomMode; 3] = [GeomMode::Parts, GeomMode::Islands, GeomMode::Materials];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GeomMode::Parts => "Mesh parts",
+            GeomMode::Islands => "UV islands",
+            GeomMode::Materials => "Materials",
+        }
+    }
+}
+
+/// Geometry mask: when `enabled`, every painting path (brush, smudge, clone, polygon fill)
+/// only changes texels of the `selected` units. `hidden` units are not drawn in the viewport
+/// and take no paint, whether or not the mask is enabled. Both lists hold units of `mode`
+/// (sorted, without duplicates). Not part of the undo history.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeometryMask {
+    pub enabled: bool,
+    pub mode: GeomMode,
+    pub selected: Vec<u32>,
+    pub hidden: Vec<u32>,
 }
 
 impl Document {

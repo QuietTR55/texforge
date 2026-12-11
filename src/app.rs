@@ -14,6 +14,7 @@ use texforge::shortcuts::{Action, Shortcuts};
 use texforge::wgpu;
 
 mod fill;
+mod geomask;
 mod uvtools;
 mod uvview;
 mod materials;
@@ -147,6 +148,8 @@ pub struct TexForgeApp {
     /// Most recent first.
     recent: Vec<PathBuf>,
     fill: fill::FillUi,
+    /// Geometry mask section and picker.
+    geo: geomask::GeomUi,
     /// UV inspection toggles (seams, island hover).
     uvt: uvtools::UvToolsUi,
     /// The 2D texture view and the view layout.
@@ -243,6 +246,7 @@ impl TexForgeApp {
             robust,
             recent: cc.storage.and_then(|s| eframe::get_value(s, RECENT_KEY)).unwrap_or_default(),
             fill: Default::default(),
+            geo: Default::default(),
             uvt: Default::default(),
             uv: Default::default(),
             materials: Default::default(),
@@ -808,6 +812,8 @@ impl TexForgeApp {
                 Action::DeleteLayer => self.delete_layer(),
                 Action::MergeDown => self.merge_selected_down(),
                 Action::Flatten => self.flatten_stack(),
+                Action::GeoIsolate => self.geo_isolate(),
+                Action::GeoUnhide => self.geo_unhide(),
                 Action::SaveProjectAs => self.save(true),
                 _ if a.bookmark_slot().is_some() => self.recall_bookmark(a.bookmark_slot().unwrap_or(0), ctx),
                 // Handled elsewhere: fill mode and blur/erase input, stencil and pan (held),
@@ -1139,6 +1145,7 @@ impl TexForgeApp {
             _ => {}
         }
         self.fill_panel(ui);
+        self.geomask_panel(ui);
         self.preset_picker(ui);
         let is_fill = self.doc.selected_layer().is_some_and(Layer::is_mask_only);
         ui.horizontal(|ui| {
@@ -1594,6 +1601,7 @@ impl TexForgeApp {
             self.cam.pan(delta.x, delta.y, rect.height());
         }
 
+        self.engine.set_geometry_mask(&self.doc.geometry_mask);
         // Painting
         let to_px = |p: Pos2| Pos2::new((p.x - rect.min.x) * ppp, (p.y - rect.min.y) * ppp);
         let hover_pos = pointer.hover_pos().filter(|p| rect.contains(*p));
@@ -1602,7 +1610,8 @@ impl TexForgeApp {
         let press_pos = hover_pos.filter(|_| !self.painting && !alt && !stencil_edit && pointer.primary_pressed() && resp.hovered());
         let id_picking = self.id_pick_input(&ctx, &resp, rect, hover_pos, (px_w, px_h));
         self.uv_island_hover_3d(hover_pos.map(to_px).map(|p| [p.x, p.y]), (px_w, px_h));
-        let fill_active = id_picking || self.fill_input(&ctx, &resp, rect, hover_pos, (px_w, px_h));
+        let geo_active = id_picking || self.geo_input(&ctx, &resp, rect, hover_pos, (px_w, px_h));
+        let fill_active = geo_active || self.fill_input(&ctx, &resp, rect, hover_pos, (px_w, px_h));
         let press_pos = press_pos.filter(|_| !fill_active);
         let press_pos = self.clone_source_click(press_pos, ctx.input(|i| i.modifiers.command), rect, ppp);
         if let (true, Some(p)) = (self.pick_sym_center, press_pos) {
@@ -1668,6 +1677,7 @@ impl TexForgeApp {
         }
         self.engine.render_viewport(&self.cam, px_w, px_h, &self.view);
         self.fill_draw_highlight();
+        self.geo_draw_highlight();
         self.uv_tools_draw_3d();
         if self.engine.viewport_generation != self.vp_generation {
             let view = self.engine.viewport_view().unwrap();
