@@ -236,3 +236,54 @@ fn fs_dab(i: DabOut) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(a, a, a, a);
 }
+
+// Screen projection (`engine/screenproj.rs`): every texel whose projection lands inside the
+// screen image (bound in the stencil slot, RGBA8, viewport pixels) is painted. Coverage is the
+// image's alpha times the facing fade; color 1 carries the image's rgb (decals).
+struct ScreenOut {
+    @location(0) mask: vec4<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@fragment
+fn fs_screen(i: DabOut) -> ScreenOut {
+    if (!paint_allowed(i.uv)) {
+        discard;
+    }
+    let clip = pu.view_proj * vec4<f32>(i.world, 1.0);
+    if (clip.w <= 0.0) {
+        discard;
+    }
+    let ndc = clip.xyz / clip.w;
+    if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0) {
+        discard;
+    }
+    let sp = vec2<f32>((ndc.x * 0.5 + 0.5) * pu.viewport.x, (0.5 - ndc.y * 0.5) * pu.viewport.y);
+    let max_px = vec2<i32>(pu.viewport.xy) - vec2<i32>(1, 1);
+    let px = clamp(vec2<i32>(sp), vec2<i32>(0, 0), max_px);
+    let lin_scene = linear_depth(textureLoad(scene_depth, px, 0), pu.viewport.z, pu.viewport.w);
+    let lin_frag = linear_depth(ndc.z, pu.viewport.z, pu.viewport.w);
+    if (lin_frag > lin_scene * 1.01 + 0.002) {
+        discard;
+    }
+    var view_dir = pu.cam_pos.xyz;
+    if (pu.cam_pos.w > 0.5) {
+        view_dir = normalize(pu.cam_pos.xyz - i.world);
+    }
+    let facing = dot(normalize(i.normal), view_dir);
+    if (facing <= 0.0) {
+        discard;
+    }
+    let fade = smoothstep(0.0, max(pu.params.y, 0.001), facing);
+    let dims = vec2<f32>(textureDimensions(stencil_tex, 0));
+    let texel = vec2<i32>(clamp(floor(sp / pu.viewport.xy * dims), vec2<f32>(0.0, 0.0), dims - vec2<f32>(1.0, 1.0)));
+    let s = textureLoad(stencil_tex, texel, 0);
+    let a = clamp(s.a * fade, 0.0, 1.0);
+    if (a <= 0.0) {
+        discard;
+    }
+    var o: ScreenOut;
+    o.mask = vec4<f32>(a, a, a, a);
+    o.color = vec4<f32>(s.rgb, 1.0);
+    return o;
+}

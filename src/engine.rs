@@ -13,6 +13,7 @@ use wgpu::util::DeviceExt;
 
 pub mod brush;
 pub mod geomask;
+pub mod screenproj;
 mod smudge;
 mod texset;
 mod compcache;
@@ -598,6 +599,8 @@ pub struct Engine {
     fx: ViewportFx,
     /// Smudge and blur brushes: pipelines, scratch textures (`engine/smudge.rs`).
     smudge: smudge::SmudgeState,
+    /// Screen-space projection pipelines (`engine/screenproj.rs`).
+    screen: screenproj::ScreenState,
     /// Composite prefix cache for strokes (`engine/compcache.rs`).
     cc: compcache::CompCache,
     /// Layer-operation pipelines: mask bake, mask from alpha, rasterize (`engine/layerops.rs`).
@@ -1116,6 +1119,7 @@ impl Engine {
             fill: Default::default(),
             ext: Default::default(),
             smudge: Default::default(),
+            screen: Default::default(),
             cc: Default::default(),
             ops: Default::default(),
             uv,
@@ -1528,8 +1532,7 @@ impl Engine {
             return;
         }
         let textured = self.brush_material_prepare(brush);
-        let (Some(snap), Some(view)) = (&self.stroke, if uv_mode { self.uv.paint_view } else { self.paint_view }) else { return };
-        let Some(layer) = self.layers.get(&snap.layer) else { return };
+        let (Some(_), Some(view)) = (&self.stroke, if uv_mode { self.uv.paint_view } else { self.paint_view }) else { return };
         // The 2D view paints without depth testing; the shader never reads this.
         let Some(vp_depth) = (if uv_mode { Some(&self.uv.dummy_depth) } else { self.vp_depth.as_ref() }) else { return };
 
@@ -1537,6 +1540,14 @@ impl Engine {
             self.dab_pass(&self.stroke_mask.view, false, chunk, brush, &view, uv_mode, vp_depth);
         }
 
+        self.apply_stroke(brush, tool, view, textured);
+        self.composite_dirty = true;
+    }
+
+    /// Composes the stroke mask onto the layer (brush channels, then the apply pass) and
+    /// submits it. The stroke snapshot must be active; the caller marks the composite dirty.
+    pub(super) fn apply_stroke(&self, brush: &Brush, tool: Tool, view: PaintView, textured: bool) {
+        let (Some(snap), Some(layer)) = (self.stroke.as_ref(), self.stroke.as_ref().and_then(|s| self.layers.get(&s.layer))) else { return };
         let m = &brush.material;
         let en = |b: bool| if b { 1.0 } else { 0.0 };
         let bm = self.brush_mat_views();
@@ -1616,7 +1627,6 @@ impl Engine {
             }
         }
         self.queue.submit([enc.finish()]);
-        self.composite_dirty = true;
     }
 
     /// Renders one batch of at most `MAX_DABS` dabs into `target` (an R16F coverage map),
