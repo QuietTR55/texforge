@@ -137,6 +137,8 @@ struct EnvUniform {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ShadowUniform {
     light_vp: [[f32; 4]; 4],
+    /// x: 1 when texels below half opacity cast no shadow (Cutout and Blend), 0 in Ignore.
+    flags: [f32; 4],
 }
 
 #[repr(C)]
@@ -227,6 +229,9 @@ pub struct ViewportFx {
     /// Shading depth of the Blend-mode viewport pass: the opaque surfaces only. `vp_depth`
     /// holds the frontmost surface of every texel, so painting also reaches transparent ones.
     shade_depth: Option<Tex>,
+    /// The mesh's triangles sorted back to front from the last camera position, for the glass
+    /// passes of Blend mode (`update_glass_order`).
+    glass_order: Option<GlassOrder>,
     ssao_raw: Option<Tex>,
     ssao_blur: Option<Tex>,
 
@@ -262,6 +267,7 @@ fn depth_only_pipeline(
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
     vs: &str,
+    fs: Option<&str>,
 ) -> wgpu::RenderPipeline {
     let vbufs = [Some(vertex_layout())];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -282,7 +288,13 @@ fn depth_only_pipeline(
             bias: Default::default(),
         }),
         multisample: wgpu::MultisampleState::default(),
-        fragment: None,
+        // A fragment stage only when the pass discards texels (the shadow pass).
+        fragment: fs.map(|fs| wgpu::FragmentState {
+            module,
+            entry_point: Some(fs),
+            compilation_options: Default::default(),
+            targets: &[],
+        }),
         multiview_mask: None,
         cache: None,
     })
@@ -301,7 +313,13 @@ pub(super) fn mesh_part_pipeline(
 ) -> wgpu::RenderPipeline {
     let vbufs = [Some(vertex_layout())];
     let color = wgpu::ColorTargetState { format: FMT_VIEWPORT, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL };
-    let targets = [Some(color), glow_target(glow)];
+    // Glass glow is added to the opaque glow (already in the target), scaled by its opacity.
+    let glass_glow = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+    let glow_t = match glow && fs == "fs_mesh_glass" {
+        true => Some(wgpu::ColorTargetState { format: FMT_HDR, blend: Some(wgpu::BlendState { color: glass_glow, alpha: glass_glow }), write_mask: wgpu::ColorWrites::ALL }),
+        false => glow_target(glow),
+    };
+    let targets = [Some(color), glow_t];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fs),
         layout: Some(layout),
@@ -329,6 +347,74 @@ pub(super) fn mesh_part_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+/// Back-to-front triangle order of the mesh for one eye position (Blend mode glass passes).
+pub(super) struct GlassOrder {
+    buf: wgpu::Buffer,
+    count: u32,
+    eye: Vec3,
+}
+
+/// Meshes with more triangles keep their own order: sorting them every camera move costs too much.
+const GLASS_SORT_MAX_TRIS: usize = 300_000;
+
+/// Draws the glass passes with the sorted order when there is one, else in mesh order.
+fn draw_glass(pass: &mut wgpu::RenderPass<'_>, mesh: &MeshGpu, order: Option<&GlassOrder>) {
+    match order {
+        Some(o) => {
+            pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
+            pass.set_index_buffer(o.buf.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..o.count, 0, 0..1);
+        }
+        None => draw_mesh(pass, mesh),
+    }
+}
+
+impl Engine {
+    /// Re-sorts the triangles back to front when the eye moved (Blend mode only). Skipped for
+    /// meshes over `GLASS_SORT_MAX_TRIS` and while a geometry mask hides faces (the visible
+    /// index buffer is then the only index list on the GPU).
+    pub(super) fn update_glass_order(&mut self, eye: Vec3) {
+        let tris = self.mesh.indices.len() / 3;
+        if self.mesh_gpu.vis.is_some() || tris == 0 || tris > GLASS_SORT_MAX_TRIS {
+            self.fx.glass_order = None;
+            return;
+        }
+        if self.fx.glass_order.as_ref().is_some_and(|g| g.eye == eye) {
+            return;
+        }
+        let mesh = &self.mesh;
+        let pos = |i: u32| Vec3::from(mesh.vertices[i as usize].pos);
+        let mut keys: Vec<(f32, u32)> = (0..tris)
+            .map(|t| {
+                let f = &mesh.indices[t * 3..t * 3 + 3];
+                let c = (pos(f[0]) + pos(f[1]) + pos(f[2])) / 3.0;
+                ((c - eye).length_squared(), t as u32)
+            })
+            .collect();
+        // Farthest first: later triangles draw over earlier ones.
+        keys.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        let mut out: Vec<u32> = Vec::with_capacity(tris * 3);
+        for (_, t) in keys {
+            let b = t as usize * 3;
+            out.extend_from_slice(&mesh.indices[b..b + 3]);
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&out);
+        if let Some(g) = self.fx.glass_order.as_mut().filter(|g| g.count as usize == out.len()) {
+            self.queue.write_buffer(&g.buf, 0, bytes);
+            g.eye = eye;
+            return;
+        }
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glass_order"),
+            size: bytes.len() as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&buf, 0, bytes);
+        self.fx.glass_order = Some(GlassOrder { buf, count: out.len() as u32, eye });
+    }
 }
 
 fn draw_mesh(pass: &mut wgpu::RenderPass<'_>, mesh: &MeshGpu) {
@@ -434,7 +520,7 @@ impl ViewportFx {
             ],
         });
         let env_layout = bgl(device, "env", &[Bind::Uniform, Bind::TexFilter, Bind::Sampler]);
-        let shadow_layout = bgl(device, "shadow", &[Bind::Uniform]);
+        let shadow_layout = bgl(device, "shadow", &[Bind::Uniform, Bind::TexLoad]);
         let ssao_layout = bgl(device, "ssao", &[Bind::Uniform, Bind::TexDepth, Bind::TexLoad]);
 
         let m_env = shader(device, "env", include_str!("../shaders/env.wgsl"));
@@ -500,7 +586,7 @@ impl ViewportFx {
                 bias: Default::default(),
             }),
         });
-        let p_shadow = depth_only_pipeline(device, "shadow", &l_shadow, &m_shadow, "vs_shadow");
+        let p_shadow = depth_only_pipeline(device, "shadow", &l_shadow, &m_shadow, "vs_shadow", Some("fs_shadow"));
         let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("viewport_post"),
             entries: &[
@@ -542,7 +628,7 @@ impl ViewportFx {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let p_prepass = depth_only_pipeline(device, "depth_prepass", &l_cam, m_vp, "vs_mesh");
+        let p_prepass = depth_only_pipeline(device, "depth_prepass", &l_cam, m_vp, "vs_mesh", None);
         let p_ao_prepass = make_pipeline(device, PipeDesc {
             label: "ao_prepass",
             layout: &l_cam,
@@ -614,6 +700,7 @@ impl ViewportFx {
             shadow_map,
             ao_depth: None,
             shade_depth: None,
+            glass_order: None,
             ssao_raw: None,
             ssao_blur: None,
             envs: [None, None, None, None],
@@ -670,6 +757,7 @@ impl ViewportFx {
     pub(super) fn mesh_changed(&mut self) {
         self.bounds = None;
         self.ground_y = None;
+        self.glass_order = None;
     }
 
     /// Prepares a source image: uploads it, builds its mips, prefilters the specular chain
@@ -850,6 +938,9 @@ impl Engine {
     /// Draws background, mesh (and wireframe) with all lighting effects into the viewport
     /// color/depth targets, which `render_viewport` has already sized.
     pub(super) fn draw_viewport(&mut self, cam: &OrbitCamera, settings: &ViewSettings, cam_bg: &wgpu::BindGroup) {
+        if settings.opacity_mode == OpacityMode::Blend {
+            self.update_glass_order(cam.eye());
+        }
         let (width, height) = {
             let c = self.vp_color.as_ref().unwrap();
             (c.width, c.height)
@@ -913,7 +1004,11 @@ impl Engine {
             ground2: [settings.ground_shadow_opacity.clamp(0.0, 1.0), settings.ground_grid as u32 as f32, 0.25, settings.emissive_intensity.clamp(0.0, 16.0)],
         };
         self.queue.write_buffer(&fx.fx_buf, 0, bytemuck::bytes_of(&fxu));
-        self.queue.write_buffer(&fx.shadow_buf, 0, bytemuck::bytes_of(&ShadowUniform { light_vp: light_vp.to_cols_array_2d() }));
+        let cast = settings.opacity_mode != OpacityMode::Ignore;
+        self.queue.write_buffer(&fx.shadow_buf, 0, bytemuck::bytes_of(&ShadowUniform {
+            light_vp: light_vp.to_cols_array_2d(),
+            flags: [cast as u32 as f32, 0.0, 0.0, 0.0],
+        }));
 
         let vp = cam.view_proj(aspect);
         let ssao_raw = fx.ssao_raw.as_ref().unwrap();
@@ -950,7 +1045,7 @@ impl Engine {
         let mut enc = self.device.create_command_encoder(&Default::default());
 
         if shadows {
-            let g = bind_group(&self.device, &fx.shadow_layout, &[Res::Buf(&fx.shadow_buf)]);
+            let g = bind_group(&self.device, &fx.shadow_layout, &[Res::Buf(&fx.shadow_buf), Res::View(&self.mat2.view)]);
             let mut pass = begin_pass(&mut enc, "shadow", &[], Some(depth_att(&fx.shadow_map.view)));
             pass.set_pipeline(&fx.p_shadow);
             pass.set_bind_group(0, &g, &[]);
@@ -1008,9 +1103,9 @@ impl Engine {
                 pass.set_pipeline(&self.pipes.vp_mesh_opaque);
                 draw_mesh(&mut pass, mesh);
                 pass.set_pipeline(&self.pipes.vp_glass_back);
-                draw_mesh(&mut pass, mesh);
+                draw_glass(&mut pass, mesh, self.fx.glass_order.as_ref());
                 pass.set_pipeline(&self.pipes.vp_glass_front);
-                draw_mesh(&mut pass, mesh);
+                draw_glass(&mut pass, mesh, self.fx.glass_order.as_ref());
             } else {
                 pass.set_pipeline(&self.pipes.vp_mesh);
                 draw_mesh(&mut pass, mesh);
