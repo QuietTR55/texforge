@@ -176,6 +176,25 @@ pub fn write_atomically(dir: &Path, write: impl FnOnce(&Path) -> Result<()>) -> 
 
 /// Files and folders a project save writes (or wrote in an older save). Anything else in a
 /// project folder belongs to the user and survives a save.
+/// Copies the `.mtl` files an OBJ names in `mtllib` lines next to it into `dir`, so its file
+/// materials (and the Color ID map built from them) survive a save. Only plain file names
+/// beside the OBJ are copied; a missing one is skipped (the mesh then loads as one material).
+fn copy_obj_materials(obj: &Path, dir: &Path) {
+    let (Ok(text), Some(src_dir)) = (std::fs::read_to_string(obj), obj.parent()) else { return };
+    for line in text.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("mtllib") else { continue };
+        for name in rest.split_whitespace() {
+            let plain = Path::new(name).file_name().is_some_and(|f| f == std::ffi::OsStr::new(name));
+            let src = src_dir.join(name);
+            if plain && src.is_file() && src_dir != dir {
+                if let Err(e) = std::fs::copy(&src, dir.join(name)) {
+                    log::warn!("could not copy material file {}: {e}", src.display());
+                }
+            }
+        }
+    }
+}
+
 fn is_project_entry(name: &str) -> bool {
     matches!(name, "project.json" | "images" | "hp_bake.json" | "id_map.json" | "bake.json" | "recovery.json")
         || name.starts_with("layer_")
@@ -233,6 +252,9 @@ fn write_project_files(
             } else if ext == "obj" || ext == "glb" || ext == "fbx" {
                 let dst = dir.join(format!("mesh.{ext}"));
                 std::fs::copy(p, &dst).with_context(|| format!("copying mesh {}", p.display()))?;
+                if ext == "obj" {
+                    copy_obj_materials(p, dir);
+                }
                 MeshSource::File(PathBuf::from(format!("mesh.{ext}")))
             } else {
                 MeshSource::File(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))

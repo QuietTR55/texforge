@@ -246,3 +246,66 @@ fn vertex_colors_survive_the_automatic_unwrap() {
     println!("{} vertices after unwrap, colors kept", m.vertices.len());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Distinct face materials of a mesh.
+fn materials(m: &Mesh) -> Vec<u32> {
+    let mut v = m.face_material.clone();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+#[test]
+fn unwrapped_mesh_written_as_obj_loads_back_the_same() {
+    let src = Mesh::load(Path::new("tests/fixtures/two_materials.obj")).unwrap();
+    assert_eq!(materials(&src), vec![0, 1], "fixture has two materials");
+    let mut un = unwrap(&src, &UnwrapOptions::default());
+    un.set_colors(un.vertices.iter().map(|v| if v.pos[0] > 0.0 { [1.0, 0.5, 0.0] } else { [0.0, 0.5, 1.0] }).collect());
+    let dir = std::env::temp_dir().join(format!("texforge_objexport_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("unwrapped.obj");
+    texforge::obj_export::write_obj(&un, &path).unwrap();
+    let back = Mesh::load(&path).unwrap();
+    assert!(!back.uvs_generated);
+    assert_eq!(back.indices.len(), un.indices.len());
+    assert_eq!(materials(&back), vec![0, 1], "materials survive");
+    // Faces are regrouped by material, so compare per face material: same set of UV triangles.
+    let tri_uvs = |m: &Mesh| {
+        let mut v: Vec<(u32, [i64; 6])> = (0..m.indices.len() / 3)
+            .map(|t| {
+                let k = |j: usize| m.vertices[m.indices[t * 3 + j] as usize].uv.map(|c| (c * 1e5).round() as i64);
+                let (a, b, c) = (k(0), k(1), k(2));
+                (m.face_material[t], [a[0], a[1], b[0], b[1], c[0], c[1]])
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(tri_uvs(&back), tri_uvs(&un), "UVs and materials per triangle survive");
+    assert_eq!(back.colors.len(), back.vertices.len(), "colors survive");
+    for (v, c) in back.vertices.iter().zip(&back.colors) {
+        let want = if v.pos[0] > 0.0 { [1.0, 0.5, 0.0] } else { [0.0, 0.5, 1.0] };
+        assert_eq!(*c, want);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn project_save_keeps_the_obj_material_file() {
+    let Ok((device, queue, _)) = texforge::headless_device() else {
+        eprintln!("no GPU adapter, skipping");
+        return;
+    };
+    let mesh = Mesh::load(Path::new("tests/fixtures/two_materials.obj")).unwrap();
+    let engine = Engine::new(device, queue, mesh, 64);
+    let doc = Document::default();
+    let dir = std::env::temp_dir().join(format!("texforge_mtl_project_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = texforge::project::MeshSource::File(Path::new("tests/fixtures/two_materials.obj").to_path_buf());
+    texforge::project::save_project(&dir, &engine, &doc, &src).unwrap();
+    assert!(dir.join("two_materials.mtl").is_file(), "the .mtl is copied with the mesh");
+    let loaded = texforge::project::load_project(&dir).unwrap();
+    assert_eq!(materials(&loaded.mesh), vec![0, 1], "materials survive a save and load");
+    println!("project mesh keeps {} materials", materials(&loaded.mesh).len());
+    let _ = std::fs::remove_dir_all(&dir);
+}

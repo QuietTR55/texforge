@@ -42,7 +42,26 @@ impl TexForgeApp {
         let opts = UnwrapOptions { resolution: 2048.0, ..self.unwrap_opts };
         let mesh = autouv::unwrap(&self.engine.mesh, &opts);
         let n = mesh.vertices.len();
-        self.status = format!("Generated new UVs for '{}' ({} vertices)", mesh.name, n);
+        // The project keeps a mesh file, not the mesh: write the unwrapped one and use it, so
+        // saving and reopening keep the new UVs (the original file is left alone).
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let written = eframe::storage_dir("TexForge")
+            .map(|d| d.join("meshes"))
+            .ok_or_else(|| anyhow::anyhow!("no storage folder"))
+            .and_then(|dir| {
+                std::fs::create_dir_all(&dir)?;
+                let stem = if mesh.name.is_empty() { "mesh".to_string() } else { mesh.name.replace(|c: char| !c.is_ascii_alphanumeric(), "_") };
+                let path = dir.join(format!("{stem}_unwrapped_{stamp}.obj"));
+                texforge::obj_export::write_obj(&mesh, &path)?;
+                Ok(path)
+            });
+        self.status = match &written {
+            Ok(_) => format!("Generated new UVs for '{}' ({} vertices)", mesh.name, n),
+            Err(e) => format!("Generated new UVs for '{}', but the mesh file could not be written ({e:#}): save the project before reloading the mesh", mesh.name),
+        };
+        if let Ok(path) = written {
+            self.mesh_source = texforge::project::MeshSource::File(path);
+        }
         self.engine.set_mesh(mesh);
     }
 }
