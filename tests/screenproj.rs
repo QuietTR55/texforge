@@ -3,7 +3,7 @@
 use texforge::camera::OrbitCamera;
 use texforge::document::*;
 use texforge::engine::geomask::geo_unit;
-use texforge::engine::screenproj::{place_decal, rasterize_outline, ScreenMask};
+use texforge::engine::screenproj::{place_decal, rasterize_outline, DecalChannels, DecalHeight, ScreenMask};
 use texforge::engine::{Engine, ViewSettings};
 use texforge::mesh::{Mesh, Vertex};
 
@@ -237,3 +237,168 @@ fn geometry_mask_still_restricts_projection() {
 
 
 
+
+/// Decodes one IEEE half-precision value (the H layer's Rg16Float texels).
+fn f16_value(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let mant = (bits & 0x3ff) as f32;
+    if exp == 0 {
+        sign * mant * 2f32.powi(-24)
+    } else {
+        sign * (1.0 + mant / 1024.0) * 2f32.powi(exp - 15)
+    }
+}
+
+/// Height (red) of every texel of the layer, row-major.
+fn heights(engine: &Engine, id: LayerId) -> Vec<f32> {
+    engine.read_layer(id).unwrap().h.chunks(4).map(|c| f16_value(u16::from_le_bytes([c[0], c[1]]))).collect()
+}
+
+/// A decal image: left half black, right half white, opaque.
+fn black_white_decal(size: u32) -> Vec<u8> {
+    let mut img = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let k = ((y * size + x) * 4) as usize;
+            let v = if x < size / 2 { 0 } else { 255 };
+            img[k..k + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    img
+}
+
+#[test]
+fn bilinear_upscale_has_intermediate_values_at_a_sharp_edge() {
+    // 8x8 image with a black/white edge at x = 4, drawn at 2x: the edge must blend.
+    let img = black_white_decal(8);
+    let decal = place_decal(VIEW, VIEW, &img, 8, 8, [128.0, 128.0], [16.0, 16.0], 0.0).unwrap();
+    let row = 128usize;
+    let mid: Vec<u8> = (120..136).map(|x| decal.rgba[(row * VIEW as usize + x) * 4]).collect();
+    let intermediate = mid.iter().filter(|&&v| v > 16 && v < 240).count();
+    assert!(intermediate >= 1, "bilinear sampling blends the edge: {mid:?}");
+    assert_eq!(decal.rgba[(row * VIEW as usize + 121) * 4 + 3], 255, "the image is opaque inside");
+}
+
+#[test]
+fn downscaled_checker_averages_to_grey() {
+    // 1-texel black/white checker drawn at a quarter size: box filtering gives grey, not aliasing.
+    let size = 64u32;
+    let mut img = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let k = ((y * size + x) * 4) as usize;
+            let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+            img[k..k + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let decal = place_decal(VIEW, VIEW, &img, size, size, [128.0, 128.0], [16.0, 16.0], 0.0).unwrap();
+    let mut worst = (255u8, 0u8);
+    for y in 122..134usize {
+        for x in 122..134usize {
+            let v = decal.rgba[(y * VIEW as usize + x) * 4];
+            worst = (worst.0.min(v), worst.1.max(v));
+        }
+    }
+    assert!(worst.0 >= 110 && worst.1 <= 145, "the checker averages to grey, got range {worst:?}");
+}
+
+#[test]
+fn rasterized_lasso_edge_is_antialiased() {
+    let tri: [[f32; 2]; 3] = [[20.0, 20.0], [230.0, 40.0], [100.0, 220.0]];
+    let cov = rasterize_outline(VIEW, VIEW, &tri);
+    let partial = cov.iter().filter(|&&c| c > 0 && c < 255).count();
+    assert!(partial > 100, "edge pixels take intermediate coverage: {partial}");
+    assert!(cov.iter().all(|&c| c == 0 || c == 255 || (c > 0 && c < 255)));
+    assert_eq!(cov[(60 * VIEW + 100) as usize], 255, "the interior is fully covered");
+    assert_eq!(cov[0], 0, "the corner is outside");
+}
+
+#[test]
+fn roughness_off_keeps_the_layer_roughness() {
+    let Some((mut engine, _doc, id)) = setup(big_quad()) else { return };
+    let before = engine.read_layer(id).unwrap().b;
+    let brush = Brush { opacity: 1.0, material: Material { color: [1.0, 0.0, 0.0], roughness: 0.1, metallic: 0.9, enabled: [true, true, true, false], ..Brush::default().material }, ..Brush::default() };
+    let chans = DecalChannels { color: true, roughness: false, metallic: true, height: DecalHeight::Off, emissive: None };
+    let img = black_white_decal(64);
+    let decal = place_decal(VIEW, VIEW, &img, 64, 64, [128.0, 128.0], [200.0, 200.0], 0.0).unwrap();
+    assert!(engine.project_decal(id, PaintTarget::Content, &decal, &brush, &chans, "Decal"));
+    let after = engine.read_layer(id).unwrap().b;
+    let painted_rough: Vec<u8> = after.chunks(4).filter(|c| c[3] > 0).map(|c| c[0]).collect();
+    assert!(!painted_rough.is_empty(), "the decal painted the metallic channel (ran on the GPU)");
+    let rough_changed = before.chunks(4).zip(after.chunks(4)).filter(|(b, a)| b[0] != a[0]).count();
+    assert_eq!(rough_changed, 0, "roughness off leaves B.r unchanged");
+    let metal_changed = before.chunks(4).zip(after.chunks(4)).filter(|(b, a)| b[1] != a[1]).count();
+    assert!(metal_changed > 100, "metallic on writes the brush value: {metal_changed}");
+}
+
+#[test]
+fn height_from_luminance_orders_like_the_image() {
+    let Some((mut engine, mut doc, id)) = setup(rounded_cube_front()) else { return };
+    let chans = DecalChannels {
+        color: true,
+        roughness: false,
+        metallic: false,
+        height: DecalHeight::Luminance { amount: 1.0, invert: false },
+        emissive: Some(1.0),
+    };
+    let img = black_white_decal(64);
+    let decal = place_decal(VIEW, VIEW, &img, 64, 64, [128.0, 128.0], [160.0, 160.0], 0.0).unwrap();
+    let brush = red();
+    let h0 = heights(&engine, id);
+    assert!(engine.project_decal(id, PaintTarget::Content, &decal, &brush, &chans, "Decal"));
+    assert_eq!(engine.undo_len(), (1, 0), "channels and all: one undo step");
+    let h = heights(&engine, id);
+    let alpha = alphas(&engine, id);
+    let res = RES as usize;
+    let (mut dark, mut bright) = (Vec::new(), Vec::new());
+    for t in 0..res * res {
+        if alpha[t] < 250 {
+            continue;
+        }
+        let x = t % res;
+        if (x as i32 - 128).abs() < 60 && x < 128 {
+            dark.push(h[t]);
+        } else if (x as i32 - 128).abs() < 60 && x > 128 {
+            bright.push(h[t]);
+        }
+    }
+    assert!(dark.len() > 100 && bright.len() > 100, "both halves painted: {} / {}", dark.len(), bright.len());
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    let (md, mb) = (mean(&dark), mean(&bright));
+    println!("height from luminance: dark {md:.3}, bright {mb:.3}");
+    assert!(md < 0.2 && mb > 0.8, "black gives low height, white high: {md} / {mb}");
+    let untouched = h0.iter().zip(&h).filter(|(a, b)| a != b).count();
+    assert!(untouched > 100, "height changed under the decal");
+    // Emissive = image color x 1: the white half glows, the black half does not.
+    let emis = engine.read_layer(id).unwrap().e;
+    let (mut e_dark, mut e_bright) = (Vec::new(), Vec::new());
+    for t in 0..res * res {
+        let x = t % res;
+        if alpha[t] < 250 || (x as i32 - 128).abs() >= 60 || x == 128 {
+            continue;
+        }
+        if x < 128 {
+            e_dark.push(emis[t * 4] as f32);
+        } else {
+            e_bright.push(emis[t * 4] as f32);
+        }
+    }
+    let (ed, eb) = (mean(&e_dark), mean(&e_bright));
+    assert!(eb > 200.0 && ed < 20.0, "emissive follows the image color: dark {ed}, bright {eb}");
+
+    if let Ok(dir) = std::env::var("TEXFORGE_RENDER_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        engine.composite(&doc);
+        engine.render_viewport(&front(), VIEW, VIEW, &ViewSettings::default());
+        let (vw, vh, vp) = engine.read_viewport().unwrap();
+        image::save_buffer(std::path::Path::new(&dir).join("decal_height.png"), &vp, vw, vh, image::ColorType::Rgba8).unwrap();
+    }
+    assert!(engine.undo(&mut doc));
+    assert!(heights(&engine, id).iter().zip(&h0).all(|(a, b)| a == b), "one undo restores the height");
+}
+
+/// The rounded cube seen from +Z (its front face covers the view).
+fn rounded_cube_front() -> Mesh {
+    Mesh::rounded_cube(32, 0.12)
+}

@@ -1,10 +1,10 @@
 //! Decal tool: an image placed over the 3D view (center, size, angle in viewport pixels),
-//! projected once with `Engine::project_screen_named` on Enter or "Apply decal". The image's
+//! projected once with `Engine::project_decal` on Enter or "Apply decal". The image's
 //! rgb is the color on the Content target; its alpha is the coverage (and the only input on a
 //! mask target). Which channels get paint comes from the brush material's enabled channels.
 
 use super::*;
-use texforge::engine::screenproj::{place_decal, ScreenMask};
+use texforge::engine::screenproj::{place_decal, DecalChannels, DecalHeight, ScreenMask};
 
 /// The overlay opacity (the image is drawn at this alpha over the viewport).
 const OVERLAY_ALPHA: u8 = 153;
@@ -24,9 +24,28 @@ enum DecalDrag {
     Rotate,
 }
 
+/// Where the decal's height comes from, as the panel offers it.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum HeightMode {
+    #[default]
+    Off,
+    Brush,
+    Luminance,
+}
+
 #[derive(Default)]
 pub struct DecalUi {
     image: Option<DecalImage>,
+    color: bool,
+    roughness: bool,
+    metallic: bool,
+    height_mode: HeightMode,
+    height_amount: f32,
+    height_invert: bool,
+    emissive: bool,
+    emissive_intensity: f32,
+    /// Mirror the image horizontally / vertically before placing it.
+    flip: [bool; 2],
     /// Center, size (viewport pixels) and angle (radians, clockwise on screen).
     center: [f32; 2],
     size: [f32; 2],
@@ -36,6 +55,50 @@ pub struct DecalUi {
     /// Viewport size in pixels at the last frame.
     view: [f32; 2],
     drag: Option<DecalDrag>,
+}
+
+impl DecalUi {
+    /// Channel defaults for a newly loaded image (color, roughness and metallic on).
+    fn set_defaults(&mut self) {
+        self.color = true;
+        self.roughness = true;
+        self.metallic = true;
+        self.height_amount = 1.0;
+        self.emissive_intensity = 1.0;
+    }
+
+    /// The channel options the panel shows, as the engine takes them.
+    fn channels(&self) -> DecalChannels {
+        let height = match self.height_mode {
+            HeightMode::Off => DecalHeight::Off,
+            HeightMode::Brush => DecalHeight::Brush,
+            HeightMode::Luminance => DecalHeight::Luminance { amount: self.height_amount, invert: self.height_invert },
+        };
+        DecalChannels {
+            color: self.color,
+            roughness: self.roughness,
+            metallic: self.metallic,
+            height,
+            emissive: self.emissive.then_some(self.emissive_intensity),
+        }
+    }
+}
+
+/// The RGBA image mirrored horizontally and/or vertically, or None when neither flip is set.
+fn flip_rgba(rgba: &[u8], w: u32, h: u32, flip: [bool; 2]) -> Option<Vec<u8>> {
+    if !flip[0] && !flip[1] {
+        return None;
+    }
+    let (w, h) = (w as usize, h as usize);
+    let mut out = vec![0u8; rgba.len()];
+    for y in 0..h {
+        let sy = if flip[1] { h - 1 - y } else { y };
+        for x in 0..w {
+            let sx = if flip[0] { w - 1 - x } else { x };
+            out[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&rgba[(sy * w + sx) * 4..(sy * w + sx) * 4 + 4]);
+        }
+    }
+    Some(out)
 }
 
 impl TexForgeApp {
@@ -69,6 +132,47 @@ impl TexForgeApp {
                 self.decal.angle = deg.to_radians();
             }
         });
+        ui.horizontal(|ui| {
+            if ui.button("Fit to view").clicked() {
+                self.decal.placed = false;
+            }
+            if ui.button("Flip H").clicked() {
+                self.decal.flip[0] = !self.decal.flip[0];
+            }
+            if ui.button("Flip V").clicked() {
+                self.decal.flip[1] = !self.decal.flip[1];
+            }
+        });
+        ui.separator();
+        ui.label("Channels");
+        let d = &mut self.decal;
+        ui.checkbox(&mut d.color, "Color (from the image)");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut d.roughness, "Roughness");
+            ui.checkbox(&mut d.metallic, "Metallic");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Height");
+            let text = match d.height_mode {
+                HeightMode::Off => "Off",
+                HeightMode::Brush => "From brush",
+                HeightMode::Luminance => "From image luminance",
+            };
+            egui::ComboBox::from_id_salt("decal_height").selected_text(text).show_ui(ui, |ui| {
+                ui.selectable_value(&mut d.height_mode, HeightMode::Off, "Off");
+                ui.selectable_value(&mut d.height_mode, HeightMode::Brush, "From brush");
+                ui.selectable_value(&mut d.height_mode, HeightMode::Luminance, "From image luminance");
+            });
+        });
+        if d.height_mode == HeightMode::Luminance {
+            ui.add(egui::Slider::new(&mut d.height_amount, 0.0..=1.0).text("Amount"));
+            ui.checkbox(&mut d.height_invert, "Invert");
+        }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut d.emissive, "Emissive (image color ×)");
+            ui.add_enabled(d.emissive, egui::DragValue::new(&mut d.emissive_intensity).range(0.0..=100.0).speed(0.05));
+        });
+        ui.separator();
         let on_mask = self.target == PaintTarget::Mask || self.doc.selected_layer().is_some_and(Layer::is_mask_only);
         let note = if on_mask { "Mask target: the alpha paints as coverage." } else { "Content target: the image's colors are painted." };
         ui.label(RichText::new(note).weak());
@@ -90,6 +194,7 @@ impl TexForgeApp {
                 );
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "decal".into());
                 self.decal.image = Some(DecalImage { name, w, h, rgba: rgba.into_raw(), tex });
+                self.decal.set_defaults();
                 self.decal.placed = false;
                 self.decal.drag = None;
             }
@@ -121,6 +226,7 @@ impl TexForgeApp {
             let (w, h) = (size.0 as f32, size.1 as f32);
             let fit = (w.min(h) * 0.5) / img_w.max(img_h) as f32;
             self.decal.center = [w / 2.0, h / 2.0];
+            // The image keeps its aspect: the longer side is half the view's shorter side.
             self.decal.size = [img_w as f32 * fit, img_h as f32 * fit];
             self.decal.angle = 0.0;
             self.decal.placed = true;
@@ -182,7 +288,9 @@ impl TexForgeApp {
             self.status = "Decal: the 3D view is not rendered yet".into();
             return;
         }
-        let Some(placed) = place_decal(w, h, &img.rgba, img.w, img.h, self.decal.center, self.decal.size, self.decal.angle) else {
+        let flipped = flip_rgba(&img.rgba, img.w, img.h, self.decal.flip);
+        let rgba: &[u8] = flipped.as_deref().unwrap_or(&img.rgba);
+        let Some(placed) = place_decal(w, h, rgba, img.w, img.h, self.decal.center, self.decal.size, self.decal.angle) else {
             self.status = "Decal: nothing to place".into();
             return;
         };
@@ -199,7 +307,8 @@ impl TexForgeApp {
             (PaintTarget::Content, placed)
         };
         self.commit_layer_edit();
-        if self.engine.project_screen_named(id, target, &mask, &self.brush, false, "Decal") {
+        let channels = self.decal.channels();
+        if self.engine.project_decal(id, target, &mask, &self.brush, &channels, "Decal") {
             self.status = "Applied decal".into();
             self.note_painted_color();
         } else {
@@ -218,7 +327,9 @@ impl TexForgeApp {
         let (s, co) = self.decal.angle.sin_cos();
         let at = |lx: f32, ly: f32| Pos2::new(c.x + co * lx - s * ly, c.y + s * lx + co * ly);
         let corners = [at(-hw, -hh), at(hw, -hh), at(hw, hh), at(-hw, hh)];
-        let uvs = [Pos2::new(0.0, 0.0), Pos2::new(1.0, 0.0), Pos2::new(1.0, 1.0), Pos2::new(0.0, 1.0)];
+        let (fu, fv) = (self.decal.flip[0], self.decal.flip[1]);
+        let uv = |u: f32, v: f32| Pos2::new(if fu { 1.0 - u } else { u }, if fv { 1.0 - v } else { v });
+        let uvs = [uv(0.0, 0.0), uv(1.0, 0.0), uv(1.0, 1.0), uv(0.0, 1.0)];
         let tint = Color32::from_white_alpha(OVERLAY_ALPHA);
         let mut mesh = egui::Mesh::with_texture(img.tex.id());
         for k in 0..4 {
@@ -229,6 +340,6 @@ impl TexForgeApp {
         painter.add(egui::Shape::mesh(mesh));
         let mut outline = corners.to_vec();
         outline.push(corners[0]);
-        painter.add(egui::Shape::line(outline, Stroke::new(1.0, Color32::WHITE)));
+        painter.add(egui::Shape::line(outline, Stroke::new(1.0, Color32::from_white_alpha(220))));
     }
 }
