@@ -43,7 +43,8 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   pan/zoom, channel modes and a UV wireframe. Strokes show up in both views at once.
 - **Channels:** base color, roughness, metallic, height, emissive and opacity. Each brush
   channel can be turned on or off, so you can, for example, paint roughness only or carve
-  height only. Opacity shows as a cutout or blended in the viewport.
+  height only. Opacity shows as a cutout or blended in the viewport (see-through, with
+  the back faces and what's behind visible; painting still hits the front surface).
 - **Brush:** size, hardness, flow (builds up within a stroke), opacity (cap per stroke),
   spacing, angle fade, flow and size jitter; paint/erase; material presets.
 - **Brush presets:** eight built-ins (hard round, soft airbrush, grunge dirt, scratches,
@@ -131,7 +132,7 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   built-ins (edge wear, chipped edges, cavity dirt, dust, leaks, ground dirt, scratched
   edges, sun-bleached).
 - **Mask effects:** blur, levels, grow/shrink, sharpen and a gradient fill for painted masks,
-  each one undo step.
+  with a live preview, each one undo step; blur and grow stay inside UV islands.
 - **Mesh map baking:** ambient occlusion and thickness, baked on the GPU in the background
   and saved with the project. Baked AO also shades the viewport and can be exported.
 - **High → low poly normal baking:** load a high-poly mesh and bake its detail into a

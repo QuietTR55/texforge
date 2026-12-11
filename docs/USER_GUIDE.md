@@ -250,6 +250,12 @@ project.
 Further controls are listed below: **Flow jitter** (0 to 1, default 0, random flow per
 stamp), **Pen pressure**, and the **Alpha** and **Stencil** sections.
 
+**Variation** shows a preview of a stroke with the current brush, and varies the paint from
+stroke to stroke: **Hue**, **Saturation** and **Value** shift the color, **Roughness** and
+**Metallic** shift the material, each by a random amount up to the slider (0 to 1). Each
+stroke is uniform; the next one gets new values. **Seed** picks a different random
+sequence. Presets save these settings.
+
 #### Target: content or mask
 
 The **Target** row chooses what you paint:
@@ -517,8 +523,9 @@ For painted masks, **Mask > Mask effects…** in the layer's right-click menu ap
 - **Blur** (radius in texels), **Levels** (input and output range, gamma), **Grow / shrink**
   (by up to 32 texels), **Sharpen**, and **Gradient** (a linear ramp between two UV points).
 
-Each **Apply** is one undo step. There is no live preview: undo and try again. Blur and grow
-work on the texture, so they can bleed across UV seams by their radius.
+With **Live preview** on (the default), the model shows the result while you move the
+sliders; nothing changes until **Apply**, which is one undo step. Blur, grow/shrink and
+sharpen stay inside each UV island, so they never bleed across seams.
 
 ### Anchors
 
@@ -826,6 +833,10 @@ Under **Ground & turntable**:
 
 Under **Camera** (and the **View** menu):
 
+- **Opacity** (the drop-down next to the view mode): **Cutout** drops texels below half
+  opacity, **Blend** shows them see-through, with what's behind showing through and the
+  inside of the mesh visible, and **Ignore** draws everything opaque. Painting always hits
+  the frontmost surface, even a transparent one.
 - **Projection**: **Orthographic (5)** or perspective. Painting works in both.
 - **Field of view**: 10° to 100°, in perspective.
 - **Frame mesh (F)** fits the mesh to the view.
@@ -1004,7 +1015,9 @@ A mesh without UVs is unwrapped automatically when it loads. **File > Auto unwra
 makes new UVs for the current mesh (angle and padding options). Existing paint is laid out
 by the old UVs and won't follow, and the step can't be undone (the project is autosaved
 first). The unwrapped mesh is written as an OBJ and becomes the project's mesh, so the new
-UVs are kept when you save.
+UVs are kept when you save. Charts never overlap themselves in UV space: surfaces that
+would fold over (a spiral, a bumpy area) are split, and tiny charts are merged into their
+neighbours.
 
 ### Autosave and recovery
 

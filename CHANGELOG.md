@@ -68,6 +68,11 @@ All notable changes to TexForge are listed here. The format follows
   or cylindrical projection, with a 3D transform and "Fit to mesh") or a procedural pattern
   (noise, cells, fractal noise).
 - Material browser with rendered sphere thumbnails.
+- Brush variation: hue, saturation, value, roughness and metallic change randomly from
+  stroke to stroke; the brush panel shows a stroke preview.
+- Mask effects have a live preview and stay inside UV islands.
+- Blended opacity in the viewport is see-through: back faces and what's behind show, and
+  painting still hits the front surface.
 - Pattern mask generator: any procedural pattern as a mask (UV or triplanar); the leaking
   rust, brick and tile smart materials use it.
 - Smart masks (`.tfmask`) with eight built-ins, and mask effects: blur, levels, grow/shrink,
@@ -168,6 +173,8 @@ All notable changes to TexForge are listed here. The format follows
   second one doesn't autosave over the first's recovery file.
 - OBJ material files are copied into the project, so file materials survive a save.
 - The wireframe no longer draws hidden parts; smart material paint is resampled smoothly.
+- The automatic unwrap splits charts that would fold over themselves (spirals, bumpy
+  surfaces) and merges tiny charts.
 - Planar fill projections ignored the 2D rotation; spherical projections shimmer less at the
   poles.
 

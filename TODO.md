@@ -99,6 +99,13 @@ import, mipmapped viewport sampling, export presets dialog, 21 tests.
 - [x] Reused generator uniform buffers (CPU submit 6.3 → 4.5 ms at 2048²×30); bench
       survives GPU out-of-memory
 
+2026-12-11, ninth batch:
+- [x] Mask effects stay inside UV islands, with a live preview
+- [x] Viewport transparency (Blend shows what's behind; painting hits the front surface)
+- [x] Auto unwrap never folds a chart over itself; tiny charts merged
+- [x] Brush variation per stroke (hue, saturation, value, roughness, metallic) and a stroke
+      preview
+
 ## Needs a human
 
 Nobody has clicked through any of the new UI. Engine-side behavior is covered by tests; the
@@ -164,20 +171,21 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
 - glTF MASK/BLEND is decided from covered texels only.
 - Emissive is stored as 8-bit 0–1; the HDR intensity is one value for the viewport and one
   for export, not per layer. Folder emissive mixes by the folder
-  mask without a blend mode. Blended opacity in the viewport writes depth, so transparent
-  surfaces hide what's behind them.
+  mask without a blend mode. Blended opacity sorts per draw (back faces, then front faces),
+  not per triangle, so overlapping transparent shells can mis-order; transparent texels
+  still cast full shadows and emit no bloom.
+- Brush variation is per stroke only; per-dab variation needs a stroke color texture that
+  the apply pass (at the 16-texture limit) can't take without a separate pass.
 - The memory warning is an estimate (wgpu reports no VRAM size) and only guards resolution
   changes. A second editor running at once doesn't autosave.
 - Turntable GIFs use a fixed palette per frame (no video formats).
 - The auto unwrap packs bounding rectangles (about 52% coverage on a torus, 69% on a
-  sphere) and has no chart size cap or tiny-chart merge.
-- Lasso fills select whole faces by their centre; there is no pixel-accurate lasso. Mask
-  effects ignore UV island borders (blur and grow can bleed across seams by their radius)
-  and have no live preview.
+  sphere) with uniform texel density; it doesn't straighten charts.
+- Lasso fills select whole faces by their centre; there is no pixel-accurate lasso.
 - Thickness bake is approximate for meshes with holes; the Light generator casts no shadows.
 - FBX: 7.x only (FBX 6 ASCII is refused); only the XYZ rotation order is tested. "Reload mesh" re-reads the project's own copy
   once saved.
-- Smart material paint is resampled nearest-neighbour and only lines up on the same UVs.
+- Smart material paint is resampled bilinearly and only lines up on the same UVs.
 - The composite shader is at the 16 sampled-texture limit and passes at the 32-byte color
   target limit: a further layer channel needs a different layout. Stacked Anchor masks must
   read the same source (alpha/luminance vs. height) as the primary one. Texture set import
