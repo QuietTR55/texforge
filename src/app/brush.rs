@@ -282,6 +282,29 @@ impl TexForgeApp {
             });
             ui.label(RichText::new(format!("Pen pressure now: {:.2} (a mouse always reports 1.00)", self.bx.pressure)).weak());
         });
+        egui::CollapsingHeader::new("Variation").show(ui, |ui| {
+            ui.label(RichText::new("Each stroke draws one random offset, so a stroke stays even while strokes differ.").small().weak());
+            egui::Grid::new("variation_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                ui.label("Hue");
+                ui.add(egui::Slider::new(&mut self.brush.color_jitter[0], 0.0..=1.0)).on_hover_text("Random hue shift per stroke (up to half a turn at 1)");
+                ui.end_row();
+                ui.label("Saturation");
+                ui.add(egui::Slider::new(&mut self.brush.color_jitter[1], 0.0..=1.0)).on_hover_text("Random saturation shift per stroke");
+                ui.end_row();
+                ui.label("Value");
+                ui.add(egui::Slider::new(&mut self.brush.color_jitter[2], 0.0..=1.0)).on_hover_text("Random brightness shift per stroke");
+                ui.end_row();
+                ui.label("Roughness");
+                ui.add(egui::Slider::new(&mut self.brush.material_jitter[0], 0.0..=1.0)).on_hover_text("Random roughness shift per stroke");
+                ui.end_row();
+                ui.label("Metallic");
+                ui.add(egui::Slider::new(&mut self.brush.material_jitter[1], 0.0..=1.0)).on_hover_text("Random metallic shift per stroke");
+                ui.end_row();
+                ui.label("Seed");
+                ui.add(egui::DragValue::new(&mut self.brush.jitter_seed)).on_hover_text("Same seed, same sequence of stroke variations");
+                ui.end_row();
+            });
+        });
         egui::CollapsingHeader::new("Material sources").show(ui, |ui| {
             ui.label(RichText::new("Images or patterns replace the flat material per channel. Flat = all constant.").small().weak());
             ui.horizontal(|ui| {
