@@ -30,8 +30,10 @@ All notable changes to TexForge are listed here. The format follows
 - Symmetry across X, Y and Z through a movable center, radial symmetry (up to 32 copies),
   U/V mirroring and wrap-around painting in the 2D view, lazy mouse, Shift+click straight
   lines, and an eyedropper.
-- Emissive and opacity channels in painting, compositing and the viewport (cutout or blended
-  opacity, Emissive and Opacity views).
+- Emissive and opacity channels in painting, fills (constant, image or pattern),
+  compositing, the viewport (cutout or blended opacity, Emissive and Opacity views),
+  projects and exports.
+- Symmetry guides in the 3D and 2D views.
 
 ### Layers & materials
 
@@ -43,7 +45,8 @@ All notable changes to TexForge are listed here. The format follows
   show layer thumbnails.
 - Folders blend their contents as one, with their own blend mode, opacity, mask and generator,
   and nest inside each other.
-- Merge down and flatten, both undoable.
+- Merge down and flatten, both undoable. Merging onto a fill layer rasterizes it first.
+- Locking a folder locks the layers inside it. Folders nest at most 8 levels.
 - Copy and paste layers and folders (also between projects and resolutions), move to
   top/bottom or into a new folder, rasterize a fill, export a layer, and mask operations
   (invert, clear, from alpha, from the color ID selection, bake generators into the mask,
@@ -52,8 +55,10 @@ All notable changes to TexForge are listed here. The format follows
   Levels on color, roughness, metallic or height, gradient map, color balance, invert,
   posterize and threshold.
 - Filter layers: blur, sharpen, noise, warp and directional blur.
-- Fill layers take each channel from a constant, an image (UV projection with tiling, offset
-  and rotation, or triplanar) or a procedural pattern (noise, cells, fractal noise).
+- Fill layers take each channel from a constant, an image (UV, triplanar, planar, spherical
+  or cylindrical projection, with a 3D transform and "Fit to mesh") or a procedural pattern
+  (noise, cells, fractal noise).
+- Material browser with rendered sphere thumbnails.
 - Smart materials: save fill and adjustment layers as a `.tfmat` in a library and apply them
   in one undoable step. Six built-ins: painted metal, rusty iron, worn plastic, dusty
   surface, gold, rubber.
@@ -109,6 +114,12 @@ All notable changes to TexForge are listed here. The format follows
   keeping the layers.
 - Resolution from 512 to 4096. Changing it resamples every layer and warns first if the
   estimated GPU memory gets too high.
+- glTF / GLB model export with embedded textures (File menu, `texforge-export --gltf`).
+- Emissive and Opacity export files, added when the project uses them.
+- Painting on the top layer of a big stack reuses the composite below it: a stroke frame at
+  4096² with 30 layers takes 9 ms instead of 98 ms.
+- Shortcuts for new/duplicate/delete layer, merge down, flatten, Save as, and camera
+  bookmarks 1–9.
 - Atomic project saves; parallel PNG encoding and decoding makes save and load 2–3× faster.
 - Preferences window (UI scale, theme, autosave, defaults, undo memory) with customizable
   keyboard shortcuts that match modifiers exactly, and a New project dialog.
@@ -120,6 +131,8 @@ All notable changes to TexForge are listed here. The format follows
 ### Fixed
 
 - Adjustment layers with a generator applied it twice, so their effect came out squared.
+- The Color selection generator now honors level, contrast, noise and invert.
+- GPU tests could segfault when they created devices in parallel (NVIDIA driver).
 
 ### Tooling
 

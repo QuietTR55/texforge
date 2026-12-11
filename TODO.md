@@ -1,6 +1,6 @@
 # TexForge TODO
 
-Last updated 2026-12-11 (fourth batch).
+Last updated 2026-12-11 (fifth batch).
 
 ## Done
 
@@ -55,9 +55,20 @@ import, mipmapped viewport sampling, export presets dialog, 21 tests.
 - [x] Layer copy/paste, mask operations, rasterize fill, move commands; grouped undo steps
 - [x] Robustness: log file, GPU error/device-loss handling, crash markers, atomic saves,
       GPU memory warning, input validation
-- [x] Emissive and opacity: GPU core (painting, composite, viewport); save/export/UI pending
+- [x] Emissive and opacity: GPU core (painting, composite, viewport)
 - [x] User guide (`docs/USER_GUIDE.md`) and UI review notes (`docs/guide-review-notes.md`)
 - [x] Fix: adjustment generators were applied twice
+
+2026-12-11, fifth batch (7 feature branches, 315 tests):
+- [x] Emissive and opacity end to end: project files, export files, brush/fill UI, image and
+      pattern sources, rasterize
+- [x] Composite prefix cache while painting (4096²×30 layers: 98 → 9 ms per top-layer frame)
+- [x] UI fixes from the guide review, layer and bookmark shortcuts, symmetry guides
+- [x] Planar, spherical and cylindrical fill projections with a 3D transform
+- [x] glTF / GLB model export (menu and CLI)
+- [x] Material thumbnails
+- [x] Color selection levels, merge down onto fills, inherited folder locks, nesting cap
+- [x] Fix: parallel GPU device creation segfaulted the NVIDIA driver in tests
 
 ## Needs a human
 
@@ -94,6 +105,10 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
       context menu (copy/paste, Mask submenu, rasterize, move); Preferences and shortcut
       editor; New project dialog; device-lost modal and memory warning; Emissive/Opacity views
       and opacity modes.
+- [ ] Fifth batch: material thumbnails in the browser, emissive/opacity rows in the brush and
+      fill editors, projection controls and "Fit to mesh", symmetry guides, the new
+      shortcuts, "Export model as glTF…" opened in Blender (check the normal map's
+      handedness and that textures aren't flipped).
 - [ ] Release workflow has never run: try a `workflow_dispatch` run before the first tag.
 - [ ] `cargo fmt`: the code doesn't match rustfmt at any width. One big formatting commit
       (with a `rustfmt.toml`, e.g. `max_width = 130`) then `fmt --check` in CI?
@@ -101,9 +116,12 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
 
 ## Known limits of what was built
 
-- Non-Normal folder blend modes are approximate for multi-layer groups. Locking a folder
-  doesn't lock its members. Folders deeper than 8 levels composite flat.
-- Merge down needs a paint layer below.
+- Non-Normal folder blend modes are approximate for multi-layer groups. Moving a folder with
+  a deep subtree can still exceed the 8-level nesting cap (it then composites flat).
+- Spherical and cylindrical projections show seams and pole artifacts; planar ignores the 2D
+  rotation and spherical ignores stretch.
+- The glTF export writes base alpha 1 (opacity isn't in it yet) and has no "original scale"
+  switch.
 - Emissive is stored as 8-bit 0–1 (no HDR intensity). Folder emissive mixes by the folder
   mask without a blend mode. Blended opacity in the viewport writes depth, so transparent
   surfaces hide what's behind them.
@@ -118,12 +136,11 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
   normal). The high-poly bake makes normals only; GPU copy is 8-bit.
 - Smudge carries no paint between batches beyond the strength mix; blur weights roughness,
   metallic and height by the color alpha.
-- The Color selection generator ignores level/contrast/noise.
 
 ## Next
 
 Painting
-- [ ] Emissive and opacity: project save/load, export channels, brush/fill UI, image sources
+- [ ] HDR emissive intensity
 
 Layers
 - [ ] Normal-map channel in the composite (image fills, painting)
@@ -132,7 +149,7 @@ Baking & meshes
 - [ ] Texture sets / multiple materials per mesh, UDIMs
 
 Engine & quality
-- [ ] 4096² painting: reuse the composite below the painted layer during a stroke, then
-      dirty rects (`texforge-bench` measures it: about 2.5 ms per layer per composite)
+- [ ] Dirty rects: painting a low layer of a big stack still recomposites everything above
+      it (about 2.5 ms per layer at 4096²)
 
 Constraint for all of the above: render passes only, `Features::empty()`, default limits (see CLAUDE.md).

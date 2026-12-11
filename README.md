@@ -41,8 +41,9 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   perspective and orthographic cameras.
 - **2D texture view.** Paint directly in UV space next to (or instead of) the 3D view, with
   pan/zoom, channel modes and a UV wireframe. Strokes show up in both views at once.
-- **Channels:** base color, roughness, metallic, and height. Each brush channel can be turned
-  on or off, so you can, for example, paint roughness only or carve height only.
+- **Channels:** base color, roughness, metallic, height, emissive and opacity. Each brush
+  channel can be turned on or off, so you can, for example, paint roughness only or carve
+  height only. Opacity shows as a cutout or blended in the viewport.
 - **Brush:** size, hardness, flow (builds up within a stroke), opacity (cap per stroke),
   spacing, angle fade, flow and size jitter; paint/erase; material presets.
 - **Brush presets:** eight built-ins (hard round, soft airbrush, grunge dirt, scratches,
@@ -63,7 +64,8 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   faces; the faces under the cursor are highlighted first.
 - **Symmetry** across the object's X, Y and Z planes through a movable center (or "set from
   cursor"), **radial symmetry** with up to 32 copies around an axis, and in the 2D view
-  mirroring across U/V plus **wrap-around painting** for tileable textures.
+  mirroring across U/V plus **wrap-around painting** for tileable textures. Guides show the
+  mirror planes in both views.
 - **Lazy mouse**, Shift+click straight lines, and an **eyedropper** that copies the material
   under the cursor into the brush.
 
@@ -74,7 +76,8 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   (Normal, Multiply, Screen, Overlay, Add, Darken, Lighten, dodges and burns, Soft/Hard/Vivid/
   Linear Light, Difference, Exclusion, Subtract, Divide, Hue, Saturation, Color, Luminosity)
   and separate blend modes for roughness, metallic and height. Drag to reorder (also into and
-  out of folders), double-click to rename, lock, thumbnails. Images can be imported as a
+  out of folders), double-click to rename, lock (locking a folder locks its contents),
+  thumbnails. Images can be imported as a
   paint layer in any channel.
 - **Layer operations:** copy and paste layers and folders (also between projects, at any
   resolution), move to top/bottom or into a new folder, rasterize a fill into a paint layer,
@@ -82,15 +85,18 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   color ID selection, bake the generators into a paintable mask, import and export masks.
 - **Folders** blend their contents as one, with their own blend mode, opacity, mask and
   generator. Folders nest.
-- **Merge down and flatten**, both undoable.
+- **Merge down and flatten**, both undoable; merging onto a fill layer rasterizes it first.
 - **Adjustment layers:** hue, saturation, brightness, contrast, roughness and metallic
   offsets, Levels (input/output range and gamma on color, roughness, metallic or height),
   gradient map, color balance, invert, posterize and threshold, applied to everything below,
   shaped by the layer's mask and generator.
 - **Filter layers:** blur, sharpen, noise, warp and directional blur of everything below,
   shaped by a mask and generator.
-- **Fill layers** take each channel from a constant, an image (UV projection with tiling,
-  offset and rotation, or triplanar) or a procedural pattern (noise, cells, fractal noise).
+- **Fill layers** take each channel from a constant, an image or a procedural pattern
+  (noise, cells, fractal noise). Images project through the UVs (tiling, offset, rotation),
+  triplanar, planar, spherical or cylindrical, with a 3D center, rotation and stretch and
+  "Fit to mesh".
+- **Material browser** with rendered sphere thumbnails of presets, built-ins and your library.
 - **Smart materials:** save fill and adjustment layers (with their generators and images) as
   a `.tfmat` in your library and apply them to any project in one undoable step. Six
   built-ins: painted metal, rusty iron, worn plastic, dusty surface, gold, rubber. Paint
@@ -143,7 +149,10 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
 - **Export templates:** pack any channel (base color, roughness, metallic, height, normal,
   baked AO, constants, each optionally inverted) into any output file, with `$project`,
   `$mesh` and `$map` name patterns. Built-in templates for Unreal, Unity, Godot and glTF, and
-  your own saved as JSON.
+  your own saved as JSON. Emissive and opacity maps are added when the project uses them.
+- **glTF / GLB model export** (File menu or `texforge-export --gltf`): the mesh in its
+  original scale with base color, ORM, normal and emissive textures embedded, ready for any
+  glTF viewer or engine.
 - PNG (8/16-bit), TGA and EXR (half/float), any output size, configurable UV padding
   (including infinite), Normal map in OpenGL or DirectX convention. Export settings are saved
   with the project.
@@ -194,6 +203,10 @@ exactly, so `B` doesn't fire while Ctrl is held.
 | `1` / `3` / `7` | Front / right / top view (Ctrl: opposite side) |
 | Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z | Undo / Redo |
 | Ctrl/Cmd+C, Ctrl/Cmd+V | Copy / paste the selected layer |
+| Ctrl+Alt+N / F / D, Delete | New paint layer / new fill layer / duplicate / delete layer |
+| Ctrl+Alt+M, Ctrl+Alt+E | Merge down / flatten |
+| Ctrl+Shift+S | Save project as |
+| Ctrl+Alt+1 … 9 | Go to camera bookmark 1 … 9 |
 | Ctrl/Cmd+S, Ctrl/Cmd+E | Save project / Export textures |
 
 ## Architecture
@@ -248,11 +261,11 @@ opacity+coverage, and an R8 mask. Fill layers store only the mask (4 MB).
 
 ## Roadmap (not implemented yet)
 
-- Emissive and opacity channels: painting, compositing and the viewport work; saving them in
-  projects, exporting them and their brush/fill controls are in progress
 - Texture sets / multiple materials per mesh, UDIMs
 - A normal-map channel in layers (image fills, painting)
-- Faster 4096² strokes (reusing the composite below the painted layer, dirty rects)
+- Dirty-rect painting for faster strokes on the lower layers of big stacks (painting on top
+  already reuses the composite below: 9 ms instead of 98 ms per frame at 4096² with 30
+  layers)
 
 ## License
 
