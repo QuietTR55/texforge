@@ -927,9 +927,13 @@ impl Engine {
             pass.set_pipeline(&self.pipes.vp_mesh);
             draw_mesh(&mut pass, mesh);
             if settings.wireframe && mesh.edge_count > 0 {
+                let (edges, n) = match &mesh.vis_edge {
+                    Some((buf, n)) => (buf, *n),
+                    None => (&mesh.edge_buf, mesh.edge_count),
+                };
                 pass.set_pipeline(&self.pipes.vp_wire);
-                pass.set_index_buffer(mesh.edge_buf.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.edge_count, 0, 0..1);
+                pass.set_index_buffer(edges.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..n, 0, 0..1);
             }
         }
         if post_on {
