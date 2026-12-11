@@ -22,6 +22,9 @@ pub(super) struct ColorUi {
     /// The swatch clicked last, applied by the fill layer button.
     last_swatch: Option<Rgb8>,
     new_name: String,
+    /// The HSV the sliders showed last. Kept while the brush color still matches it, so hue
+    /// and saturation don't jump to 0 when the color turns gray or black.
+    hsv: [f32; 3],
 }
 
 /// What the Palettes window asked for this frame. Applied after the window's closure, so the
@@ -93,7 +96,9 @@ impl TexForgeApp {
                 ui.colored_label(BAD, "not #RRGGBB");
             }
         });
-        let mut hsv = palette::rgb_to_hsv(self.brush.material.color);
+        let cur_rgb = self.brush.material.color;
+        let kept = palette::hsv_to_rgb(self.cu.hsv);
+        let mut hsv = if kept.iter().zip(cur_rgb).all(|(a, b)| (a - b).abs() < 1e-4) { self.cu.hsv } else { palette::rgb_to_hsv(cur_rgb) };
         let mut changed = false;
         ui.horizontal(|ui| {
             for (i, (label, max)) in [("H", 360.0), ("S", 1.0), ("V", 1.0)].into_iter().enumerate() {
@@ -104,6 +109,7 @@ impl TexForgeApp {
         if changed {
             self.brush.material.color = palette::hsv_to_rgb(hsv);
         }
+        self.cu.hsv = hsv;
         if !self.prefs.recent_colors.is_empty() {
             ui.label(RichText::new("Recent").weak());
             ui.horizontal_wrapped(|ui| {
