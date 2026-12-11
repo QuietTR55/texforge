@@ -13,6 +13,7 @@ use wgpu::util::DeviceExt;
 
 pub mod brush;
 mod smudge;
+mod texset;
 mod compcache;
 mod io;
 pub use io::Padding;

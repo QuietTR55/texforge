@@ -23,6 +23,7 @@ struct FillUniform {
     pstretch: vec4<f32>, // object-space per-axis stretch (xyz)
     kinds2: vec4<f32>,  // emissive, opacity: kind as above (x, y)
     chan2: array<vec4<f32>, 2>, // emissive, opacity: chan as above
+    chsel: array<vec4<f32>, 2>, // image channel per source (0 luminance, 1..4 R G B A), six used
 };
 
 @group(0) @binding(0) var<uniform> fu: FillUniform;
@@ -115,6 +116,20 @@ fn chan_of(c: i32) -> vec4<f32> {
         case 4: { return fu.chan2[0]; }
         default: { return fu.chan2[1]; }
     }
+}
+
+// Image channel select of channel c (see `chsel` in the uniform).
+fn chsel_of(c: i32) -> u32 {
+    var k = 0.0;
+    switch c {
+        case 0: { k = fu.chsel[0].x; }
+        case 1: { k = fu.chsel[0].y; }
+        case 2: { k = fu.chsel[0].z; }
+        case 3: { k = fu.chsel[0].w; }
+        case 4: { k = fu.chsel[1].x; }
+        default: { k = fu.chsel[1].y; }
+    }
+    return u32(k + 0.5);
 }
 
 fn cells3(p: vec3<f32>) -> f32 {
@@ -235,8 +250,12 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
             if (chan_of(c).w > 0.5) {
                 v = vec4<f32>(1.0 - v.rgb, v.a);
             }
-            // Luminance for the scalar channels.
-            let l = dot(v.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            // Luminance for the scalar channels, or one picked channel of a packed map.
+            var l = dot(v.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            let sel = chsel_of(c);
+            if (sel > 0u) {
+                l = v[sel - 1u];
+            }
             v = vec4<f32>(v.rgb, l);
         } else if (kind == 2u) {
             var n = procedural(u32(chan_of(c).x + 0.5), pq * chan_of(c).y);

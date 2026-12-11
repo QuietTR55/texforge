@@ -17,6 +17,7 @@ mod fill;
 mod uvtools;
 mod uvview;
 mod materials;
+mod matimport;
 mod thumbs;
 mod export;
 mod layers;
@@ -149,6 +150,8 @@ pub struct TexForgeApp {
     uv: uvview::UvPanel,
     /// Material browser window and its state.
     materials: materials::MaterialsUi,
+    /// Texture set import chooser.
+    texset: matimport::TexsetUi,
     /// Layer thumbnails registered with egui.
     thumb_tex: layers::ThumbTextures,
     bake_ui: bake::BakeUi,
@@ -237,6 +240,7 @@ impl TexForgeApp {
             uvt: Default::default(),
             uv: Default::default(),
             materials: Default::default(),
+            texset: Default::default(),
             thumb_tex: Default::default(),
             bake_ui: bake::BakeUi::default(),
             hdri_path: None,
@@ -924,6 +928,15 @@ impl TexForgeApp {
                 }
                 if ui.add_enabled(matches!(self.mesh_source, MeshSource::File(_)), egui::Button::new("Reload mesh from disk")).clicked() {
                     self.reload_mesh();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Import texture set (file)…").on_hover_text("Pick one map; its set is imported").clicked() {
+                    self.texset_pick(false);
+                    ui.close();
+                }
+                if ui.button("Import texture set (folder)…").clicked() {
+                    self.texset_pick(true);
                     ui.close();
                 }
                 ui.separator();
@@ -1854,6 +1867,7 @@ impl eframe::App for TexForgeApp {
         self.reference_window(&ctx);
         self.export_window(&ctx);
         self.materials_window(&ctx);
+        self.texset_window(&ctx);
         self.bake_window(&ctx);
         self.bake_tick(&ctx);
         self.confirm_window(&ctx);

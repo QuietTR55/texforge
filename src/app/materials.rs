@@ -17,7 +17,7 @@ pub struct MaterialsUi {
     pub open: bool,
     builtin: Vec<SmartMaterial>,
     library: Vec<LibraryEntry>,
-    library_loaded: bool,
+    pub(super) library_loaded: bool,
     save_name: String,
     scope: ScopeChoice,
     below: usize,
