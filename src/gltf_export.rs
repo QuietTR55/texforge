@@ -149,11 +149,14 @@ fn document(mesh: &Mesh, opts: &GltfOptions, images: &PbrImages, embed: bool, st
     let mut bin = Bin { data: Vec::new(), views: Vec::new() };
     let v_pos = bin.push(&f32_bytes(pos.iter().flatten().copied()), Some(34962));
     let v_nrm = bin.push(&f32_bytes(mesh.vertices.iter().flat_map(|v| v.normal)), Some(34962));
-    // glTF's bitangent is cross(N, T) * w with V pointing up (glTF flips V on import). TexForge's
-    // bitangent points down the image (+V), so the handedness flips.
+    // glTF's bitangent is cross(N, T) * w pointing up the image (towards V = 0, the green
+    // axis of an OpenGL normal map); TexForge's points down the image (+V, see
+    // `Vertex::tangent`), so the handedness flips.
     let v_tan = bin.push(&f32_bytes(mesh.vertices.iter().flat_map(|v| [v.tangent[0], v.tangent[1], v.tangent[2], -v.tangent[3]])), Some(34962));
-    // TexForge flips V on load; glTF UVs are the file's own V.
-    let v_uv = bin.push(&f32_bytes(mesh.vertices.iter().flat_map(|v| [v.uv[0], 1.0 - v.uv[1]])), Some(34962));
+    // TexForge stores UVs in image convention (V = 0 at the top row), which is glTF's
+    // convention too: OBJ and FBX V is flipped on load, glTF V is read as is. So UVs are
+    // written unchanged.
+    let v_uv = bin.push(&f32_bytes(mesh.vertices.iter().flat_map(|v| v.uv)), Some(34962));
     let idx: Vec<u8> = mesh.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
     let v_idx = bin.push(&idx, Some(34963));
 

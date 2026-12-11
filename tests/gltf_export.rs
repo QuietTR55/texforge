@@ -1,4 +1,4 @@
-//! glTF / GLB export: container layout, accessors, original-scale positions, flipped UVs,
+//! glTF / GLB export: container layout, accessors, original-scale positions, UV convention,
 //! embedded textures equal to the normal export's PNG bytes, metallicRoughness channel order,
 //! and the alpha mode.
 
@@ -134,13 +134,24 @@ fn glb_has_valid_layout_and_original_geometry() {
     assert_eq!(p.len(), nv * 3);
     assert!(p.iter().all(|v| v.is_finite()));
 
-    // UVs: glTF's V is the file's own V, i.e. the flipped stored V. Each one is a raw OBJ texcoord.
+    // UVs: glTF uses image convention (V = 0 at the top), as TexForge does internally, so
+    // each exported UV is the stored one, i.e. a raw OBJ texcoord with V flipped.
     let uv = accessor_floats(&json, &bin, acc("TEXCOORD_0"));
     for (i, c) in uv.chunks(2).enumerate() {
-        let found = raw_uv.iter().any(|r| (r[0] - c[0]).abs() < 1e-5 && (r[1] - c[1]).abs() < 1e-5);
-        assert!(found, "uv {i} = {c:?} is not a raw texcoord of the file");
+        let found = raw_uv.iter().any(|r| (r[0] - c[0]).abs() < 1e-5 && (1.0 - r[1] - c[1]).abs() < 1e-5);
+        assert!(found, "uv {i} = {c:?} is not a V-flipped raw texcoord of the file");
         let stored = mesh.vertices[i].uv;
-        assert!((stored[1] - (1.0 - c[1])).abs() < 1e-5, "V not flipped back at {i}");
+        assert!((stored[0] - c[0]).abs() < 1e-6 && (stored[1] - c[1]).abs() < 1e-6, "uv {i} changed on export");
+    }
+    // Loading the GLB back gives the same UVs (TexForge reads glTF UVs without flipping), so
+    // the exported textures line up with the exported model.
+    let path = std::env::temp_dir().join(format!("texforge_gltf_roundtrip_{}.glb", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let back = texforge::mesh::Mesh::load(&path).expect("TexForge loads its own GLB");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(back.vertices.len(), nv);
+    for (a, b) in back.vertices.iter().zip(&mesh.vertices) {
+        assert!((a.uv[0] - b.uv[0]).abs() < 1e-6 && (a.uv[1] - b.uv[1]).abs() < 1e-6, "round-trip uv {:?} vs {:?}", a.uv, b.uv);
     }
     // The gltf crate (a dependency already) reads the container and its textures.
     let (doc_glb, buffers, _) = gltf::import_slice(&bytes).expect("gltf crate reads the GLB");
