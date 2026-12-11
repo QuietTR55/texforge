@@ -417,5 +417,84 @@ pub fn builtin() -> Vec<SmartMaterial> {
     ];
     out.push(smart("Rubber", "Matte black rubber with fine grain and lightly worn edges.", [0.07, 0.07, 0.07], layers));
 
+    // The pattern library: bricks, cracked concrete, planks, scratched steel, leaking rust,
+    // ceramic tiles. Appended after the originals.
+    let inverted = |mut p: ChannelSource| {
+        p.invert = true;
+        p
+    };
+
+    let mut brick_color = fill(d, "Brick color", [0.55, 0.22, 0.14], 0.8, 0.0);
+    brick_color.fill.enabled = [true, false, false, false];
+    brick_color.sources.channels[0] = pattern(ProceduralKind::Bricks, 6.0, 1.0);
+    let layers = vec![
+        fill(d, "Mortar", [0.5, 0.48, 0.45], 0.95, 0.0),
+        brick_color,
+        rough_pattern(d, "Brick roughness", 0.75, pattern(ProceduralKind::Grunge, 5.0, 1.2), 0.4),
+        bump_pattern(d, "Brick and mortar relief", pattern(ProceduralKind::Bricks, 6.0, 1.2), 1.0),
+        gen(opacity(fill(d, "Edge chips", [0.6, 0.58, 0.55], 0.9, 0.0), 1.0), Edges, 0.6, 0.6, 12.0, 0.4),
+        opacity(gen(fill(d, "Cavity soot", [0.08, 0.07, 0.06], 0.95, 0.0), Cavity, 0.5, 0.5, 10.0, 0.3), 0.6),
+    ];
+    out.push(smart("Old bricks", "Running-bond brick with dark mortar, weathered surfaces and soot in the joints.", [0.55, 0.22, 0.14], layers));
+
+    let layers = vec![
+        fill(d, "Concrete", [0.5, 0.5, 0.48], 0.9, 0.0),
+        {
+            let mut g = fill(d, "Concrete tone", [0.62, 0.6, 0.57], 0.9, 0.0);
+            g.fill.enabled = [true, false, false, false];
+            g.sources.channels[0] = pattern(ProceduralKind::Grunge, 4.0, 1.0);
+            g
+        },
+        bump_pattern(d, "Surface pits", pattern(ProceduralKind::Cells, 40.0, 1.4), 0.25),
+        bump_pattern(d, "Cracks", inverted(pattern(ProceduralKind::CellEdges, 9.0, 2.0)), 0.9),
+        opacity(gen(fill(d, "Crack grime", [0.16, 0.15, 0.13], 0.95, 0.0), Cavity, 0.5, 0.6, 10.0, 0.3), 0.7),
+    ];
+    out.push(smart("Cracked concrete", "Grey concrete with mottled tone, cracks in a cell network and grime in the cracks.", [0.5, 0.5, 0.48], layers));
+
+    let mut plank_color = fill(d, "Plank color", [0.45, 0.28, 0.14], 0.6, 0.0);
+    plank_color.fill.enabled = [true, false, false, false];
+    plank_color.sources.channels[0] = pattern(ProceduralKind::WoodGrain, 14.0, 1.0);
+    let layers = vec![
+        plank_color,
+        rough_pattern(d, "Plank roughness", 0.65, pattern(ProceduralKind::Fbm, 25.0, 1.2), 0.35),
+        bump_pattern(d, "Plank seams", inverted(pattern(ProceduralKind::Stripes, 4.0, 1.5)), 0.9),
+        gen(fill(d, "Edge wear", [0.6, 0.45, 0.28], 0.7, 0.0), Edges, 0.55, 0.6, 14.0, 0.4),
+        opacity(gen(fill(d, "Dirt in seams", [0.1, 0.07, 0.04], 0.95, 0.0), Cavity, 0.5, 0.5, 10.0, 0.3), 0.5),
+    ];
+    out.push(smart("Wood planks", "Wood planks with grain, worn edges and dirt in the seams.", [0.45, 0.28, 0.14], layers));
+
+    let layers = vec![
+        fill(d, "Steel", [0.62, 0.63, 0.65], 0.35, 1.0),
+        rough_pattern(d, "Scratch roughness", 0.3, pattern(ProceduralKind::Scratches, 70.0, 1.6), 0.7),
+        bump_pattern(d, "Scratch depth", pattern(ProceduralKind::Scratches, 70.0, 1.0), 0.15),
+        gen(fill(d, "Edge polish", [0.8, 0.81, 0.83], 0.2, 1.0), Edges, 0.5, 0.6, 14.0, 0.3),
+        opacity(gen(fill(d, "Cavity oil", [0.07, 0.07, 0.08], 0.6, 0.0), Cavity, 0.5, 0.5, 10.0, 0.3), 0.4),
+    ];
+    out.push(smart("Scratched steel", "Brushed steel with fine random scratches, bright edges and oil in the cavities.", [0.62, 0.63, 0.65], layers));
+
+    let mut rust_runs = fill(d, "Rust runs", [0.5, 0.2, 0.07], 0.9, 0.0);
+    rust_runs.fill.enabled = [true, false, false, false];
+    rust_runs.sources.channels[0] = pattern(ProceduralKind::Leaks, 12.0, 1.0);
+    let layers = vec![
+        fill(d, "Iron", [0.4, 0.41, 0.43], 0.55, 1.0),
+        opacity(rust_runs, 0.85),
+        gen(fill(d, "Rust flakes", [0.45, 0.2, 0.09], 0.85, 0.0), Noise, 0.5, 0.7, 9.0, 0.0),
+        rough_pattern(d, "Rust roughness", 0.8, pattern(ProceduralKind::Grunge, 6.0, 1.0), 0.5),
+        opacity(gen(fill(d, "Grime streaks", [0.08, 0.06, 0.04], 0.95, 0.0), Cavity, 0.5, 0.5, 10.0, 0.3), 0.6),
+    ];
+    out.push(smart("Leaking rust", "Iron with rust streaks running down from the edges, flaking patches and grime in the cavities.", [0.5, 0.2, 0.07], layers));
+
+    let mut tile_color = fill(d, "Tile glaze", [0.86, 0.9, 0.92], 0.1, 0.0);
+    tile_color.fill.enabled = [true, false, false, false];
+    tile_color.sources.channels[0] = pattern(ProceduralKind::Tiles, 6.0, 1.0);
+    let layers = vec![
+        fill(d, "Grout", [0.72, 0.72, 0.7], 0.85, 0.0),
+        tile_color,
+        rough_pattern(d, "Grout and glaze roughness", 0.1, inverted(pattern(ProceduralKind::Tiles, 6.0, 1.0)), 1.0),
+        bump_pattern(d, "Tile edges", pattern(ProceduralKind::Tiles, 6.0, 1.0), 0.6),
+        opacity(gen(fill(d, "Grout grime", [0.25, 0.25, 0.24], 0.9, 0.0), Cavity, 0.5, 0.5, 10.0, 0.3), 0.5),
+    ];
+    out.push(smart("Ceramic tiles", "Glossy square tiles with varied glaze, a rough grout line and grime in the joints.", [0.86, 0.9, 0.92], layers));
+
     out
 }
