@@ -269,6 +269,59 @@ impl TexForgeApp {
                 }
             });
         });
+        ui.collapsing("Post effects", |ui| {
+            egui::Grid::new("post_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                ui.label("Bloom");
+                ui.checkbox(&mut self.view.bloom, "Glow from emissive and bright areas");
+                ui.end_row();
+                if self.view.bloom {
+                    ui.label("Threshold");
+                    ui.add(egui::Slider::new(&mut self.view.bloom_threshold, 0.0..=1.0));
+                    ui.end_row();
+                    ui.label("Intensity");
+                    ui.add(egui::Slider::new(&mut self.view.bloom_intensity, 0.0..=2.0));
+                    ui.end_row();
+                    ui.label("Radius");
+                    ui.add(egui::Slider::new(&mut self.view.bloom_radius, 0.25..=3.0));
+                    ui.end_row();
+                }
+                ui.label("Vignette");
+                ui.add(egui::Slider::new(&mut self.view.vignette, 0.0..=1.0).text("amount"));
+                ui.end_row();
+                if self.view.vignette > 0.0 {
+                    ui.label("Softness");
+                    ui.add(egui::Slider::new(&mut self.view.vignette_softness, 0.0..=1.0));
+                    ui.end_row();
+                }
+                ui.label("Contrast");
+                ui.add(egui::Slider::new(&mut self.view.grade_contrast, 0.0..=2.0));
+                ui.end_row();
+                ui.label("Saturation");
+                ui.add(egui::Slider::new(&mut self.view.grade_saturation, 0.0..=2.0));
+                ui.end_row();
+                ui.label("Temperature");
+                ui.add(egui::Slider::new(&mut self.view.grade_temperature, -1.0..=1.0));
+                ui.end_row();
+                ui.label("Tint");
+                ui.add(egui::Slider::new(&mut self.view.grade_tint, -1.0..=1.0));
+                ui.end_row();
+                ui.label("");
+                if ui.button("Reset post effects").clicked() {
+                    let d = ViewSettings::default();
+                    self.view.bloom = d.bloom;
+                    self.view.bloom_threshold = d.bloom_threshold;
+                    self.view.bloom_intensity = d.bloom_intensity;
+                    self.view.bloom_radius = d.bloom_radius;
+                    self.view.vignette = d.vignette;
+                    self.view.vignette_softness = d.vignette_softness;
+                    self.view.grade_contrast = d.grade_contrast;
+                    self.view.grade_saturation = d.grade_saturation;
+                    self.view.grade_temperature = d.grade_temperature;
+                    self.view.grade_tint = d.grade_tint;
+                }
+                ui.end_row();
+            });
+        });
         ui.collapsing("Ground & turntable", |ui| {
             egui::Grid::new("ground_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                 ui.label("Ground");

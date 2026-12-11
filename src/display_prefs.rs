@@ -33,6 +33,16 @@ pub struct DisplayPrefs {
     pub ground: bool,
     pub ground_shadow_opacity: f32,
     pub ground_grid: bool,
+    pub bloom: bool,
+    pub bloom_threshold: f32,
+    pub bloom_intensity: f32,
+    pub bloom_radius: f32,
+    pub vignette: f32,
+    pub vignette_softness: f32,
+    pub grade_contrast: f32,
+    pub grade_saturation: f32,
+    pub grade_temperature: f32,
+    pub grade_tint: f32,
 }
 
 impl Default for DisplayPrefs {
@@ -67,6 +77,16 @@ impl DisplayPrefs {
             ground: v.ground,
             ground_shadow_opacity: v.ground_shadow_opacity,
             ground_grid: v.ground_grid,
+            bloom: v.bloom,
+            bloom_threshold: v.bloom_threshold,
+            bloom_intensity: v.bloom_intensity,
+            bloom_radius: v.bloom_radius,
+            vignette: v.vignette,
+            vignette_softness: v.vignette_softness,
+            grade_contrast: v.grade_contrast,
+            grade_saturation: v.grade_saturation,
+            grade_temperature: v.grade_temperature,
+            grade_tint: v.grade_tint,
         }
     }
 
@@ -95,6 +115,16 @@ impl DisplayPrefs {
             ground: self.ground,
             ground_shadow_opacity: self.ground_shadow_opacity,
             ground_grid: self.ground_grid,
+            bloom: self.bloom,
+            bloom_threshold: self.bloom_threshold,
+            bloom_intensity: self.bloom_intensity,
+            bloom_radius: self.bloom_radius,
+            vignette: self.vignette,
+            vignette_softness: self.vignette_softness,
+            grade_contrast: self.grade_contrast,
+            grade_saturation: self.grade_saturation,
+            grade_temperature: self.grade_temperature,
+            grade_tint: self.grade_tint,
             ..ViewSettings::default()
         }
     }
