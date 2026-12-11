@@ -18,6 +18,7 @@ mod geomask;
 mod uvtools;
 mod uvview;
 mod materials;
+mod smartmask;
 mod history;
 mod matimport;
 mod thumbs;

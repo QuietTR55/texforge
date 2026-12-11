@@ -26,6 +26,8 @@ pub struct MaterialsUi {
     /// The save preview's material and the inputs it was built from (layers JSON, name), so
     /// it is rebuilt only when they change, not every frame.
     draft: Option<(String, Option<(u64, SmartMaterial)>)>,
+    /// Smart masks section (built-ins and library `.tfmask` files).
+    pub(super) masks: super::smartmask::SmartMaskUi,
 }
 
 impl Default for MaterialsUi {
@@ -40,6 +42,7 @@ impl Default for MaterialsUi {
             below: 2,
             thumbs: ThumbCache::default(),
             draft: None,
+            masks: Default::default(),
         }
     }
 }
@@ -202,6 +205,7 @@ impl TexForgeApp {
 
         let mut open = true;
         let mut action = None;
+        let mut mask_action = None;
         egui::Window::new("Materials").open(&mut open).default_width(340.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
                 ui.strong("Material presets");
@@ -256,6 +260,10 @@ impl TexForgeApp {
                     });
                 }
                 ui.separator();
+                if let Some(a) = self.materials.masks.section(ui) {
+                    mask_action = Some(a);
+                }
+                ui.separator();
                 ui.strong("Save as smart material");
                 ui.label(
                     RichText::new("Keeps fill, adjustment and paint layers with their generators and images. Paint and painted masks are saved as pixels and resampled to the project resolution. They only line up on a mesh with the same UV layout.")
@@ -292,6 +300,9 @@ impl TexForgeApp {
             });
         });
         self.materials.open = open;
+        if let Some(a) = mask_action {
+            self.handle_smart_mask(a);
+        }
         match action {
             Some(Action::Preset(i)) => self.add_preset_layer(&PRESETS[i]),
             Some(Action::Builtin(i)) => {
