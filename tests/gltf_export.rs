@@ -7,7 +7,7 @@ use std::path::Path;
 use texforge::document::*;
 use texforge::engine::{Engine, LayerPixels};
 use texforge::export::{export_template, ExportSettings};
-use texforge::gltf_export::{glb_bytes, gltf_template, pbr_images, GltfOptions, PbrImages};
+use texforge::gltf_export::{glb_bytes, gltf_template, pbr_images, AlphaMode, GltfOptions, PbrImages};
 use texforge::mesh::Mesh;
 use serde_json::Value;
 
@@ -214,12 +214,12 @@ fn alpha_mode_follows_the_base_alpha() {
     // export is OPAQUE. (The paint alpha only blends colors; it never reaches the material alpha.)
     paint_everywhere(&mut engine, &mut doc, [200, 40, 30, 0], 200, 50);
     let images = pbr_images(&engine, &ExportSettings::default()).unwrap();
-    assert!(!images.alpha_blend, "composited base alpha is 1 in every covered texel");
+    assert_eq!(images.alpha_mode, AlphaMode::Opaque, "composited opacity is 1 in every covered texel");
     let bytes = glb_bytes(&engine.mesh, &GltfOptions::default(), &images).unwrap();
     let (json, _) = parse_glb(&bytes);
     assert_eq!(json["materials"][0]["alphaMode"], "OPAQUE");
     // The BLEND branch, driven directly (no composite produces partial base alpha yet).
-    let blend = PbrImages { alpha_blend: true, ..images };
+    let blend = PbrImages { alpha_mode: AlphaMode::Blend, ..images };
     let bytes = glb_bytes(&engine.mesh, &GltfOptions::default(), &blend).unwrap();
     let (json, _) = parse_glb(&bytes);
     assert_eq!(json["materials"][0]["alphaMode"], "BLEND");

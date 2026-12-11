@@ -345,6 +345,8 @@ pub struct ViewSettings {
     /// 0..1: how much of the environment shows over `bg_color`.
     pub bg_opacity: f32,
     pub tone_map: ToneMap,
+    /// Multiplier on the emissive light of the model (0..16). Project-wide: texels store 0..1.
+    pub emissive_intensity: f32,
     /// Shadows cast by the key light onto the model itself.
     pub shadows: bool,
     pub shadow_strength: f32,
@@ -384,6 +386,7 @@ impl Default for ViewSettings {
             bg_blur: 0.0,
             bg_opacity: 1.0,
             tone_map: ToneMap::Aces,
+            emissive_intensity: 1.0,
             shadows: false,
             shadow_strength: 0.85,
             shadow_softness: 2.0,

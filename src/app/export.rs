@@ -92,7 +92,8 @@ impl TexForgeApp {
         if self.engine.composite_dirty {
             self.engine.composite(&self.doc);
         }
-        match gltf_export::export_model(&self.engine, &GltfOptions::default(), &self.export, &path) {
+        let opts = GltfOptions { original_scale: self.export.gltf_original_scale };
+        match gltf_export::export_model(&self.engine, &opts, &self.export, &path) {
             Ok(files) => self.status = format!("Exported the model with {} file(s) to {}", files.len(), path.display()),
             Err(e) => self.status = format!("glTF export failed: {e:#}"),
         }
@@ -338,6 +339,19 @@ impl TexForgeApp {
                     ui.selectable_value(&mut self.export.size, Some(r), label(Some(r)));
                 }
             });
+            ui.end_row();
+            ui.label("Emissive");
+            ui.add(egui::Slider::new(&mut self.export.emissive_intensity, 0.0..=16.0).text("intensity")).on_hover_text(
+                "Multiplies the emissive light. EXR Emissive files keep the values above 1; 8-bit files and the glTF texture clamp to 0..1 (glTF writes the factor as KHR_materials_emissive_strength).",
+            );
+            ui.end_row();
+            ui.label("Alpha");
+            ui.checkbox(&mut self.export.opacity_in_base_alpha, "Opacity in base color alpha").on_hover_text(
+                "Writes the opacity into the alpha of RGB or RGBA base color files (Unity and glTF-style presets). Off keeps the base color files unchanged.",
+            );
+            ui.end_row();
+            ui.label("glTF");
+            ui.checkbox(&mut self.export.gltf_original_scale, "Original scale").on_hover_text("Positions in the units of the source file (the glTF export)");
             ui.end_row();
             ui.label("Padding");
             ui.horizontal(|ui| {

@@ -201,6 +201,11 @@ impl TexForgeApp {
                 ui.label("Exposure");
                 ui.add(egui::Slider::new(&mut self.view.exposure, 0.1..=8.0).logarithmic(true));
                 ui.end_row();
+                ui.label("Emissive");
+                ui.add(egui::Slider::new(&mut self.view.emissive_intensity, 0.0..=16.0)).on_hover_text(
+                    "Multiplies the emissive light on the model (before tone mapping). Applies to the whole project, not one material: painted emissive is stored 0..1.",
+                );
+                ui.end_row();
                 ui.label("Tone mapping");
                 egui::ComboBox::from_id_salt("tone_map").selected_text(self.view.tone_map.label()).show_ui(ui, |ui| {
                     for t in ToneMap::ALL {
