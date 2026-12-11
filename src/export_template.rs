@@ -30,10 +30,16 @@ pub enum Channel {
     Ao,
     Zero,
     One,
+    /// Emissive light (linear, clamped to 0..1 on export); 0 where the material has none.
+    EmissiveR,
+    EmissiveG,
+    EmissiveB,
+    /// Opacity (coverage); 1 where nothing covers.
+    Opacity,
 }
 
 impl Channel {
-    pub const ALL: [Channel; 13] = [
+    pub const ALL: [Channel; 17] = [
         Channel::BaseR,
         Channel::BaseG,
         Channel::BaseB,
@@ -47,6 +53,10 @@ impl Channel {
         Channel::Ao,
         Channel::Zero,
         Channel::One,
+        Channel::EmissiveR,
+        Channel::EmissiveG,
+        Channel::EmissiveB,
+        Channel::Opacity,
     ];
 
     pub fn label(self) -> &'static str {
@@ -64,11 +74,20 @@ impl Channel {
             Channel::Ao => "Ambient occlusion (baked)",
             Channel::Zero => "Constant 0",
             Channel::One => "Constant 1",
+            Channel::EmissiveR => "Emissive R",
+            Channel::EmissiveG => "Emissive G",
+            Channel::EmissiveB => "Emissive B",
+            Channel::Opacity => "Opacity",
         }
     }
 
     pub fn uses_normal(self) -> bool {
         matches!(self, Channel::NormalX | Channel::NormalY | Channel::NormalZ)
+    }
+
+    /// Emissive or opacity: read from the material's extra accumulator.
+    pub fn uses_ext(self) -> bool {
+        matches!(self, Channel::EmissiveR | Channel::EmissiveG | Channel::EmissiveB | Channel::Opacity)
     }
 }
 
@@ -230,10 +249,30 @@ impl ExportTemplate {
         self.files.iter().any(|f| f.sources().iter().any(|s| s.channel.uses_normal()))
     }
 
+    /// Whether any file reads the emissive or opacity channels.
+    pub fn uses_ext(&self) -> bool {
+        self.files.iter().any(|f| f.sources().iter().any(|s| s.channel.uses_ext()))
+    }
+
     /// Whether any file reads the baked ambient occlusion.
     pub fn uses_ao(&self) -> bool {
         self.files.iter().any(|f| f.sources().iter().any(|s| s.channel == Channel::Ao))
     }
+}
+
+/// The optional files a preset gains when the material has emissive light (`emissive`) or
+/// cut-out opacity (`opacity`), see `export::export_template`. They are not part of the presets
+/// themselves, so a project without them exports exactly as before.
+pub fn ext_output_files(emissive: bool, opacity: bool) -> Vec<OutputFile> {
+    use Channel::*;
+    let mut v = Vec::new();
+    if emissive {
+        v.push(OutputFile::rgb("Emissive", EmissiveR, EmissiveG, EmissiveB));
+    }
+    if opacity {
+        v.push(OutputFile::gray("Opacity", Opacity));
+    }
+    v
 }
 
 impl MapKind {

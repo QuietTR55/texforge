@@ -51,27 +51,29 @@ impl Engine {
         if padding == Padding::ENGINE {
             return (m0, m1);
         }
-        (self.pad_texels(&m0, padding), self.pad_texels(&m1, padding))
+        (self.pad_texels(&m0, padding, [f16::ZERO; 4]), self.pad_texels(&m1, padding, [f16::ZERO; 4]))
     }
 
-    /// Like `read_material_ext`, padded by `padding` (see `read_material_padded`).
+    /// Like `read_material_ext`, padded by `padding` (see `read_material_padded`). Texels no
+    /// island reaches are fully opaque with no emission, like an unpainted surface.
     pub fn read_material_ext_padded(&self, padding: Padding) -> Vec<f16> {
         let m = self.read_material_ext();
         if padding == Padding::ENGINE {
             return m;
         }
-        self.pad_texels(&m, padding)
+        self.pad_texels(&m, padding, [f16::ZERO, f16::ZERO, f16::ZERO, f16::ONE])
     }
 
-    /// Extends the covered texels of a 4-channel f16 texture by `padding`.
-    fn pad_texels(&self, m: &[f16], padding: Padding) -> Vec<f16> {
+    /// Extends the covered texels of a 4-channel f16 texture by `padding`. Texels out of reach
+    /// get `unreached`.
+    fn pad_texels(&self, m: &[f16], padding: Padding, unreached: [f16; 4]) -> Vec<f16> {
         let n = self.res as usize;
         let radius = match padding {
             Padding::Pixels(p) => p,
             Padding::Infinite => u32::MAX,
         };
         let src = nearest_source(&self.coverage_mask(), n, radius);
-        let mut out = vec![f16::ZERO; m.len()];
+        let mut out: Vec<f16> = unreached.iter().copied().cycle().take(m.len()).collect();
         for (i, &s) in src.iter().enumerate() {
             if s != u32::MAX {
                 let s = s as usize;

@@ -4,7 +4,7 @@
 use crate::engine::Engine;
 pub use crate::engine::Padding;
 pub use crate::export_template::{BitDepth, Channel, ChannelSource, ExportTemplate, Layout, OutputFile};
-use crate::export_template::{expand_pattern, sanitize_file_name};
+use crate::export_template::{expand_pattern, ext_output_files, sanitize_file_name};
 use anyhow::{bail, Context, Result};
 use half::f16;
 use image::{DynamicImage, ImageBuffer, Luma, Rgb, Rgba};
@@ -218,12 +218,14 @@ struct Material {
     normal: Option<Vec<[f32; 3]>>,
     /// Baked ambient occlusion per texel, when a file needs it and AO has been baked.
     ao: Option<Vec<f32>>,
+    /// Emissive rgb and opacity per texel (4 values), when a file or the material needs them.
+    ext: Option<Vec<f16>>,
 }
 
 impl Material {
     /// `hp`: the high-poly baked normal (encoded 0..1), blended into the height normal.
     fn new(n: usize, m0: Vec<f16>, m1: Vec<f16>, directx: bool, strength: f32, need_normal: bool, hp: Option<&[[f32; 3]]>) -> Self {
-        let mut m = Material { n, m0, m1, normal: None, ao: None };
+        let mut m = Material { n, m0, m1, normal: None, ao: None, ext: None };
         if need_normal {
             let h = |x: i64, y: i64| -> f32 {
                 let x = x.clamp(0, n as i64 - 1) as usize;
@@ -273,6 +275,16 @@ impl Material {
             Channel::Ao => self.ao.as_ref().map_or(1.0, |v| v[i]),
             Channel::One => 1.0,
             Channel::Zero => 0.0,
+            Channel::EmissiveR | Channel::EmissiveG | Channel::EmissiveB => {
+                let c = match s.channel {
+                    Channel::EmissiveR => 0,
+                    Channel::EmissiveG => 1,
+                    _ => 2,
+                };
+                self.ext.as_ref().map_or(0.0, |e| e[i * 4 + c].to_f32().clamp(0.0, 1.0))
+            }
+            // Nothing covers: fully opaque.
+            Channel::Opacity => self.ext.as_ref().map_or(1.0, |e| e[i * 4 + 3].to_f32()),
         };
         if s.invert {
             1.0 - v
@@ -365,8 +377,9 @@ pub fn export_textures(engine: &Engine, dir: &Path, name: &str, s: &ExportSettin
 
 /// Like `export_textures` with an explicit template (the template's own normal convention is
 /// used; format, size, padding and normal strength come from `s`).
-/// The composited, padded material of `engine` as the template `t` reads it.
-fn material_for(engine: &Engine, t: &ExportTemplate, s: &ExportSettings) -> Material {
+/// The composited, padded material of `engine` as the template `t` reads it, and the extra
+/// Emissive / Opacity files a template that doesn't list them gains when the project uses them.
+fn material_for(engine: &Engine, t: &ExportTemplate, s: &ExportSettings) -> (Material, Vec<OutputFile>) {
     let n = engine.res as usize;
     let (m0, m1) = engine.read_material_padded(s.padding);
     let hp = engine.read_baked_normal();
@@ -378,19 +391,29 @@ fn material_for(engine: &Engine, t: &ExportTemplate, s: &ExportSettings) -> Mate
             mat.ao = Some(ao);
         }
     }
-    mat
+    // Emissive and opacity: read once. Presets gain the Emissive / Opacity files only when the
+    // material has such content, so projects that don't use them export exactly as before.
+    let ext = engine.read_material_ext_padded(s.padding);
+    let emissive_used = ext.chunks(4).any(|c| c[..3].iter().any(|v| v.to_f32() > 0.0));
+    let opacity_used = ext.chunks(4).any(|c| c[3].to_f32() < 1.0);
+    let extra = if t.uses_ext() { Vec::new() } else { ext_output_files(emissive_used, opacity_used) };
+    if t.uses_ext() || emissive_used || opacity_used {
+        mat.ext = Some(ext);
+    }
+    (mat, extra)
 }
 
 /// Packs the files of `t` into 8-bit PNG bytes in memory, in template order (the glTF path).
 /// Same pixels as `export_template` writes with the PNG format at 8 bits; the size comes from
-/// `s.size`. Composite the engine first.
+/// `s.size`. The extra Emissive / Opacity files a preset gains are not included. Composite the
+/// engine first.
 pub fn template_png_bytes(engine: &Engine, t: &ExportTemplate, s: &ExportSettings) -> Result<Vec<Vec<u8>>> {
     if t.files.is_empty() {
         bail!("the export template '{}' has no files", t.name);
     }
     let nu = engine.res;
     let out_size = s.size.unwrap_or(nu);
-    let mat = material_for(engine, t, s);
+    let (mat, _) = material_for(engine, t, s);
     let mut out = Vec::new();
     for f in &t.files {
         let img = pack(&mat, f, Bits::U8);
@@ -409,11 +432,11 @@ pub fn export_template(engine: &Engine, dir: &Path, name: &str, t: &ExportTempla
     }
     let nu = engine.res;
     let out_size = s.size.unwrap_or(nu);
-    let mat = material_for(engine, t, s);
+    let (mat, extra) = material_for(engine, t, s);
     let mesh = engine.mesh.name.replace(' ', "_");
 
     let mut out = Vec::new();
-    for f in &t.files {
+    for f in t.files.iter().chain(extra.iter()) {
         let bits = resolve_bits(s.format, f.depth);
         let img = pack(&mat, f, bits);
         let img = if out_size != nu { img.resize_exact(out_size, out_size, image::imageops::FilterType::Lanczos3) } else { img };

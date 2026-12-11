@@ -338,6 +338,14 @@ pub struct Material {
     pub enabled_ext: [bool; 2],
 }
 
+impl Material {
+    /// The six channel switches in source order: color, roughness, metallic, height, emissive,
+    /// opacity (see `FillSources::channels`).
+    pub fn enabled_all(&self) -> [bool; 6] {
+        [self.enabled[0], self.enabled[1], self.enabled[2], self.enabled[3], self.enabled_ext[0], self.enabled_ext[1]]
+    }
+}
+
 impl Default for Material {
     fn default() -> Self {
         Material {
@@ -797,6 +805,9 @@ pub struct FillSources {
     /// coordinates (1 = unchanged). Larger values repeat the image more often per unit.
     #[serde(default = "unit_stretch")]
     pub stretch: [f32; 3],
+    /// Emissive (0) and opacity (1) sources. Older project files don't have them.
+    #[serde(default)]
+    pub ext_channels: [ChannelSource; 2],
 }
 
 fn unit_stretch() -> [f32; 3] {
@@ -817,6 +828,7 @@ impl Default for FillSources {
             center: [0.0; 3],
             rotation3: [0.0; 3],
             stretch: [1.0; 3],
+            ext_channels: [ChannelSource::default(); 2],
         }
     }
 }
@@ -824,11 +836,30 @@ impl Default for FillSources {
 impl FillSources {
     /// True if any channel comes from an image or a pattern.
     pub fn is_textured(&self) -> bool {
-        self.channels.iter().any(|c| c.kind != SourceKind::Constant)
+        self.channels().any(|c| c.kind != SourceKind::Constant)
+    }
+    /// All six sources in shader order: color, roughness, metallic, height, emissive, opacity.
+    pub fn channels(&self) -> impl Iterator<Item = &ChannelSource> {
+        self.channels.iter().chain(self.ext_channels.iter())
+    }
+    /// The source of channel `c` (0..6, see `channels`).
+    pub fn channel(&self, c: usize) -> &ChannelSource {
+        if c < 4 {
+            &self.channels[c]
+        } else {
+            &self.ext_channels[c - 4]
+        }
+    }
+    pub fn channel_mut(&mut self, c: usize) -> &mut ChannelSource {
+        if c < 4 {
+            &mut self.channels[c]
+        } else {
+            &mut self.ext_channels[c - 4]
+        }
     }
     /// Images referenced by the channels that use them.
     pub fn image_ids(&self) -> Vec<ImageId> {
-        let mut v: Vec<ImageId> = self.channels.iter().filter(|c| c.kind == SourceKind::Image).filter_map(|c| c.image).collect();
+        let mut v: Vec<ImageId> = self.channels().filter(|c| c.kind == SourceKind::Image).filter_map(|c| c.image).collect();
         v.sort_unstable();
         v.dedup();
         v

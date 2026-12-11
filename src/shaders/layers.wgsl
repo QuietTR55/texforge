@@ -541,6 +541,8 @@ struct RasterOut {
     @location(0) a: vec4<f32>,
     @location(1) b: vec4<f32>,
     @location(2) h: vec4<f32>,
+    @location(3) e: vec4<f32>,
+    @location(4) o: vec4<f32>,
 };
 
 // Rasterizes a fill into paint-layer pixels: the same values fs_composite reads from a fill,
@@ -558,10 +560,20 @@ fn fs_rasterize(@builtin(position) frag: vec4<f32>) -> RasterOut {
     var metal_a = lu.fill_en.y;
     var height = lu.fill_vals.z;
     var height_a = lu.fill_en.z;
+    var emis = lu.ext.rgb;
+    var emis_a = lu.ext.w;
+    var opac = lu.ext2.x;
+    var opac_a = lu.ext2.y;
     if (lu.fill_vals.w > 0.5) {
         let A = textureLoad(layer_a, p, 0);
         let B = textureLoad(layer_b, p, 0);
         let H = textureLoad(layer_h, p, 0);
+        let E = textureLoad(layer_e, p, 0);
+        let O = textureLoad(layer_o, p, 0);
+        emis = E.rgb;
+        emis_a = E.a;
+        opac = O.r;
+        opac_a = O.g;
         col = A.rgb;
         col_a = A.a;
         rough = B.x;
@@ -575,5 +587,7 @@ fn fs_rasterize(@builtin(position) frag: vec4<f32>) -> RasterOut {
     o.a = vec4<f32>(col, col_a * m);
     o.b = vec4<f32>(rough, metal, rough_a * m, metal_a * m);
     o.h = vec4<f32>(height, height_a * m, 0.0, 0.0);
+    o.e = vec4<f32>(emis, emis_a * m);
+    o.o = vec4<f32>(opac, opac_a * m, 0.0, 0.0);
     return o;
 }
