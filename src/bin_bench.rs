@@ -15,6 +15,10 @@
 //! 10 layers a folder with two members. Composite is GPU-bound at 4096 (about 2.5 ms per
 //! visible layer): the CPU submit time is 0.2 to 1.5 ms, the rest is the GPU.
 //!
+//! Composite prefix cache (`engine/compcache.rs`), stroke frame on the top layer, ms (cache
+//! on / off): 2048×10 2.86 / 8.29, 2048×30 3.00 / 19.09, 4096×10 9.46 / 39.45,
+//! 4096×30 9.01 / 97.75. With one layer there is nothing below to reuse (8.30 / 8.14).
+//!
 //! Results (ms):
 //!
 //! | res | layers | scenario | before (ms) | after (ms) |
@@ -235,6 +239,22 @@ fn main() -> anyhow::Result<()> {
                 })
             });
             engine.end_stroke();
+
+            // The same with the prefix cache off, for comparison.
+            engine.set_composite_cache(false);
+            assert!(engine.begin_stroke(top, PaintTarget::Content));
+            let mut frame = 0usize;
+            measure(&mut rows, res, n, "stroke frame on top layer, prefix cache off", 3, 10, || {
+                frame += 1;
+                ms(|| {
+                    engine.stroke_dabs(&dabs_at(frame), &brush, Tool::Paint);
+                    engine.composite(&doc);
+                    engine.render_viewport(&cam, FRAME_W, FRAME_H, &base);
+                    sync(&device);
+                })
+            });
+            engine.end_stroke();
+            engine.set_composite_cache(true);
 
             measure(&mut rows, res, n, "composite only", 2, 10, || ms(|| {
                 engine.composite(&doc);
