@@ -35,6 +35,10 @@ pub mod turntable;
 
 /// Creates a headless device (used by tests and the CLI).
 pub fn headless_device() -> anyhow::Result<(wgpu::Device, wgpu::Queue, String)> {
+    // Creating instances on several threads at once crashes some drivers (NVIDIA's EGL setup,
+    // probed by wgpu's GL backend, segfaults), which parallel tests do. One at a time.
+    static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = CREATE.lock().unwrap_or_else(|e| e.into_inner());
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
