@@ -278,10 +278,14 @@ pub enum MaskGenerator {
     /// The painted content of an anchor layer (`Layer::anchor`), read from the source in
     /// `WorldGenParams::anchor_source`. Parameters in the entry's `world`.
     Anchor,
+    /// A procedural pattern (`ProceduralKind`, the fill sources' patterns) used as a mask.
+    /// Parameters in the generator's `WorldGenParams` (`pattern`, `pattern_scale`,
+    /// `pattern_uv`).
+    Pattern,
 }
 
 impl MaskGenerator {
-    pub const ALL: [MaskGenerator; 13] = [
+    pub const ALL: [MaskGenerator; 14] = [
         MaskGenerator::None,
         MaskGenerator::Edges,
         MaskGenerator::Cavity,
@@ -295,6 +299,7 @@ impl MaskGenerator {
         MaskGenerator::Light,
         MaskGenerator::ColorSelect,
         MaskGenerator::Anchor,
+        MaskGenerator::Pattern,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -311,6 +316,7 @@ impl MaskGenerator {
             MaskGenerator::Light => "Light (directional)",
             MaskGenerator::ColorSelect => "Color selection (ID)",
             MaskGenerator::Anchor => "Anchor (paint layer)",
+            MaskGenerator::Pattern => "Pattern (procedural)",
         }
     }
     pub fn index(self) -> u32 {
@@ -412,6 +418,12 @@ pub struct WorldGenParams {
     pub anchor_layer: Option<LayerId>,
     /// Anchor generator: which channel of the anchor is read.
     pub anchor_source: AnchorSource,
+    /// Pattern generator: the procedural pattern used as the mask.
+    pub pattern: ProceduralKind,
+    /// Pattern generator: repeats per world unit (triplanar) or per UV unit.
+    pub pattern_scale: f32,
+    /// Pattern generator: true projects through the UVs, false (default) through object space.
+    pub pattern_uv: bool,
 }
 
 impl Default for WorldGenParams {
@@ -426,6 +438,9 @@ impl Default for WorldGenParams {
             ao_influence: 0.5,
             anchor_layer: None,
             anchor_source: AnchorSource::Alpha,
+            pattern: ProceduralKind::Checker,
+            pattern_scale: 4.0,
+            pattern_uv: false,
         }
     }
 }
@@ -722,7 +737,7 @@ pub enum ProceduralKind {
 }
 
 impl ProceduralKind {
-    /// Order matches the numbers `procedural()` switches on in `fill_resolve.wgsl`. Append only.
+    /// Order matches the numbers `procedural()` switches on in `common.wgsl`. Append only.
     pub const ALL: [ProceduralKind; 13] = [
         ProceduralKind::Noise,
         ProceduralKind::Cells,

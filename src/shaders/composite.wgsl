@@ -348,11 +348,12 @@ struct GenUniform {
     params: vec4<f32>,  // x: gradient offset, y: edge width, z: AO influence on edge wear
     colors: array<vec4<f32>, 8>, // color selection: rgb of each selected id color
     select: vec4<f32>,  // x: number of colors, y: tolerance, z: softness
-    // Mask stack entries, 6 rows each: 0 mode, level, contrast, invert · 1 noise scale, noise
+    // Mask stack entries, 7 rows each: 0 mode, level, contrast, invert · 1 noise scale, noise
     // amount, op, opacity · 2 axis, range · 3 light, wrap · 4 offset, edge width, AO influence,
-    // enabled · 5 anchor valid, anchor source.
-    ents: array<array<vec4<f32>, 6>, 3>,
+    // enabled · 5 anchor valid, anchor source · 6 pattern kind, scale, UV projection.
+    ents: array<array<vec4<f32>, 7>, 3>,
     anchor: vec4<f32>,  // primary generator: x = anchor valid, y = anchor source
+    pattern: vec4<f32>, // primary generator: x = pattern kind, y = scale, z = UV projection
 };
 @group(1) @binding(0) var bake_maps: texture_2d<f32>;
 @group(1) @binding(1) var<uniform> gx: GenUniform;
@@ -435,7 +436,7 @@ fn world_curvature(p: vec2<i32>, b0: vec4<f32>, n: vec3<f32>, width: f32) -> f32
 // One generator evaluated with the given parameters (the primary generator of the layer, or
 // one entry of its mask stack). `anc_ok` / `anc_src`: the Anchor mode reads anchor_src
 // when the layer's anchor is valid for this entry.
-fn generator_eval(p: vec2<i32>, mode: u32, level: f32, contrast: f32, noise_scale: f32, noise_amount: f32, invert: bool, axis: vec4<f32>, light: vec4<f32>, params: vec4<f32>, anc_ok: bool, anc_src: u32) -> f32 {
+fn generator_eval(p: vec2<i32>, mode: u32, level: f32, contrast: f32, noise_scale: f32, noise_amount: f32, invert: bool, axis: vec4<f32>, light: vec4<f32>, params: vec4<f32>, anc_ok: bool, anc_src: u32, pat: vec4<f32>) -> f32 {
     if (mode == 0u) {
         return 1.0;
     }
@@ -481,6 +482,21 @@ fn generator_eval(p: vec2<i32>, mode: u32, level: f32, contrast: f32, noise_scal
         }
         // Color selection: the selected id colors, then level/contrast/noise like the others
         case 11u: { feature = color_select_mask(p); }
+        // Procedural pattern (the same generators as the fill sources): UV space, or object
+        // space blended over the three axes by the baked normal
+        case 13u: {
+            let kind = u32(pat.x + 0.5);
+            if (pat.z > 0.5) {
+                let uv = (vec2<f32>(p) + 0.5) / vec2<f32>(textureDimensions(bake0));
+                feature = procedural(kind, vec3<f32>(uv * pat.y, 0.0));
+            } else {
+                let n = normalize(b1.xyz);
+                var w = pow(abs(n) + vec3<f32>(1e-4), vec3<f32>(4.0));
+                w = w / (w.x + w.y + w.z);
+                let sg = select(vec3<f32>(-1.0), vec3<f32>(1.0), n >= vec3<f32>(0.0));
+                feature = procedural_blend(kind, b0.xyz * pat.y, w, sg);
+            }
+        }
         // Directional light, N . L with optional wrap
         case 10u: {
             let nl = dot(normalize(b1.xyz), normalize(light.xyz));
@@ -502,7 +518,7 @@ fn generator_eval(p: vec2<i32>, mode: u32, level: f32, contrast: f32, noise_scal
 
 // The primary generator of the layer (`LayerUniform.gen*`, world parameters in `GenUniform`).
 fn generator_primary(p: vec2<i32>) -> f32 {
-    return generator_eval(p, u32(lu.gen.x + 0.5), lu.gen.y, lu.gen.z, lu.gen2.x, lu.gen2.y, lu.gen.w > 0.5, gx.axis, gx.light, gx.params, gx.anchor.x > 0.5, u32(gx.anchor.y + 0.5));
+    return generator_eval(p, u32(lu.gen.x + 0.5), lu.gen.y, lu.gen.z, lu.gen2.x, lu.gen2.y, lu.gen.w > 0.5, gx.axis, gx.light, gx.params, gx.anchor.x > 0.5, u32(gx.anchor.y + 0.5), gx.pattern);
 }
 
 // Combines the value so far with an effect's value (`MaskOp` order).
@@ -526,7 +542,7 @@ fn generator(p: vec2<i32>) -> f32 {
         if (e[4].w < 0.5) {
             continue;
         }
-        let v = generator_eval(p, u32(e[0].x + 0.5), e[0].y, e[0].z, e[1].x, e[1].y, e[0].w > 0.5, e[2], e[3], e[4], e[5].x > 0.5, u32(e[5].y + 0.5));
+        let v = generator_eval(p, u32(e[0].x + 0.5), e[0].y, e[0].z, e[1].x, e[1].y, e[0].w > 0.5, e[2], e[3], e[4], e[5].x > 0.5, u32(e[5].y + 0.5), e[6]);
         g = mix(g, combine_op(g, v, u32(e[1].z + 0.5)), e[1].w);
     }
     return g;

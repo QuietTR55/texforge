@@ -4,7 +4,7 @@
 use super::TexForgeApp;
 use eframe::egui::{self, RichText};
 use texforge::anchor_rules::{allowed_anchor_sources, anchor_mismatch, AnchorCtx, AnchorSlot};
-use texforge::document::{AnchorSource, Document, GeneratorParams, LayerId, LayerKind, MaskEffect, MaskGenerator, MaskOp, WorldGenParams, MASK_STACK_MAX};
+use texforge::document::{AnchorSource, Document, GeneratorParams, LayerId, LayerKind, MaskEffect, MaskGenerator, MaskOp, ProceduralKind, WorldGenParams, MASK_STACK_MAX};
 use texforge::engine::bake::BakeStatus;
 
 /// The paint layers that can be referenced by an `Anchor` generator of layer `of`: the ones
@@ -63,10 +63,35 @@ pub(super) fn generator_editor(
     if g.mode == MaskGenerator::Anchor {
         anchor_controls(ui, salt, w, anchors, anchor);
     }
+    if g.mode == MaskGenerator::Pattern {
+        pattern_controls(ui, salt, w);
+    }
     if TexForgeApp::bake_generator_ui(ui, g.mode, w, status) {
         open_window = true;
     }
     open_window
+}
+
+/// The pattern combo, scale and projection of a `Pattern` generator.
+fn pattern_controls(ui: &mut egui::Ui, salt: &str, w: &mut WorldGenParams) {
+    egui::Grid::new(format!("{salt}_pattern")).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+        ui.label("Pattern");
+        egui::ComboBox::from_id_salt(format!("{salt}_pattern_kind")).selected_text(w.pattern.label()).show_ui(ui, |ui| {
+            for k in ProceduralKind::ALL {
+                ui.selectable_value(&mut w.pattern, k, k.label());
+            }
+        });
+        ui.end_row();
+        ui.label("Pattern scale");
+        ui.add(egui::Slider::new(&mut w.pattern_scale, 0.5..=60.0).logarithmic(true));
+        ui.end_row();
+        ui.label("Projection");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut w.pattern_uv, false, "Object (triplanar)");
+            ui.selectable_value(&mut w.pattern_uv, true, "UV");
+        });
+        ui.end_row();
+    });
 }
 
 /// The anchor layer combo and the channel combo of an `Anchor` generator.
