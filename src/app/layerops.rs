@@ -15,6 +15,7 @@ pub(super) enum LayerCmd {
     MaskFromAlpha,
     BakeGenerators,
     MaskFromColorId,
+    MaskEffects,
     ImportMask { alpha: bool },
     ExportMask,
     ExportContent { maps: bool },
@@ -53,6 +54,7 @@ pub(super) fn layer_menu(ui: &mut egui::Ui, id: LayerId, kind: LayerKind, locked
         pick_item(ui, pick, id, "From layer alpha", LayerCmd::MaskFromAlpha, writable && paint_or_fill);
         pick_item(ui, pick, id, "Bake generators into mask", LayerCmd::BakeGenerators, writable && kind != LayerKind::Paint);
         pick_item(ui, pick, id, "From color ID selection", LayerCmd::MaskFromColorId, writable);
+        pick_item(ui, pick, id, "Mask effects…", LayerCmd::MaskEffects, writable);
         ui.separator();
         pick_item(ui, pick, id, "Import mask (luminance)…", LayerCmd::ImportMask { alpha: false }, writable);
         pick_item(ui, pick, id, "Import mask (alpha)…", LayerCmd::ImportMask { alpha: true }, writable);
@@ -100,7 +102,7 @@ impl TexForgeApp {
     /// Runs a context-menu command on layer `id`.
     pub(super) fn layer_command(&mut self, id: LayerId, cmd: LayerCmd) {
         self.doc.selected = Some(id);
-        let writes = !matches!(cmd, LayerCmd::Copy | LayerCmd::Paste | LayerCmd::ExportMask | LayerCmd::ExportContent { .. } | LayerCmd::MoveTop | LayerCmd::MoveBottom | LayerCmd::NewFolder);
+        let writes = !matches!(cmd, LayerCmd::Copy | LayerCmd::Paste | LayerCmd::ExportMask | LayerCmd::MaskEffects | LayerCmd::ExportContent { .. } | LayerCmd::MoveTop | LayerCmd::MoveBottom | LayerCmd::NewFolder);
         if writes && self.doc.layer(id).is_some_and(|l| l.locked) {
             self.status = "The layer is locked".into();
             return;
@@ -111,6 +113,7 @@ impl TexForgeApp {
             LayerCmd::MoveTop => self.move_layer_to_end(id, true),
             LayerCmd::MoveBottom => self.move_layer_to_end(id, false),
             LayerCmd::NewFolder => self.new_folder_around(id),
+            LayerCmd::MaskEffects => self.open_mask_effects(id),
             LayerCmd::ExportMask => {
                 let Some(path) = rfd::FileDialog::new().set_file_name("mask.png").add_filter("PNG", &["png"]).save_file() else { return };
                 self.status = match self.engine.export_layer_mask(id, &path) {

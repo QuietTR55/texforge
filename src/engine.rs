@@ -66,6 +66,7 @@ use layers::Accum;
 pub use layers::{MAX_FOLDER_DEPTH, THUMB_SIZE};
 pub mod idmask;
 mod uvtools;
+mod maskfx;
 mod viewport;
 mod symmetry;
 pub use viewport::{BackgroundMode, EnvPreset, ToneMap, ViewportFx};
@@ -587,6 +588,8 @@ pub struct Engine {
     ids: idmask::IdState,
     /// UV inspection: density map, seam overlay, UV statistics (`engine/uvtools.rs`).
     uvt: uvtools::UvToolsState,
+    /// Mask effects: blur, levels, grow, sharpen, gradient (`engine/maskfx.rs`).
+    maskfx: maskfx::MaskFxState,
     /// High-poly normal bake: the baked normal map and its background job.
     pub hp: hpbake::HpState,
     /// Environment lighting, shadows and SSAO for the viewport (`engine/viewport.rs`).
@@ -843,6 +846,7 @@ impl Engine {
         let bakes = bake::Bakes::new(&device, &queue, res);
         let ids = idmask::IdState::new(&device, res);
         let uvt = uvtools::UvToolsState::new(&device, res);
+        let maskfx = maskfx::MaskFxState::new(&device);
         let l_comp = layout2(&device, &layouts.composite, bakes.comp_layout());
         let l_dil = layout(&device, &layouts.dilate);
         let l_mip = layout(&device, &layouts.mip);
@@ -1120,6 +1124,7 @@ impl Engine {
             bakes,
             ids,
             uvt,
+            maskfx,
             hp,
             fx,
         };
