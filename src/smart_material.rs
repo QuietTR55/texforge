@@ -718,14 +718,22 @@ pub fn builtin() -> Vec<SmartMaterial> {
     let mut brick_tone = fill(d, "Brick tone", [0.55, 0.24, 0.16], 0.8, 0.0);
     brick_tone.fill.enabled = [true, false, false, false];
     brick_tone.sources.channels[0] = pattern(ProceduralKind::Bricks, 8.0, 1.0);
-    let mut joint_dirt = fill(d, "Dirt in the joints", [0.12, 0.1, 0.07], 0.95, 0.0);
-    joint_dirt.generator = GeneratorParams { mode: HeightBlend, level: 0.5, contrast: 0.6, noise_scale: 6.0, noise_amount: 0.0, invert: false };
+    // Dirt sits in the deeper part of the joints (offset -0.1), with a soft edge, broken up by
+    // noise so some mortar still shows.
+    let mut joint_dirt = fill(d, "Dirt in the joints", [0.24, 0.18, 0.12], 0.95, 0.0);
+    joint_dirt.generator = GeneratorParams { mode: HeightBlend, level: 0.45, contrast: 0.45, noise_scale: 6.0, noise_amount: 0.0, invert: false };
+    joint_dirt.mask_stack = vec![crate::document::MaskEffect {
+        generator: GeneratorParams { mode: Noise, level: 0.45, contrast: 0.5, noise_scale: 9.0, noise_amount: 0.0, invert: false },
+        op: crate::document::MaskOp::Multiply,
+        opacity: 1.0,
+        ..Default::default()
+    }];
     let layers = vec![
         fill(d, "Mortar", [0.62, 0.6, 0.56], 0.95, 0.0),
         brick_tone,
         rough_pattern(d, "Brick roughness", 0.7, pattern(ProceduralKind::Grunge, 5.0, 1.2), 0.4),
         bump_pattern(d, "Brick relief", pattern(ProceduralKind::Bricks, 8.0, 1.4), 1.0),
-        opacity(joint_dirt, 0.9),
+        opacity(joint_dirt, 0.85),
     ];
     out.push(smart("Dirt in the joints", "Bricks with dirt settling into the mortar joints, found by height blending the brick relief below.", [0.5, 0.3, 0.2], layers));
 

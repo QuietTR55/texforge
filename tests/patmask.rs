@@ -176,10 +176,10 @@ fn renders_reworked_smart_materials() {
         return;
     };
     std::fs::create_dir_all(&dir).unwrap();
-    let mut engine = Engine::new(device, queue, Mesh::rounded_cube(64, 0.12), 256);
+    let mut engine = Engine::new(device, queue, Mesh::rounded_cube(64, 0.12), 1024);
     engine.bake_blocking(BakeSettings::default());
     let cam = OrbitCamera::default();
-    for name in ["Leaking rust", "Old bricks", "Ceramic tiles"] {
+    for name in ["Leaking rust", "Old bricks", "Ceramic tiles", "Dirt in the joints"] {
         let sm = builtin().into_iter().find(|m| m.name == name).expect("built-in");
         let mut doc = Document::default();
         sm.apply(&mut engine, &mut doc).unwrap();
