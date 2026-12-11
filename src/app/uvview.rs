@@ -240,6 +240,7 @@ impl TexForgeApp {
                 let press_px = to_px(press_pos);
                 let clone_ok = self.tool != Tool::Clone || self.uv_clone_start([press_px.x, press_px.y], target);
                 if clone_ok && self.engine.begin_stroke_uv(id, target, &view) {
+                    self.engine.set_stroke_label(self.tool.stroke_name());
                     self.uv.stroking = true;
                     self.last_pointer = None;
                     self.lazy_pos = Some(press_pos);

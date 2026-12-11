@@ -321,6 +321,14 @@ impl Engine {
         ok
     }
 
+    /// Names the undo step of the stroke in progress ("Smudge", "Clone stroke", ...); 2D
+    /// strokes start as "Paint stroke".
+    pub fn set_stroke_label(&mut self, label: &'static str) {
+        if self.stroke.is_some() {
+            self.stroke_label = label;
+        }
+    }
+
     /// Whether the stroke in progress was started in the 2D view.
     pub fn is_uv_stroke(&self) -> bool {
         self.stroke.is_some() && self.uv.stroke_uv
