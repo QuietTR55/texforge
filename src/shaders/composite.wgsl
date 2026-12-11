@@ -457,6 +457,16 @@ fn generator_eval(p: vec2<i32>, mode: u32, level: f32, contrast: f32, noise_scal
         let c = clamp(v, 0.0, 1.0);
         return select(c, 1.0 - c, invert);
     }
+    // Height blend: the layer's own height (plus the offset, level mapped to -1..1) against the
+    // height accumulated below (prev1.z; inside a folder that is the folder's scratch pair).
+    // A fill without a resolved texture has the constant height in fill_vals.z.
+    if (mode == 14u) {
+        let own_h = select(lu.fill_vals.z, textureLoad(layer_h, p, 0).x, lu.params.x < 0.5 || lu.fill_vals.w > 0.5);
+        let below_h = textureLoad(prev1, p, 0).z;
+        let width = (1.0 - contrast) * 0.5 + 0.005;
+        let g = smoothstep(-width, width, own_h + level * 2.0 - 1.0 - below_h);
+        return select(g, 1.0 - g, invert);
+    }
     let maps = textureLoad(bake_maps, p, 0);
     let noise = fbm(b0.xyz * noise_scale + vec3<f32>(3.1, 7.7, 1.3));
     var feature = 0.0;

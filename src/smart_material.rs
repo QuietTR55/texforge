@@ -713,5 +713,21 @@ pub fn builtin() -> Vec<SmartMaterial> {
     ];
     out.push(smart("Ceramic tiles", "Glossy square tiles with varied glaze, a rough grout line and grime in the joints.", [0.86, 0.9, 0.92], layers));
 
+    // Height blend: the dirt is a flat fill that shows only where the brick relief below is low,
+    // so it settles in the mortar joints and cracks instead of on the raised bricks.
+    let mut brick_tone = fill(d, "Brick tone", [0.55, 0.24, 0.16], 0.8, 0.0);
+    brick_tone.fill.enabled = [true, false, false, false];
+    brick_tone.sources.channels[0] = pattern(ProceduralKind::Bricks, 8.0, 1.0);
+    let mut joint_dirt = fill(d, "Dirt in the joints", [0.12, 0.1, 0.07], 0.95, 0.0);
+    joint_dirt.generator = GeneratorParams { mode: HeightBlend, level: 0.5, contrast: 0.6, noise_scale: 6.0, noise_amount: 0.0, invert: false };
+    let layers = vec![
+        fill(d, "Mortar", [0.62, 0.6, 0.56], 0.95, 0.0),
+        brick_tone,
+        rough_pattern(d, "Brick roughness", 0.7, pattern(ProceduralKind::Grunge, 5.0, 1.2), 0.4),
+        bump_pattern(d, "Brick relief", pattern(ProceduralKind::Bricks, 8.0, 1.4), 1.0),
+        opacity(joint_dirt, 0.9),
+    ];
+    out.push(smart("Dirt in the joints", "Bricks with dirt settling into the mortar joints, found by height blending the brick relief below.", [0.5, 0.3, 0.2], layers));
+
     out
 }

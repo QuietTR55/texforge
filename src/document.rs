@@ -282,10 +282,16 @@ pub enum MaskGenerator {
     /// Parameters in the generator's `WorldGenParams` (`pattern`, `pattern_scale`,
     /// `pattern_uv`).
     Pattern,
+    /// Height blend (Substance's "height blend"): the layer shows where its own height plus
+    /// the height offset (`GeneratorParams::level`, mapped to -1..1) rises above the height of
+    /// the stack below it, with `contrast` as the sharpness of the transition. In a folder the
+    /// stack below is the folder's own scratch accumulator. Invert shows where the layer is
+    /// below. Uses no parameters beyond the generator's own level / contrast / invert.
+    HeightBlend,
 }
 
 impl MaskGenerator {
-    pub const ALL: [MaskGenerator; 14] = [
+    pub const ALL: [MaskGenerator; 15] = [
         MaskGenerator::None,
         MaskGenerator::Edges,
         MaskGenerator::Cavity,
@@ -300,6 +306,7 @@ impl MaskGenerator {
         MaskGenerator::ColorSelect,
         MaskGenerator::Anchor,
         MaskGenerator::Pattern,
+        MaskGenerator::HeightBlend,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -317,6 +324,7 @@ impl MaskGenerator {
             MaskGenerator::ColorSelect => "Color selection (ID)",
             MaskGenerator::Anchor => "Anchor (paint layer)",
             MaskGenerator::Pattern => "Pattern (procedural)",
+            MaskGenerator::HeightBlend => "Height blend (stack below)",
         }
     }
     pub fn index(self) -> u32 {

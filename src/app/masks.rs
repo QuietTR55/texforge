@@ -38,6 +38,25 @@ pub(super) fn generator_editor(
     if g.mode == MaskGenerator::None {
         return false;
     }
+    if g.mode == MaskGenerator::HeightBlend {
+        ui.weak("Shows where this layer's height rises above the stack below (folders: the folder's own stack).");
+        egui::Grid::new(format!("{salt}_hb")).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+            // `level` is stored 0..1; the slider shows the offset in -1..1 (0 = same height).
+            let mut offset = g.level * 2.0 - 1.0;
+            ui.label("Height offset");
+            if ui.add(egui::Slider::new(&mut offset, -1.0..=1.0)).changed() {
+                g.level = (offset + 1.0) * 0.5;
+            }
+            ui.end_row();
+            ui.label("Sharpness");
+            ui.add(egui::Slider::new(&mut g.contrast, 0.0..=1.0));
+            ui.end_row();
+            ui.label("Invert");
+            ui.checkbox(&mut g.invert, "");
+            ui.end_row();
+        });
+        return false;
+    }
     egui::Grid::new(format!("{salt}_grid")).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
         // Anchors copy the painted content as it is, so the threshold controls don't apply.
         if g.mode != MaskGenerator::Anchor {
