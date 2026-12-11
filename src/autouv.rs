@@ -77,7 +77,7 @@ pub fn unwrap(mesh: &Mesh, opts: &UnwrapOptions) -> Mesh {
     let area: Vec<f32> = fnrm.iter().map(|n| 0.5 * n.length()).collect();
 
     let adj = face_adjacency(tris, &pos);
-    let charts = grow_charts(&adj, &fnrm, &area, opts.angle_deg);
+    let charts = grow_charts(&adj, &fnrm, &area, tris, &pos, opts.angle_deg);
     let mut charts = fit_charts(charts, tris, &pos);
     let uv_of = layout(&mut charts, opts);
 
@@ -164,41 +164,329 @@ fn face_adjacency(tris: &[[u32; 3]], pos: &[Vec3]) -> Vec<Vec<u32>> {
 /// chart: a neighbor joins only while its normal stays within the angle limit of it. Every
 /// face then sits within that angle of the projection normal, so no face folds over and the
 /// UV orientation is the same everywhere. (A running average would let a long chart drift
-/// around a tube until early faces flipped.)
-fn grow_charts(adj: &[Vec<u32>], fnrm: &[Vec3], area: &[f32], angle_deg: f32) -> Vec<(Vec<u32>, Vec3)> {
-    let cos_limit = angle_deg.to_radians().cos();
+/// around a tube until early faces flipped.) Faces that would overlap in the projection are
+/// left to later charts (see `grow_region`), and tiny charts are merged into neighbours.
+fn grow_charts(adj: &[Vec<u32>], fnrm: &[Vec3], area: &[f32], tris: &[[u32; 3]], pos: &[Vec3], angle_deg: f32) -> Vec<(Vec<u32>, Vec3)> {
     let mut order: Vec<u32> = (0..fnrm.len() as u32).collect();
     order.sort_by(|&a, &b| area[b as usize].total_cmp(&area[a as usize]).then(a.cmp(&b)));
+    let cell = mean_edge(tris, pos);
     let mut owner = vec![u32::MAX; fnrm.len()];
-    let mut charts = Vec::new();
+    let mut charts: Vec<(Vec<u32>, Vec3)> = Vec::new();
     for &seed in &order {
         if owner[seed as usize] != u32::MAX {
             continue;
         }
         let ci = charts.len() as u32;
-        owner[seed as usize] = ci;
-        let mut faces = vec![seed];
-        let seed_n = fnrm[seed as usize].normalize_or(Vec3::Y);
-        let mut head = 0;
-        while head < faces.len() {
-            let f = faces[head] as usize;
-            head += 1;
-            for &g in &adj[f] {
-                if owner[g as usize] != u32::MAX {
-                    continue;
-                }
-                let n = fnrm[g as usize].normalize_or_zero();
-                // Degenerate faces have no direction: they join whatever touches them.
-                let fits = area[g as usize] <= 1e-12 || n.dot(seed_n) >= cos_limit;
-                if fits {
-                    owner[g as usize] = ci;
-                    faces.push(g);
+        charts.push(grow_region(seed, ci, angle_deg, adj, fnrm, area, tris, pos, cell, &mut owner));
+    }
+    merge_tiny(&mut charts, adj, fnrm, area, tris, pos, angle_deg);
+    charts
+}
+
+/// Mean 3D edge length: the cell size of the overlap grids (projection only shrinks edges).
+fn mean_edge(tris: &[[u32; 3]], pos: &[Vec3]) -> f32 {
+    let mut sum = 0.0f64;
+    for t in tris {
+        for i in 0..3 {
+            sum += (pos[t[(i + 1) % 3] as usize] - pos[t[i] as usize]).length() as f64;
+        }
+    }
+    ((sum / (tris.len().max(1) * 3) as f64) as f32).max(1e-6)
+}
+
+/// Projected triangles of one chart in a hashed grid, for overlap tests while it grows.
+/// Triangles spanning more than `MAX_CELLS` cells go to a list that every test checks.
+struct OverlapGrid {
+    cell: f32,
+    /// Penetration below this counts as touching. Shared edges project to the same line only
+    /// up to rounding, which on dense meshes is close to 1e-5 of an edge: a smaller tolerance
+    /// split smooth spheres into hundreds of charts.
+    eps: f32,
+    cells: std::collections::HashMap<(i32, i32), Vec<u32>, FastHash>,
+    big: Vec<u32>,
+    tris: Vec<[Vec2; 3]>,
+}
+
+const MAX_CELLS: i32 = 64;
+
+/// A multiplicative hash for small integer keys: the grids do millions of lookups, and the
+/// default SipHash made the unwrap of a 200k-triangle mesh ten times slower.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+    fn write_i32(&mut self, i: i32) {
+        self.write_u64(i as u32 as u64);
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+type FastHash = std::hash::BuildHasherDefault<FxHasher>;
+
+impl OverlapGrid {
+    fn new(cell: f32) -> Self {
+        Self { cell, eps: 1e-3 * cell, cells: Default::default(), big: Vec::new(), tris: Vec::new() }
+    }
+
+    fn range(&self, p: &[Vec2; 3]) -> (i32, i32, i32, i32) {
+        let (mn, mx) = (p[0].min(p[1]).min(p[2]) / self.cell, p[0].max(p[1]).max(p[2]) / self.cell);
+        (mn.x.floor() as i32, mx.x.floor() as i32, mn.y.floor() as i32, mx.y.floor() as i32)
+    }
+
+    /// True when `p` overlaps a triangle already in the grid (shared edges and corners don't
+    /// count).
+    fn hits(&self, p: &[Vec2; 3]) -> bool {
+        if self.big.iter().any(|&i| tri_overlap(&self.tris[i as usize], p, self.eps)) {
+            return true;
+        }
+        let (x0, x1, y0, y1) = self.range(p);
+        if (x1 - x0 + 1) * (y1 - y0 + 1) > MAX_CELLS * MAX_CELLS {
+            return self.tris.iter().any(|t| tri_overlap(t, p, self.eps));
+        }
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if let Some(list) = self.cells.get(&(x, y)) {
+                    if list.iter().any(|&i| tri_overlap(&self.tris[i as usize], p, self.eps)) {
+                        return true;
+                    }
                 }
             }
         }
-        charts.push((faces, seed_n));
+        false
     }
-    charts
+
+    fn insert(&mut self, p: [Vec2; 3]) {
+        let i = self.tris.len() as u32;
+        let (x0, x1, y0, y1) = self.range(&p);
+        self.tris.push(p);
+        if (x1 - x0 + 1) * (y1 - y0 + 1) > MAX_CELLS * MAX_CELLS {
+            self.big.push(i);
+            return;
+        }
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                self.cells.entry((x, y)).or_default().push(i);
+            }
+        }
+    }
+}
+
+/// Breadth-first growth from `seed` over faces whose normal stays within `limit_deg` of the
+/// seed's normal. A face whose projection would overlap a face already in the chart is left
+/// out (a strip that curls back over itself, a spiral ramp): it seeds a later chart. Claims the
+/// faces in `owner` for chart `ci`.
+#[allow(clippy::too_many_arguments)]
+fn grow_region(seed: u32, ci: u32, limit_deg: f32, adj: &[Vec<u32>], fnrm: &[Vec3], area: &[f32], tris: &[[u32; 3]], pos: &[Vec3], cell: f32, owner: &mut [u32]) -> (Vec<u32>, Vec3) {
+    let cos_limit = limit_deg.to_radians().cos();
+    let seed_n = fnrm[seed as usize].normalize_or(Vec3::Y);
+    let (t, b) = frame(seed_n);
+    let project = |f: u32| tris[f as usize].map(|k| Vec2::new(pos[k as usize].dot(t), pos[k as usize].dot(b)));
+    let mut grid = OverlapGrid::new(cell);
+    let mut rejected: std::collections::HashSet<u32, FastHash> = Default::default();
+    owner[seed as usize] = ci;
+    grid.insert(project(seed));
+    let mut faces = vec![seed];
+    let mut head = 0;
+    while head < faces.len() {
+        let f = faces[head] as usize;
+        head += 1;
+        for &g in &adj[f] {
+            if owner[g as usize] != u32::MAX || rejected.contains(&g) {
+                continue;
+            }
+            let n = fnrm[g as usize].normalize_or_zero();
+            // Degenerate faces have no direction: they join whatever touches them.
+            let degenerate = area[g as usize] <= 1e-12;
+            if !degenerate && n.dot(seed_n) < cos_limit {
+                continue;
+            }
+            let p = project(g);
+            // Slivers in projection have no area to overlap with.
+            let flat = (p[1] - p[0]).perp_dot(p[2] - p[0]).abs() <= 1e-12;
+            if !degenerate && !flat && grid.hits(&p) {
+                rejected.insert(g);
+                continue;
+            }
+            owner[g as usize] = ci;
+            if !flat {
+                grid.insert(p);
+            }
+            faces.push(g);
+        }
+    }
+    (faces, seed_n)
+}
+
+/// Charts smaller than this many faces, or than this fraction of the mesh area, are merged
+/// into a neighbour when the neighbour's projection still fits them.
+const TINY_FACES: usize = 4;
+const TINY_AREA: f32 = 1e-3;
+
+/// Merges tiny charts into the edge-adjacent chart whose projection normal is closest, if every
+/// face of the tiny chart stays within the angle limit of that normal and the merged chart
+/// still lays out without overlap.
+fn merge_tiny(charts: &mut Vec<(Vec<u32>, Vec3)>, adj: &[Vec<u32>], fnrm: &[Vec3], area: &[f32], tris: &[[u32; 3]], pos: &[Vec3], angle_deg: f32) {
+    let cos_limit = angle_deg.to_radians().cos();
+    let total: f32 = area.iter().sum();
+    let mut owner = vec![u32::MAX; fnrm.len()];
+    for (ci, (faces, _)) in charts.iter().enumerate() {
+        for &f in faces {
+            owner[f as usize] = ci as u32;
+        }
+    }
+    let chart_area = |faces: &[u32]| -> f32 { faces.iter().map(|&f| area[f as usize]).sum() };
+    let mut tiny: Vec<usize> = (0..charts.len())
+        .filter(|&c| charts[c].0.len() < TINY_FACES || chart_area(&charts[c].0) < TINY_AREA * total)
+        .collect();
+    tiny.sort_by(|&a, &b| chart_area(&charts[a].0).total_cmp(&chart_area(&charts[b].0)).then(a.cmp(&b)));
+    for c in tiny {
+        if charts[c].0.is_empty() {
+            continue;
+        }
+        let own = c as u32;
+        let own_faces = charts[c].0.clone();
+        // Neighbour charts, closest projection normal first.
+        let mut cands: Vec<u32> = Vec::new();
+        for &f in &own_faces {
+            for &g in &adj[f as usize] {
+                let o = owner[g as usize];
+                if o != u32::MAX && o != own && !cands.contains(&o) {
+                    cands.push(o);
+                }
+            }
+        }
+        cands.sort_by(|&a, &b| charts[b as usize].1.dot(charts[c].1).total_cmp(&charts[a as usize].1.dot(charts[c].1)).then(a.cmp(&b)));
+        for cand in cands {
+            let cand_n = charts[cand as usize].1;
+            let fits_normal = own_faces.iter().all(|&f| area[f as usize] <= 1e-12 || fnrm[f as usize].normalize_or_zero().dot(cand_n) >= cos_limit);
+            if !fits_normal {
+                continue;
+            }
+            let mut merged = charts[cand as usize].0.clone();
+            merged.extend_from_slice(&own_faces);
+            if chart_overlaps(&merged, cand_n, tris, pos) {
+                continue;
+            }
+            for &f in &own_faces {
+                owner[f as usize] = cand;
+            }
+            charts[cand as usize].0 = merged;
+            charts[c].0.clear();
+            break;
+        }
+    }
+    charts.retain(|(faces, _)| !faces.is_empty());
+}
+
+/// Orthonormal basis (t, b) of the projection plane with normal `n`.
+fn frame(n: Vec3) -> (Vec3, Vec3) {
+    let t = n.any_orthonormal_vector();
+    (t, n.cross(t))
+}
+
+/// True when two triangles of the chart overlap in its projection along `n`. Triangles that
+/// only share an edge or a corner don't count. Uses a uniform grid, so the cost stays near
+/// linear in the chart's size.
+fn chart_overlaps(faces: &[u32], n: Vec3, tris: &[[u32; 3]], pos: &[Vec3]) -> bool {
+    if faces.len() < 2 {
+        return false;
+    }
+    let (t, b) = frame(n);
+    let mut tri2: Vec<[Vec2; 3]> = Vec::with_capacity(faces.len());
+    for &f in faces {
+        let p = tris[f as usize].map(|k| {
+            let q = pos[k as usize];
+            Vec2::new(q.dot(t), q.dot(b))
+        });
+        // Skip slivers: their projection has no area to overlap with.
+        if (p[1] - p[0]).perp_dot(p[2] - p[0]).abs() > 1e-12 {
+            tri2.push(p);
+        }
+    }
+    let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+    for p in &tri2 {
+        for v in p {
+            lo = lo.min(*v);
+            hi = hi.max(*v);
+        }
+    }
+    let diag = (hi - lo).length();
+    if tri2.len() < 2 || diag <= 0.0 {
+        return false;
+    }
+    let eps = 1e-5 * diag;
+    let g = ((tri2.len() as f32).sqrt().ceil() as usize).clamp(1, 512);
+    let cell = (hi - lo).max(Vec2::splat(1e-30)) / g as f32;
+    let mut grid: Vec<Vec<u32>> = vec![Vec::new(); g * g];
+    let cell_range = |p: &[Vec2; 3]| {
+        let (mn, mx) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
+        let x0 = (((mn.x - lo.x) / cell.x) as usize).min(g - 1);
+        let x1 = (((mx.x - lo.x) / cell.x) as usize).min(g - 1);
+        let y0 = (((mn.y - lo.y) / cell.y) as usize).min(g - 1);
+        let y1 = (((mx.y - lo.y) / cell.y) as usize).min(g - 1);
+        (x0, x1, y0, y1)
+    };
+    for (i, p) in tri2.iter().enumerate() {
+        let (x0, x1, y0, y1) = cell_range(p);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                grid[y * g + x].push(i as u32);
+            }
+        }
+    }
+    for list in &grid {
+        for (k, &i) in list.iter().enumerate() {
+            for &j in &list[k + 1..] {
+                if tri_overlap(&tri2[i as usize], &tri2[j as usize], eps) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Separating-axis test for two 2D triangles. Penetration below `eps` counts as separated,
+/// so shared edges and corners don't register as overlap.
+fn tri_overlap(a: &[Vec2; 3], b: &[Vec2; 3], eps: f32) -> bool {
+    for tri in [a, b] {
+        for i in 0..3 {
+            let e = tri[(i + 1) % 3] - tri[i];
+            let axis = Vec2::new(-e.y, e.x);
+            let len = axis.length();
+            if len <= 0.0 {
+                continue;
+            }
+            let proj = |t: &[Vec2; 3]| {
+                let (mut mn, mut mx) = (f32::MAX, f32::MIN);
+                for v in t {
+                    let d = v.dot(axis);
+                    mn = mn.min(d);
+                    mx = mx.max(d);
+                }
+                (mn, mx)
+            };
+            let (amin, amax) = proj(a);
+            let (bmin, bmax) = proj(b);
+            if amax.min(bmax) - amin.max(bmin) <= eps * len {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Builds the projection frame and the minimum-area rectangle of every chart.
