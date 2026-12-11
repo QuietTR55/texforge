@@ -79,7 +79,7 @@ import, mipmapped viewport sampling, export presets dialog, 21 tests.
 - [x] glTF opacity and alpha mode, emissive strength, original-scale switch; emissive
       intensity; planar rotation
 
-2026-12-11, seventh batch (7 feature branches, 400 tests):
+2026-12-11, seventh batch (7 feature branches, 399 tests):
 - [x] Ten procedural patterns, six smart materials (tuned from renders)
 - [x] Geometry mask, hide/isolate parts
 - [x] Path tool (3D and 2D)
