@@ -333,7 +333,11 @@ fn fs_resolve_at(frag: vec4<f32>) -> FillOut_all {
     o.o = vec4<f32>(opac, fu.ext2.y, 0.0, 0.0);
     // Normal map: the image's xy (tangent space, as stored) with the enable flag as coverage.
     // Strength scales the tilt (kinds2.z, the normal source's contrast field): 1 keeps the map.
-    let tilt = (values[6].rg * 2.0 - 1.0) * fu.kinds2.z;
+    var tilt = (values[6].rg * 2.0 - 1.0) * fu.kinds2.z;
+    // A DirectX normal map (+Y down) flips green (chsel slot 6).
+    if (fu.chsel[1].z > 0.5) {
+        tilt.y = -tilt.y;
+    }
     o.n = vec4<f32>(tilt * 0.5 + 0.5, 0.0, fu.kinds2.w);
     return o;
 }

@@ -210,3 +210,21 @@ fn project_round_trip_keeps_normal_pixels() {
     let loaded = load_project(&dir).unwrap();
     assert_eq!(loaded.pixels[&id].n, before.n, "normal pixels survive save and load");
 }
+
+#[test]
+fn directx_normal_source_flips_green() {
+    let Some((mut engine, mut doc, _)) = setup() else { return };
+    // Encoded (0.5, 0.75) is the tilt (0, 0.5) as stored; a DirectX map means (0, -0.5).
+    let img = tilt_image(&mut engine, [128, 192, 0]);
+    let layer = normal_fill(&mut doc, img, NormalBlend::Normal);
+    let id = layer.id;
+    engine.add_layer(&layer);
+    doc.layers.push(layer);
+    engine.composite(&doc);
+    let gl = engine.sample_normal([0.5, 0.5]);
+    assert!(gl[0].abs() < 0.01 && (gl[1] - 0.5).abs() < 0.01, "OpenGL map as stored: {gl:?}");
+    doc.layers.iter_mut().find(|l| l.id == id).unwrap().sources.normal.invert = true;
+    engine.composite(&doc);
+    let dx = engine.sample_normal([0.5, 0.5]);
+    assert!(dx[0].abs() < 0.01 && (dx[1] + 0.5).abs() < 0.01, "DirectX map flips green: {dx:?}");
+}

@@ -196,8 +196,8 @@ pub struct MapRef {
     pub invert: bool,
 }
 
-/// How a texture set maps onto a fill layer's sources. Normal and ambient occlusion are not
-/// applied; they are listed in `notes`.
+/// How a texture set maps onto a fill layer's sources. Ambient occlusion is not applied; it
+/// is listed in `notes`. A normal map's `invert` means a DirectX map (green flipped).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImportPlan {
     pub color: Option<MapRef>,
@@ -207,6 +207,7 @@ pub struct ImportPlan {
     pub emissive: Option<MapRef>,
     pub opacity: Option<MapRef>,
     pub notes: Vec<String>,
+    pub normal: Option<MapRef>,
 }
 
 impl ImportPlan {
@@ -220,6 +221,7 @@ impl ImportPlan {
             (&self.height, "height"),
             (&self.emissive, "emissive"),
             (&self.opacity, "opacity"),
+            (&self.normal, "normal"),
         ] {
             if m.is_some() {
                 v.push(label);
@@ -227,6 +229,13 @@ impl ImportPlan {
         }
         v
     }
+}
+
+/// Whether a normal map's file name marks it as DirectX (+Y down): `NormalDX`, `nor_dx`,
+/// `normal-dx`, `_dx.` and the like. Everything else is taken as OpenGL.
+fn is_directx_normal(path: &Path) -> bool {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    stem.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "dx" || w == "directx" || w.ends_with("normaldx") || w == "nordx")
 }
 
 /// Builds the source plan for a set. Standalone maps win over packed ones; gloss is inverted
@@ -261,8 +270,8 @@ pub fn plan(set: &TextureSet) -> ImportPlan {
     if let Some(path) = set.maps.get(&Role::Opacity) {
         p.opacity = Some(map(path, 0, false));
     }
-    if set.maps.contains_key(&Role::Normal) {
-        p.notes.push("normal map skipped (not supported yet)".into());
+    if let Some(path) = set.maps.get(&Role::Normal) {
+        p.normal = Some(map(path, 0, is_directx_normal(path)));
     }
     if set.maps.contains_key(&Role::Ao) || set.maps.get(&Role::Orm).or(set.maps.get(&Role::Mra)).is_some() {
         p.notes.push("ambient occlusion skipped (not applied yet)".into());

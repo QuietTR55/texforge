@@ -464,6 +464,7 @@ pub(super) fn fill_uniform(f: &Material, s: &FillSources, images: &BTreeMap<Imag
         pstretch: [s.stretch[0].max(0.01), s.stretch[1].max(0.01), s.stretch[2].max(0.01), 0.0],
         kinds2: [kinds[4], kinds[5], s.normal.contrast, kinds[6]],
         chan2: [chan[4], chan[5]],
-        chsel: [[chsel[0], chsel[1], chsel[2], chsel[3]], [chsel[4], chsel[5], 0.0, 0.0]],
+        // Slot 6 is the normal map's green flip (a DirectX map), not a channel pick.
+        chsel: [[chsel[0], chsel[1], chsel[2], chsel[3]], [chsel[4], chsel[5], en(s.normal.invert), 0.0]],
     }
 }

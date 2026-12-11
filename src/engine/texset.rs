@@ -12,7 +12,7 @@ impl Engine {
     /// changed when an image can't be read.
     pub fn bind_texture_set(&mut self, layer: &mut Layer, plan: &ImportPlan) -> anyhow::Result<()> {
         let mut loaded: Vec<(&MapRef, ImageId)> = Vec::new();
-        for m in [&plan.color, &plan.roughness, &plan.metallic, &plan.height, &plan.emissive, &plan.opacity].into_iter().flatten() {
+        for m in [&plan.color, &plan.roughness, &plan.metallic, &plan.height, &plan.emissive, &plan.opacity, &plan.normal].into_iter().flatten() {
             let name = m.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
             let bytes = std::fs::read(&m.path).with_context(|| format!("reading {}", m.path.display()))?;
             loaded.push((m, self.import_image_bytes(&name, bytes)?));
@@ -43,6 +43,9 @@ impl Engine {
         }
         if let Some(c) = source(&plan.opacity) {
             s.ext_channels[1] = c;
+        }
+        if let Some(c) = source(&plan.normal) {
+            s.normal = c;
         }
         Ok(())
     }

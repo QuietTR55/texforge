@@ -423,7 +423,7 @@ impl TexForgeApp {
                     }
                 });
             }
-                        for (c, name) in ["Color", "Roughness", "Metallic", "Height", "Emissive", "Opacity", "Normal"].into_iter().enumerate() {
+            for (c, name) in ["Color", "Roughness", "Metallic", "Height", "Emissive", "Opacity", "Normal"].into_iter().enumerate() {
                 ui.separator();
                 // The normal map (channel 6) has no flat constant: it is an image or nothing.
                 let normal = c == 6;
@@ -469,7 +469,8 @@ impl TexForgeApp {
                                 ui.label("Strength");
                                 ui.add(egui::Slider::new(&mut ch.contrast, 0.0..=2.0)).on_hover_text("Scales the tilt: 1 keeps the map, 0 flattens it");
                             });
-                            ui.label(RichText::new("Tangent-space normal map (OpenGL, +Y up), used as stored.").small().weak());
+                            ui.checkbox(&mut ch.invert, "DirectX (flip green)").on_hover_text("For normal maps with +Y down (DirectX convention)");
+                            ui.label(RichText::new("Tangent-space normal map, OpenGL (+Y up) unless flipped.").small().weak());
                         } else {
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut ch.invert, "Invert");

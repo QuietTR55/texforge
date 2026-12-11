@@ -98,10 +98,19 @@ fn plan_reads_packed_channels_and_gloss() {
     // Gloss becomes an inverted roughness.
     let p = plan(&set(&["tile_Gloss.png"]));
     assert_eq!(p.roughness.as_ref().map(|m| (m.channel, m.invert)), Some((0, true)));
-    // A standalone roughness map wins over packed roughness, and normal is skipped with a note.
+    // A standalone roughness map wins over packed roughness; the normal map is used (OpenGL).
     let p = plan(&set(&["wood_Roughness.png", "wood_ORM.png", "wood_Normal.png"]));
     assert_eq!(p.roughness.as_ref().map(|m| (m.channel, m.path.file_name().unwrap().to_owned())), Some((0, "wood_Roughness.png".into())));
-    assert!(p.notes.iter().any(|n| n.contains("normal")));
+    assert_eq!(p.normal.as_ref().map(|m| m.invert), Some(false), "an OpenGL normal map is used as is");
+    // DirectX normal maps are flagged so their green is flipped.
+    for dx in ["brick_NormalDX.png", "brick_nor_dx_2k.png", "brick_normal-dx.png"] {
+        let p = plan(&set(&[dx]));
+        assert_eq!(p.normal.as_ref().map(|m| m.invert), Some(true), "{dx} is a DirectX normal map");
+    }
+    for gl in ["brick_NormalGL.png", "brick_nor_gl_2k.png", "brick_nrm.png"] {
+        let p = plan(&set(&[gl]));
+        assert_eq!(p.normal.as_ref().map(|m| m.invert), Some(false), "{gl} is an OpenGL normal map");
+    }
     assert_eq!(p.metallic.as_ref().map(|m| m.channel), Some(3), "metallic still from the packed map");
 }
 
