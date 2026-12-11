@@ -16,6 +16,10 @@ use std::path::Path;
 
 const FMT_ENV: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const FMT_AO: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+/// Linear HDR format of the emissive (glow) target and the bloom pyramid.
+pub(super) const FMT_HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Halvings in the bloom pyramid (level 0 is half the viewport size).
+const BLOOM_LEVELS: u32 = 5;
 const SHADOW_SIZE: u32 = 2048;
 /// Roughness levels in the prefiltered specular image (fewer for tiny environments).
 const SPEC_LEVELS: u32 = 7;
@@ -144,6 +148,40 @@ struct SsaoUniform {
     flags: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PostUniform {
+    /// threshold, intensity, radius, bloom on.
+    bloom: [f32; 4],
+    /// contrast, saturation, temperature, tint.
+    grade: [f32; 4],
+    /// vignette amount, softness.
+    vig: [f32; 4],
+}
+
+/// Color target of the second (glow) output of the scene pass. Pipelines that don't write
+/// glow (background, ground, wireframe) pass `write: false`.
+pub(super) fn glow_target(write: bool) -> Option<wgpu::ColorTargetState> {
+    Some(wgpu::ColorTargetState {
+        format: FMT_HDR,
+        blend: None,
+        write_mask: if write { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() },
+    })
+}
+
+impl ViewSettings {
+    /// True when any post effect changes the image: bloom, vignette or non-neutral grading.
+    /// When false the scene is drawn straight into the viewport target.
+    pub fn post_effects_active(&self) -> bool {
+        self.bloom
+            || self.vignette > 0.0
+            || self.grade_contrast != 1.0
+            || self.grade_saturation != 1.0
+            || self.grade_temperature != 0.0
+            || self.grade_tint != 0.0
+    }
+}
+
 // --------------------------------------------------------------------------------------------
 // GPU state
 
@@ -197,6 +235,20 @@ pub struct ViewportFx {
     /// Set while `render_viewport_image_with(.., transparent: true)` runs: the background
     /// pass writes alpha 0 (see `fs_background`).
     transparent_bg: bool,
+
+    /// Post chain (`shaders/post.wgsl`): the scene is drawn here when post effects are on.
+    post_layout: wgpu::BindGroupLayout,
+    post_samp: wgpu::Sampler,
+    post_buf: wgpu::Buffer,
+    p_bloom_pre: wgpu::RenderPipeline,
+    p_bloom_down: wgpu::RenderPipeline,
+    p_bloom_up: wgpu::RenderPipeline,
+    p_post: wgpu::RenderPipeline,
+    post_scene: Option<Tex>,
+    /// Emissive light of the scene (second output of the scene pass).
+    emis: Option<Tex>,
+    /// Bloom pyramid, level 0 at half size.
+    bloom: Vec<Tex>,
 }
 
 fn depth_only_pipeline(
@@ -386,7 +438,7 @@ impl ViewportFx {
                 format: FMT_VIEWPORT,
                 blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
-            })],
+            }), glow_target(false)],
             depth: Some(wgpu::DepthStencilState {
                 format: FMT_DEPTH,
                 depth_write_enabled: Some(false),
@@ -396,6 +448,47 @@ impl ViewportFx {
             }),
         });
         let p_shadow = depth_only_pipeline(device, "shadow", &l_shadow, &m_shadow, "vs_shadow");
+        let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viewport_post"),
+            entries: &[
+                layout_entry(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
+                layout_entry(1, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                tex_entry(2, T::Float { filterable: true }),
+                tex_entry(3, T::Float { filterable: true }),
+            ],
+        });
+        let m_post = shader(device, "post", include_str!("../shaders/post.wgsl"));
+        let l_post = layout(device, &post_layout);
+        let post_pipe = |fs: &str, label: &str, targets: &[Option<wgpu::ColorTargetState>]| {
+            make_pipeline(device, PipeDesc {
+                label,
+                layout: &l_post,
+                module: &m_post,
+                vs: "vs_post",
+                fs,
+                mesh: false,
+                targets,
+                depth: None,
+            })
+        };
+        let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+        let additive = [Some(wgpu::ColorTargetState {
+            format: FMT_HDR,
+            blend: Some(wgpu::BlendState { color: add, alpha: add }),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let p_bloom_pre = post_pipe("fs_prefilter", "bloom_prefilter", &[target(FMT_HDR)]);
+        let p_bloom_down = post_pipe("fs_down", "bloom_down", &[target(FMT_HDR)]);
+        let p_bloom_up = post_pipe("fs_up", "bloom_up", &additive);
+        let p_post = post_pipe("fs_final", "viewport_post", &[target(FMT_VIEWPORT)]);
+        let post_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("viewport_post"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let p_prepass = depth_only_pipeline(device, "ao_prepass", &l_cam, m_vp, "vs_mesh");
 
         let env_samp = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -457,6 +550,16 @@ impl ViewportFx {
             bounds: None,
             ground_y: None,
             transparent_bg: false,
+            post_layout,
+            post_samp,
+            post_buf: ubuf("post", std::mem::size_of::<PostUniform>()),
+            p_bloom_pre,
+            p_bloom_down,
+            p_bloom_up,
+            p_post,
+            post_scene: None,
+            emis: None,
+            bloom: Vec::new(),
         };
 
         // The BRDF table doesn't depend on anything: render it once.
@@ -481,6 +584,11 @@ impl ViewportFx {
         self.ao_depth = Some(create_tex(device, "ao_depth", w, h, FMT_DEPTH, rt));
         self.ssao_raw = Some(create_tex(device, "ssao_raw", w, h, FMT_AO, rt));
         self.ssao_blur = Some(create_tex(device, "ssao_blur", w, h, FMT_AO, rt));
+        self.post_scene = Some(create_tex(device, "post_scene", w, h, FMT_VIEWPORT, rt));
+        self.emis = Some(create_tex(device, "viewport_glow", w, h, FMT_HDR, rt));
+        self.bloom = (0..BLOOM_LEVELS)
+            .map(|k| create_tex(device, "bloom", (w >> (k + 1)).max(1), (h >> (k + 1)).max(1), FMT_HDR, rt))
+            .collect();
     }
 
     pub(super) fn layout(&self) -> &wgpu::BindGroupLayout {
@@ -613,6 +721,7 @@ impl Engine {
     pub fn render_viewport_image_with(&mut self, cam: &OrbitCamera, width: u32, height: u32, settings: &ViewSettings, transparent: bool) -> image::RgbaImage {
         let saved = (self.vp_color.take(), self.vp_depth.take(), self.vp_ui_view.take());
         let saved_fx = (self.fx.ao_depth.take(), self.fx.ssao_raw.take(), self.fx.ssao_blur.take());
+        let saved_post = (self.fx.post_scene.take(), self.fx.emis.take(), std::mem::take(&mut self.fx.bloom));
         let saved_paint = self.paint_view;
         let saved_generation = self.viewport_generation;
 
@@ -627,6 +736,9 @@ impl Engine {
         self.fx.ao_depth = saved_fx.0;
         self.fx.ssao_raw = saved_fx.1;
         self.fx.ssao_blur = saved_fx.2;
+        self.fx.post_scene = saved_post.0;
+        self.fx.emis = saved_post.1;
+        self.fx.bloom = saved_post.2;
         self.paint_view = saved_paint;
         self.viewport_generation = saved_generation;
         image::RgbaImage::from_raw(w, h, px).expect("viewport pixels match the texture size")
@@ -758,6 +870,9 @@ impl Engine {
 
         let color = self.vp_color.as_ref().unwrap();
         let depth = self.vp_depth.as_ref().unwrap();
+        let post_on = settings.post_effects_active();
+        let post_scene = fx.post_scene.as_ref().unwrap();
+        let glow = fx.emis.as_ref().unwrap();
         let mesh = &self.mesh_gpu;
         let mut enc = self.device.create_command_encoder(&Default::default());
 
@@ -787,10 +902,12 @@ impl Engine {
         }
         let vp_bg = self.bakes.viewport_group(&self.device, &self.ids.tex.view, self.hp.view(), &self.uvt.density.view);
         {
+            // With post effects the scene goes to its own target and the post pass writes the viewport.
+            let scene_view = if post_on { &post_scene.view } else { &color.view };
             let mut pass = begin_pass(
                 &mut enc,
                 "viewport",
-                &[color_attachment(&color.view, Some([0.0, 0.0, 0.0, 1.0]))],
+                &[color_attachment(scene_view, Some([0.0, 0.0, 0.0, 1.0])), color_attachment(&glow.view, Some([0.0; 4]))],
                 Some(depth_att(&depth.view)),
             );
             pass.set_bind_group(0, cam_bg, &[]);
@@ -809,6 +926,34 @@ impl Engine {
                 pass.set_index_buffer(mesh.edge_buf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.edge_count, 0, 0..1);
             }
+        }
+        if post_on {
+            let u = PostUniform {
+                bloom: [settings.bloom_threshold.max(0.0), settings.bloom_intensity.max(0.0), settings.bloom_radius.max(0.0), settings.bloom as u32 as f32],
+                grade: [settings.grade_contrast, settings.grade_saturation, settings.grade_temperature, settings.grade_tint],
+                vig: [settings.vignette.clamp(0.0, 1.0), settings.vignette_softness.clamp(0.0, 1.0), 0.0, 0.0],
+            };
+            self.queue.write_buffer(&fx.post_buf, 0, bytemuck::bytes_of(&u));
+            let post_pass = |enc: &mut wgpu::CommandEncoder, label: &str, pipe: &wgpu::RenderPipeline, a: &wgpu::TextureView, b: &wgpu::TextureView, dst: &wgpu::TextureView, clear: Option<[f64; 4]>| {
+                let g = bind_group(&self.device, &fx.post_layout, &[Res::Buf(&fx.post_buf), Res::Samp(&fx.post_samp), Res::View(a), Res::View(b)]);
+                let mut pass = begin_pass(enc, label, &[color_attachment(dst, clear)], None);
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, &g, &[]);
+                pass.draw(0..3, 0..1);
+            };
+            if settings.bloom && fx.bloom.len() > 1 {
+                let levels = &fx.bloom;
+                post_pass(&mut enc, "bloom_prefilter", &fx.p_bloom_pre, &post_scene.view, &glow.view, &levels[0].view, Some([0.0; 4]));
+                for k in 1..levels.len() {
+                    post_pass(&mut enc, "bloom_down", &fx.p_bloom_down, &levels[k - 1].view, &levels[k - 1].view, &levels[k].view, Some([0.0; 4]));
+                }
+                for k in (1..levels.len()).rev() {
+                    post_pass(&mut enc, "bloom_up", &fx.p_bloom_up, &levels[k].view, &levels[k].view, &levels[k - 1].view, None);
+                }
+            }
+            // Without bloom the level-0 texture is still bound, multiplied by zero in the shader.
+            let bloom0 = &fx.bloom[0].view;
+            post_pass(&mut enc, "viewport_post", &fx.p_post, &post_scene.view, bloom0, &color.view, Some([0.0; 4]));
         }
         self.queue.submit([enc.finish()]);
     }

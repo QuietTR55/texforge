@@ -367,6 +367,20 @@ pub struct ViewSettings {
     pub ground_grid: bool,
     /// How opacity (the O channel) is shown on the mesh.
     pub opacity_mode: OpacityMode,
+    /// Bloom: light above `bloom_threshold` and all emissive light glows (`bloom_intensity`),
+    /// spread over `bloom_radius`.
+    pub bloom: bool,
+    pub bloom_threshold: f32,
+    pub bloom_intensity: f32,
+    pub bloom_radius: f32,
+    /// Vignette: darkening towards the corners (amount) over `vignette_softness`.
+    pub vignette: f32,
+    pub vignette_softness: f32,
+    /// Color grading: contrast and saturation (1 = neutral), temperature and tint (0 = neutral).
+    pub grade_contrast: f32,
+    pub grade_saturation: f32,
+    pub grade_temperature: f32,
+    pub grade_tint: f32,
 }
 
 impl Default for ViewSettings {
@@ -397,6 +411,16 @@ impl Default for ViewSettings {
             ground_shadow_opacity: 0.6,
             ground_grid: false,
             opacity_mode: OpacityMode::Cutout,
+            bloom: false,
+            bloom_threshold: 0.9,
+            bloom_intensity: 0.6,
+            bloom_radius: 1.0,
+            vignette: 0.0,
+            vignette_softness: 0.5,
+            grade_contrast: 1.0,
+            grade_saturation: 1.0,
+            grade_temperature: 0.0,
+            grade_tint: 0.0,
         }
     }
 }
@@ -890,7 +914,7 @@ impl Engine {
                     format: FMT_VIEWPORT,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
-                })],
+                }), viewport::glow_target(true)],
                 depth: Some(depth_test(true, wgpu::CompareFunction::Less)),
             }),
             vp_wire: make_pipeline_with(
@@ -906,7 +930,7 @@ impl Engine {
                         format: FMT_VIEWPORT,
                         blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    }), viewport::glow_target(false)],
                     depth: Some(depth_test(false, wgpu::CompareFunction::LessEqual)),
                 },
                 wgpu::PrimitiveTopology::LineList,
@@ -918,7 +942,7 @@ impl Engine {
                 vs: "vs_fullscreen",
                 fs: "fs_background",
                 mesh: false,
-                targets: &[target(FMT_VIEWPORT)],
+                targets: &[target(FMT_VIEWPORT), viewport::glow_target(false)],
                 depth: Some(depth_test(false, wgpu::CompareFunction::Always)),
             }),
             blit_module: m_blit,

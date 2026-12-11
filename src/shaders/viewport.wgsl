@@ -235,8 +235,22 @@ fn clamp_len(v: vec2<f32>, m: f32) -> vec2<f32> {
     return select(v, v * (m / l), l > m);
 }
 
+// Color out, and the emissive light (exposure applied) out to the bloom target.
+struct MeshOut {
+    @location(0) color: vec4<f32>,
+    @location(1) glow: vec4<f32>,
+};
+
 @fragment
-fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
+fn fs_mesh(i: VOut) -> MeshOut {
+    var glow = vec3<f32>(0.0);
+    var o: MeshOut;
+    o.color = mesh_color(i, &glow);
+    o.glow = vec4<f32>(glow * cam.params.w, 0.0);
+    return o;
+}
+
+fn mesh_color(i: VOut, glow: ptr<function, vec3<f32>>) -> vec4<f32> {
     let res = cam.params.z;
     // Height differences are taken one *sampled* texel apart: when the material is seen
     // from far away (a coarser mip), the step widens and the slope is scaled back to
@@ -338,6 +352,7 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
     let specular = env_specular(r, rough) * env_brdf(f0, rough, nv) * spec_occlusion(nv, ao, rough) * spec_vis;
     // Emissive is light the surface gives off: added to the lit color, before tone mapping.
     let emissive = srgb_to_linear(s2.rgb);
+    *glow = emissive;
     let color = (diffuse + specular + emissive) * cam.params.w;
     return vec4<f32>(tonemap(color), select(1.0, opacity, omode == 1u));
 }
