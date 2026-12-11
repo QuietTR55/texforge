@@ -118,7 +118,7 @@ struct DirUniform {
 /// Generator parameters for `composite.wgsl` (`GenUniform` there): `group(1) binding(1)`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GenUniform {
+pub(super) struct GenUniform {
     /// xyz: world gradient axis, w: range
     axis: [f32; 4],
     /// xyz: direction towards the light, w: wrap
@@ -189,7 +189,7 @@ pub(super) fn anchor_reads_height(layer: &Layer) -> bool {
 
 impl GenUniform {
     /// `anchor_ok`: the layer's anchor layer exists and has textures to read.
-    fn new(layer: &Layer, anchor_ok: bool) -> Self {
+    pub(super) fn new(layer: &Layer, anchor_ok: bool) -> Self {
         let cs = &layer.color_select;
         let (axis, light, params) = world_rows(&layer.world);
         let mut colors = [[0.0; 4]; COLOR_SELECT_MAX];
@@ -323,18 +323,12 @@ impl Bakes {
     pub(super) fn composite_group(
         &self,
         device: &wgpu::Device,
-        layer: &Layer,
+        buf: &wgpu::Buffer,
         id_view: &wgpu::TextureView,
         anchor: Option<&wgpu::TextureView>,
         dummy: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        let u = GenUniform::new(layer, anchor.is_some());
-        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bake_gen"),
-            contents: bytemuck::bytes_of(&u),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        bind_group(device, &self.comp_layout, &[Res::View(&self.maps.view), Res::Buf(&buf), Res::View(id_view), Res::View(anchor.unwrap_or(dummy))])
+        bind_group(device, &self.comp_layout, &[Res::View(&self.maps.view), Res::Buf(buf), Res::View(id_view), Res::View(anchor.unwrap_or(dummy))])
     }
 
     fn ensure_pipes(&mut self, device: &wgpu::Device) {

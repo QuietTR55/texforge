@@ -234,6 +234,8 @@ pub struct LayerGpu {
     /// Normal (`FMT_N`).
     pub n: Tex,
     uniform: wgpu::Buffer,
+    /// Generator parameters of `gen_group` (`GenUniform`), rewritten on every use.
+    gen_uniform: wgpu::Buffer,
 }
 
 impl Tex {
@@ -1299,7 +1301,13 @@ impl Engine {
             mapped_at_creation: false,
         });
         self.clear_tex(&mask, 1.0);
-        self.layers.insert(layer.id, LayerGpu { a, b, h, e, o, mask, n, uniform });
+        let gen_uniform = d.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("layer_gen_uniform"),
+            size: std::mem::size_of::<bake::GenUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.layers.insert(layer.id, LayerGpu { a, b, h, e, o, mask, n, uniform, gen_uniform });
         self.composite_dirty = true;
     }
 
@@ -1851,7 +1859,24 @@ impl Engine {
             let [a, _, h, _, _, _] = self.content_views(id, gpu);
             Some(if bake::anchor_reads_height(layer) { h } else { a })
         });
-        self.bakes.composite_group(&self.device, layer, &self.ids.tex.view, anchor, &self.dummy[0].view)
+        let u = bake::GenUniform::new(layer, anchor.is_some());
+        // Layers reuse their own generator buffer; a layer without GPU state gets a fresh one.
+        let fresh;
+        let buf = match self.layers.get(&layer.id) {
+            Some(gpu) => {
+                self.queue.write_buffer(&gpu.gen_uniform, 0, bytemuck::bytes_of(&u));
+                &gpu.gen_uniform
+            }
+            None => {
+                fresh = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("bake_gen"),
+                    contents: bytemuck::bytes_of(&u),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                &fresh
+            }
+        };
+        self.bakes.composite_group(&self.device, buf, &self.ids.tex.view, anchor, &self.dummy[0].view)
     }
 
     /// One layer's compositing pass: blends it onto `src` (the material accumulated so far)

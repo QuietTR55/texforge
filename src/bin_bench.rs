@@ -74,6 +74,16 @@
 //! | 4096 | 10 | composite only, CPU submit (no GPU wait) | 1.13 | 0.78 |
 //! | 4096 | 30 | composite only, CPU submit (no GPU wait) | 1.94 | 1.54 |
 //!
+//! Composite CPU profile (`engine.rs` `composite`, 2048x30, in-process timers, ms per call):
+//! before: item loop 3.24 (group-0 bind groups 1.22, generator group 1.00 incl. a fresh
+//! buffer per layer), total 10.9. After reusing each layer's generator buffer (`LayerGpu::
+//! gen_uniform`, written with `write_buffer`): item loop 1.11, generator group 0.64, total 5.6.
+//! The submit (about 4 ms) is wgpu's own work and GPU back-pressure, not encoding. Machine load
+//! from other builds makes these noisy. Composite-only rows, before / after (ms, medians):
+//! 2048x10 wall 7.85 / 8.70, CPU submit 1.21 / 1.18; 2048x30 wall 23.82 / 23.90, CPU submit
+//! 6.27 / 4.48. The `texforge-bench` run after this change skips 2048x30's set_resolution
+//! to 4096 when GPU memory runs out (out of memory is reported as a skipped row, not a panic).
+//!
 //! GPU memory per layer (textures): paint 52 MiB at 2048, 208 MiB at 4096; mask-only
 //! layers (fill, adjustment, filter, folder) 4 MiB / 16 MiB.
 
@@ -203,6 +213,11 @@ fn main() -> anyhow::Result<()> {
 
     for &res in &[2048u32, 4096] {
         for &n in &[1usize, 10, 30] {
+            // Errors (out of GPU memory, shared with other processes) are captured by an error
+            // scope instead of panicking; a size that hits one is reported as skipped.
+            // Validation errors follow an allocation that failed, so both are captured.
+            let scope_val = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let mut engine = Engine::new(device.clone(), queue.clone(), mesh(), res);
             let mut doc = build_doc(&mut engine, n);
             let paint = doc.layers[0].id;
@@ -348,6 +363,12 @@ fn main() -> anyhow::Result<()> {
                 }));
             }
             drop(engine);
+            sync(&device);
+            let oom = pollster::block_on(scope.pop());
+            let val = pollster::block_on(scope_val.pop());
+            if let Some(err) = oom.or(val) {
+                println!("| {res} | {n} | skipped: out of GPU memory ({err}) | - | 0 |");
+            }
         }
     }
 
