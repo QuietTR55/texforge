@@ -173,6 +173,7 @@ impl TexForgeApp {
         let erase = self.tool == Tool::Erase;
         if self.engine.fill_faces(id, target, faces, &self.brush, erase) {
             self.status = format!("{} {} faces", if erase { "Cleared" } else { "Filled" }, faces.len());
+            self.note_painted_color();
         }
     }
 

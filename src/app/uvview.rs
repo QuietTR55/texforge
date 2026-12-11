@@ -280,6 +280,7 @@ impl TexForgeApp {
         }
         if !self.uv.stroking && self.engine.is_uv_stroke() {
             self.engine.end_stroke();
+            self.note_painted_color();
         }
 
         // Render

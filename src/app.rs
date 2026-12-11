@@ -33,6 +33,7 @@ mod new_project;
 mod cams;
 mod references;
 mod robust;
+mod colors;
 use robust::RobustState;
 
 /// An action that throws away the current project, held back while the user decides what
@@ -83,6 +84,7 @@ pub struct TexForgeApp {
     brush_alpha: Option<BrushAlpha>,
     /// Presets, pen pressure, stencil and clone state (`app/brush.rs`).
     bx: BrushUi,
+    cu: colors::ColorUi,
     rng: Rng,
     tool: Tool,
     target: PaintTarget,
@@ -199,6 +201,7 @@ impl TexForgeApp {
             brush: Brush::default(),
             brush_alpha: None,
             bx: BrushUi::new(),
+            cu: Default::default(),
             rng: Rng(0x2545_F491_4F6C_DD1D),
             tool: Tool::Paint,
             target: PaintTarget::Content,
@@ -1206,6 +1209,7 @@ impl TexForgeApp {
         } else {
             ui.label("Channels");
             Self::material_editor(ui, &mut self.brush.material, "brush_mat");
+            self.color_ui(ui);
         }
     }
 
@@ -1655,6 +1659,7 @@ impl TexForgeApp {
         }
         if !self.painting && self.engine.is_stroking() && !self.engine.is_uv_stroke() {
             self.engine.end_stroke();
+            self.note_painted_color();
         }
 
         // Render
@@ -1881,6 +1886,7 @@ impl eframe::App for TexForgeApp {
         self.view_panels(ui);
         self.help_window(&ctx);
         self.prefs_window(&ctx);
+        self.palettes_window(&ctx);
         self.new_project_window(&ctx);
         self.cams_windows(&ctx);
         self.reference_window(&ctx);

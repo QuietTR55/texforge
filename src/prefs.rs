@@ -3,6 +3,7 @@
 
 use crate::document::Brush;
 use crate::export::Preset;
+use crate::palette::{Palette, Rgb8, RECENT_CAP};
 use serde::{Deserialize, Serialize};
 
 /// Texture sizes offered for new projects.
@@ -61,6 +62,10 @@ pub struct AppPrefs {
     pub pen_flow: bool,
     pub pen_min: f32,
     pub pen_curve: f32,
+    /// Base colors painted with lately, most recent first (see `palette::push_recent`).
+    pub recent_colors: Vec<Rgb8>,
+    /// User palettes. The built-in PBR reference palette is not stored here.
+    pub palettes: Vec<Palette>,
 }
 
 impl Default for AppPrefs {
@@ -77,6 +82,8 @@ impl Default for AppPrefs {
             pen_flow: b.pressure_flow,
             pen_min: b.pressure_min,
             pen_curve: b.pressure_curve,
+            recent_colors: Vec::new(),
+            palettes: Vec::new(),
         }
     }
 }
@@ -90,6 +97,7 @@ impl AppPrefs {
         self.default_resolution = *RESOLUTIONS.iter().min_by_key(|r| r.abs_diff(self.default_resolution)).unwrap_or(&2048);
         self.pen_min = if self.pen_min.is_finite() { self.pen_min.clamp(0.0, 1.0) } else { 0.1 };
         self.pen_curve = if self.pen_curve.is_finite() { self.pen_curve.clamp(0.3, 3.0) } else { 1.0 };
+        self.recent_colors.truncate(RECENT_CAP);
         self
     }
 
