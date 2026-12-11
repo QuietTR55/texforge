@@ -1,0 +1,223 @@
+//! Automatic UV unwrapping (`texforge::autouv`) and the loaders that call it.
+
+use std::path::Path;
+use texforge::autouv::{unwrap, UnwrapOptions};
+use texforge::camera::OrbitCamera;
+use texforge::document::*;
+use texforge::engine::{Dab, Engine, ViewSettings};
+use texforge::mesh::{Mesh, Vertex};
+
+const RES: usize = 1024;
+
+/// Unit-ish cube (side 2) with one normal per face and no UVs (all zero).
+fn cube_no_uv() -> Mesh {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        ([1.0, 0.0, 0.0], [[1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [1.0, -1.0, 1.0]]),
+        ([-1.0, 0.0, 0.0], [[-1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, -1.0]]),
+        ([0.0, 1.0, 0.0], [[-1.0, 1.0, -1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, -1.0]]),
+        ([0.0, -1.0, 0.0], [[-1.0, -1.0, 1.0], [-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, -1.0, 1.0]]),
+        ([0.0, 0.0, 1.0], [[1.0, -1.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [-1.0, -1.0, 1.0]]),
+        ([0.0, 0.0, -1.0], [[-1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, -1.0], [1.0, -1.0, -1.0]]),
+    ];
+    for (n, quad) in faces {
+        let base = vertices.len() as u32;
+        for p in quad {
+            vertices.push(Vertex { pos: p, normal: n, uv: [0.0, 0.0], ..Default::default() });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    Mesh::new("cube", vertices, indices)
+}
+
+/// The torus fixture with its UVs thrown away.
+fn torus_no_uv() -> Mesh {
+    let mut m = Mesh::load(Path::new("tests/fixtures/torus.obj")).unwrap();
+    for v in &mut m.vertices {
+        v.uv = [0.0, 0.0];
+    }
+    m
+}
+
+/// A UV sphere with its UVs thrown away.
+fn sphere_no_uv() -> Mesh {
+    let mut m = Mesh::sphere(48, 24);
+    for v in &mut m.vertices {
+        v.uv = [0.0, 0.0];
+    }
+    m
+}
+
+/// Counts, per texel of a `RES`² grid, how many triangles cover its center (strictly inside).
+fn coverage_counts(m: &Mesh) -> Vec<u8> {
+    let mut count = vec![0u8; RES * RES];
+    let n = RES as f32;
+    for t in m.indices.as_chunks::<3>().0 {
+        let [a, b, c] = t.map(|k| m.vertices[k as usize].uv);
+        let (a, b, c) = ([a[0] * n, a[1] * n], [b[0] * n, b[1] * n], [c[0] * n, c[1] * n]);
+        let det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+        if det.abs() < 1e-12 {
+            continue;
+        }
+        let x0 = a[0].min(b[0]).min(c[0]).floor().max(0.0) as usize;
+        let x1 = (a[0].max(b[0]).max(c[0]).ceil() as usize).min(RES - 1);
+        let y0 = a[1].min(b[1]).min(c[1]).floor().max(0.0) as usize;
+        let y1 = (a[1].max(b[1]).max(c[1]).ceil() as usize).min(RES - 1);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let p = [x as f32 + 0.5, y as f32 + 0.5];
+                let w0 = ((b[0] - p[0]) * (c[1] - p[1]) - (c[0] - p[0]) * (b[1] - p[1])) / det;
+                let w1 = ((c[0] - p[0]) * (a[1] - p[1]) - (a[0] - p[0]) * (c[1] - p[1])) / det;
+                let w2 = 1.0 - w0 - w1;
+                if w0 > 0.0 && w1 > 0.0 && w2 > 0.0 {
+                    let c = &mut count[y * RES + x];
+                    *c = c.saturating_add(1);
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Checks every property the brief asks for. Returns the stretch factor (max/min of
+/// UV area / world area over non-degenerate triangles).
+fn check_unwrap(name: &str, src: &Mesh, max_overlap: f32, min_coverage: f32, max_stretch: f32) -> f32 {
+    let out = unwrap(src, &UnwrapOptions::default());
+    assert_eq!(out.indices.len(), src.indices.len(), "{name}: triangle count changed");
+    assert_eq!(out.triangle_count(), src.triangle_count());
+    for v in &out.vertices {
+        assert!(v.uv[0] >= -1e-5 && v.uv[0] <= 1.0 + 1e-5 && v.uv[1] >= -1e-5 && v.uv[1] <= 1.0 + 1e-5, "{name}: uv {:?} outside [0,1]", v.uv);
+    }
+    // Every triangle has a positive UV area, and all share one winding.
+    let mut signs = (0usize, 0usize);
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for (t, src_t) in out.indices.as_chunks::<3>().0.iter().zip(src.indices.as_chunks::<3>().0) {
+        let [a, b, c] = t.map(|k| out.vertices[k as usize].uv);
+        let uv_area2 = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+        let [pa, pb, pc] = src_t.map(|k| glam::Vec3::from(src.vertices[k as usize].pos));
+        let world = 0.5 * (pb - pa).cross(pc - pa).length();
+        // Triangles that are (nearly) degenerate in 3D, like the UV sphere's poles, can't keep
+        // a measurable UV area: 1e-6 is far below the smallest real triangle in these meshes.
+        if world <= 1e-6 {
+            continue;
+        }
+        assert!(uv_area2.abs() > 1e-10, "{name}: degenerate UV triangle");
+        if uv_area2 > 0.0 { signs.0 += 1 } else { signs.1 += 1 }
+        {
+            let ratio = uv_area2.abs() * 0.5 / world;
+            lo = lo.min(ratio);
+            hi = hi.max(ratio);
+        }
+    }
+    assert!(signs.0 == 0 || signs.1 == 0, "{name}: mixed UV winding {signs:?}");
+    let stretch = hi / lo;
+    let counts = coverage_counts(&out);
+    let covered = counts.iter().filter(|&&c| c > 0).count();
+    let overlapped = counts.iter().filter(|&&c| c > 1).count();
+    let coverage = covered as f32 / (RES * RES) as f32;
+    let overlap = overlapped as f32 / covered.max(1) as f32;
+    println!("{name}: coverage {coverage:.3}, overlap {overlap:.5}, stretch {stretch:.2}, faces {}", out.triangle_count());
+    assert!(overlap <= max_overlap, "{name}: {:.4}% of covered texels overlap", overlap * 100.0);
+    assert!(coverage > min_coverage, "{name}: coverage {coverage:.3}");
+    assert!(stretch <= max_stretch, "{name}: stretch {stretch:.2}");
+    stretch
+}
+
+#[test]
+fn cube_unwraps_with_no_overlap_and_uniform_density() {
+    // Every face of a cube is its own chart, so every face has the same scale.
+    let stretch = check_unwrap("cube", &cube_no_uv(), 0.001, 0.45, 1.01);
+    assert!(stretch < 1.01);
+}
+
+#[test]
+fn torus_unwraps_with_no_overlap() {
+    // Projection shrinks a face by cos(angle to the chart normal) and the angle limit is 66°,
+    // so UV area / world area can vary by up to 1 / cos(66°)² ≈ 6 in theory. Charts here stay
+    // near-planar, so 2.6 (about 1 / cos(66°)) is a generous bound in practice.
+    // Coverage is lower than for the sphere: the torus charts are curved bands, and a band's
+    // minimum bounding rectangle is roughly half empty. The packer is already at the largest
+    // fitting scale, so 0.35 is the honest bound here (measured 0.38).
+    check_unwrap("torus", &torus_no_uv(), 0.001, 0.35, 2.6);
+}
+
+#[test]
+fn sphere_unwraps_with_no_overlap() {
+    check_unwrap("sphere", &sphere_no_uv(), 0.001, 0.4, 2.6);
+}
+
+#[test]
+fn unwrap_is_deterministic_and_keeps_face_order() {
+    let src = sphere_no_uv();
+    let a = unwrap(&src, &UnwrapOptions::default());
+    let b = unwrap(&src, &UnwrapOptions::default());
+    assert_eq!(bytemuck_bytes(&a.vertices), bytemuck_bytes(&b.vertices));
+    assert_eq!(a.indices, b.indices);
+    for (t_out, t_src) in a.indices.as_chunks::<3>().0.iter().zip(src.indices.as_chunks::<3>().0) {
+        for j in 0..3 {
+            assert_eq!(a.vertices[t_out[j] as usize].pos, src.vertices[t_src[j] as usize].pos);
+        }
+    }
+}
+
+fn bytemuck_bytes(v: &[Vertex]) -> Vec<u8> {
+    v.iter().flat_map(|v| v.pos.iter().chain(v.normal.iter()).flat_map(|f| f.to_le_bytes())).collect()
+}
+
+/// A UV-less OBJ with the sphere's positions and triangles, written to a scratch file.
+fn write_obj_without_uvs(name: &str) -> std::path::PathBuf {
+    let src = Mesh::sphere(24, 12);
+    let mut text = String::new();
+    for v in &src.vertices {
+        text += &format!("v {} {} {}\n", v.pos[0], v.pos[1], v.pos[2]);
+    }
+    for t in src.indices.as_chunks::<3>().0 {
+        text += &format!("f {} {} {}\n", t[0] + 1, t[1] + 1, t[2] + 1);
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("autouv");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn obj_without_uvs_loads_with_generated_uvs() {
+    let path = write_obj_without_uvs("sphere_no_vt.obj");
+    let m = Mesh::load(&path).expect("OBJ without vt should load");
+    assert!(m.uvs_generated, "the loader should report generated UVs");
+    assert!(m.triangle_count() > 0);
+    assert!(m.vertices.iter().all(|v| v.uv[0].is_finite() && v.uv[1].is_finite()));
+    assert!(m.vertices.iter().any(|v| v.uv != [0.0, 0.0]), "UVs should not all be zero");
+    check_unwrap("obj_no_vt", &m, 0.001, 0.4, 2.6);
+    let torus = Mesh::load(Path::new("tests/fixtures/torus.obj")).unwrap();
+    assert!(!torus.uvs_generated, "a mesh with UVs keeps them");
+}
+
+#[test]
+fn generated_uvs_are_paintable() {
+    let Ok((device, queue, _)) = texforge::headless_device() else {
+        eprintln!("no GPU adapter, skipping");
+        return;
+    };
+    let mesh = Mesh::load(&write_obj_without_uvs("sphere_paint.obj")).unwrap();
+    assert!(mesh.uvs_generated);
+    let mut engine = Engine::new(device, queue, mesh, 256);
+    assert!(engine.uv_coverage() > 0.3, "coverage {}", engine.uv_coverage());
+    let mut doc = Document::default();
+    let layer = doc.new_layer(LayerKind::Paint);
+    engine.add_layer(&layer);
+    let id = layer.id;
+    doc.layers.push(layer);
+    engine.composite(&doc);
+    engine.render_viewport(&OrbitCamera::default(), 256, 256, &ViewSettings::default());
+    let brush = texforge::document::Brush { radius: 60.0, hardness: 1.0, flow: 1.0, ..Default::default() };
+    assert!(engine.begin_stroke(id, PaintTarget::Content));
+    engine.stroke_dabs(&[Dab { x: 128.0, y: 128.0, radius: 60.0, strength: 1.0, angle: 0.0 }], &brush, Tool::Paint);
+    engine.end_stroke();
+    let px = engine.read_layer(id).unwrap();
+    let painted = px.a.chunks(4).filter(|c| c[3] > 250).count();
+    println!("painted texels on the generated UVs: {painted}");
+    assert!(painted > 100, "painted texels: {painted}");
+}

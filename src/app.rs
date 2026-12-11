@@ -21,6 +21,7 @@ mod history;
 mod matimport;
 mod thumbs;
 mod export;
+mod autouv;
 mod layers;
 mod layerops;
 mod adjust2;
@@ -93,6 +94,9 @@ pub struct TexForgeApp {
     /// State of the export window (template editor, saved templates).
     export_ui: export::ExportUi,
     show_export: bool,
+    /// Auto unwrap window and its options.
+    show_unwrap: bool,
+    unwrap_opts: texforge::autouv::UnwrapOptions,
     /// Last folder exported to; the export window offers it again.
     export_dir: Option<PathBuf>,
     mesh_source: MeshSource,
@@ -208,6 +212,8 @@ impl TexForgeApp {
             export_preset: Preset::AllMaps,
             export_ui: Default::default(),
             show_export: false,
+            show_unwrap: false,
+            unwrap_opts: Default::default(),
             export_dir: None,
             mesh_source,
             project_path: None,
@@ -929,6 +935,10 @@ impl TexForgeApp {
                     if let Some(p) = Self::pick_mesh() {
                         self.replace_mesh(p);
                     }
+                    ui.close();
+                }
+                if ui.button("Auto unwrap UVs…").on_hover_text("Generate new UVs for the current mesh").clicked() {
+                    self.show_unwrap = true;
                     ui.close();
                 }
                 if ui.add_enabled(matches!(self.mesh_source, MeshSource::File(_)), egui::Button::new("Reload mesh from disk")).clicked() {
@@ -1885,6 +1895,7 @@ impl eframe::App for TexForgeApp {
         self.cams_windows(&ctx);
         self.reference_window(&ctx);
         self.export_window(&ctx);
+        self.unwrap_window(&ctx);
         self.materials_window(&ctx);
         self.history_window(&ctx);
         self.texset_window(&ctx);

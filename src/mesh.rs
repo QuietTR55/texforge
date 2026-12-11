@@ -35,6 +35,8 @@ pub struct Mesh {
     /// (center, scale) applied to the positions at normalization: original = stored * scale
     /// + center. Identity for meshes that were never normalized.
     pub normalization: (Vec3, f32),
+    /// True when the loader had no UVs and `autouv::unwrap` generated them.
+    pub uvs_generated: bool,
 }
 
 /// Data derived from the geometry once per mesh.
@@ -60,7 +62,7 @@ impl Mesh {
     /// Builds a mesh from raw geometry and its ray-cast hierarchy and face ids. Doesn't
     /// normalize the mesh or compute tangents and curvature (see `finalize`).
     pub fn new(name: impl Into<String>, vertices: Vec<Vertex>, indices: Vec<u32>) -> Mesh {
-        let mut m = Mesh { name: name.into(), vertices, indices, accel: None, face_material: Vec::new(), normalization: (Vec3::ZERO, 1.0) };
+        let mut m = Mesh { name: name.into(), vertices, indices, accel: None, face_material: Vec::new(), normalization: (Vec3::ZERO, 1.0), uvs_generated: false };
         m.build_accel();
         m
     }
@@ -261,7 +263,7 @@ impl Mesh {
         }
     }
 
-    fn compute_tangents(&mut self) {
+    pub(crate) fn compute_tangents(&mut self) {
         let n = self.vertices.len();
         let mut tan = vec![Vec3::ZERO; n];
         let mut bit = vec![Vec3::ZERO; n];
@@ -299,7 +301,7 @@ impl Mesh {
 
     /// Per-vertex convexity from welded topology. Vertices split by UV seams or
     /// hard edges are welded by position so hard edges register as sharp.
-    fn compute_curvature(&mut self) {
+    pub(crate) fn compute_curvature(&mut self) {
         let n = self.vertices.len();
         if n == 0 {
             return;
@@ -410,7 +412,7 @@ impl Mesh {
                 }
             }
         }
-        let mut m = Mesh { name: "Rounded Cube".into(), vertices, indices, accel: None, face_material: Vec::new(), normalization: (Vec3::ZERO, 1.0) };
+        let mut m = Mesh { name: "Rounded Cube".into(), vertices, indices, accel: None, face_material: Vec::new(), normalization: (Vec3::ZERO, 1.0), uvs_generated: false };
         m.finalize();
         m
     }
@@ -437,7 +439,7 @@ impl Mesh {
                 indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
             }
         }
-        let mut m = Mesh { name: "Sphere".into(), vertices, indices, accel: None, face_material: Vec::new(), normalization: (Vec3::ZERO, 1.0) };
+        let mut m = Mesh { name: "Sphere".into(), vertices, indices, accel: None, face_material: Vec::new(), normalization: (Vec3::ZERO, 1.0), uvs_generated: false };
         m.finalize();
         m
     }
@@ -453,10 +455,11 @@ fn load_obj(path: &Path) -> Result<Mesh> {
     let mut indices = Vec::new();
     let mut face_material = Vec::new();
     let mut missing_normals = false;
+    let mut missing_uvs = false;
     for m in &models {
         let mesh = &m.mesh;
         if mesh.texcoords.is_empty() {
-            bail!("'{}' has no UVs. Unwrap the mesh before painting.", m.name);
+            missing_uvs = true;
         }
         let base = vertices.len() as u32;
         let count = mesh.positions.len() / 3;
@@ -473,7 +476,10 @@ fn load_obj(path: &Path) -> Result<Mesh> {
                 pos: [mesh.positions[i * 3], mesh.positions[i * 3 + 1], mesh.positions[i * 3 + 2]],
                 normal,
                 // OBJ has V pointing up; textures here are stored top-down.
-                uv: [mesh.texcoords[i * 2], 1.0 - mesh.texcoords[i * 2 + 1]],
+                uv: match mesh.texcoords.get(i * 2 + 1) {
+                    Some(&v) => [mesh.texcoords[i * 2], 1.0 - v],
+                    None => [0.0, 0.0],
+                },
                 ..Default::default()
             });
         }
@@ -484,11 +490,21 @@ fn load_obj(path: &Path) -> Result<Mesh> {
     if vertices.is_empty() {
         bail!("OBJ contains no geometry");
     }
-    let mut m = Mesh { name: String::new(), vertices, indices, accel: None, face_material, normalization: (Vec3::ZERO, 1.0) };
+    let mut m = Mesh { name: String::new(), vertices, indices, accel: None, face_material, normalization: (Vec3::ZERO, 1.0), uvs_generated: false };
     if missing_normals {
         m.compute_smooth_normals();
     }
-    Ok(m)
+    Ok(generate_missing_uvs(m, missing_uvs))
+}
+
+/// Meshes without UVs are unwrapped automatically (see `autouv`); the flag records it.
+fn generate_missing_uvs(mesh: Mesh, missing: bool) -> Mesh {
+    if !missing {
+        return mesh;
+    }
+    let mut m = crate::autouv::unwrap(&mesh, &crate::autouv::UnwrapOptions::default());
+    m.uvs_generated = true;
+    m
 }
 
 fn load_gltf(path: &Path) -> Result<Mesh> {
@@ -498,7 +514,9 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
     let mut indices = Vec::new();
     let mut face_material = Vec::new();
     let mut missing_normals = false;
+    let mut missing_uvs = false;
 
+    #[allow(clippy::too_many_arguments)]
     fn visit(
         node: gltf::Node,
         parent: Mat4,
@@ -507,6 +525,7 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
         indices: &mut Vec<u32>,
         face_material: &mut Vec<u32>,
         missing_normals: &mut bool,
+        missing_uvs: &mut bool,
     ) -> Result<()> {
         let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
         let nmat = world.inverse().transpose();
@@ -518,10 +537,13 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
                 let reader = prim.reader(|b| Some(&buffers[b.index()]));
                 let Some(pos) = reader.read_positions() else { continue };
                 let pos: Vec<[f32; 3]> = pos.collect();
-                let Some(uvs) = reader.read_tex_coords(0) else {
-                    bail!("mesh '{}' has no UVs. Unwrap it before painting.", mesh.name().unwrap_or("?"));
+                let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
+                    Some(uvs) => uvs.into_f32().collect(),
+                    None => {
+                        *missing_uvs = true;
+                        vec![[0.0, 0.0]; pos.len()]
+                    }
                 };
-                let uvs: Vec<[f32; 2]> = uvs.into_f32().collect();
                 let nrm: Option<Vec<[f32; 3]>> = reader.read_normals().map(|n| n.collect());
                 if nrm.is_none() {
                     *missing_normals = true;
@@ -545,21 +567,21 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
             }
         }
         for child in node.children() {
-            visit(child, world, buffers, vertices, indices, face_material, missing_normals)?;
+            visit(child, world, buffers, vertices, indices, face_material, missing_normals, missing_uvs)?;
         }
         Ok(())
     }
 
     let scene = doc.default_scene().or_else(|| doc.scenes().next()).context("glTF has no scene")?;
     for node in scene.nodes() {
-        visit(node, Mat4::IDENTITY, &buffers, &mut vertices, &mut indices, &mut face_material, &mut missing_normals)?;
+        visit(node, Mat4::IDENTITY, &buffers, &mut vertices, &mut indices, &mut face_material, &mut missing_normals, &mut missing_uvs)?;
     }
     if vertices.is_empty() {
         bail!("glTF contains no triangle geometry");
     }
-    let mut m = Mesh { name: String::new(), vertices, indices, accel: None, face_material, normalization: (Vec3::ZERO, 1.0) };
+    let mut m = Mesh { name: String::new(), vertices, indices, accel: None, face_material, normalization: (Vec3::ZERO, 1.0), uvs_generated: false };
     if missing_normals {
         m.compute_smooth_normals();
     }
-    Ok(m)
+    Ok(generate_missing_uvs(m, missing_uvs))
 }

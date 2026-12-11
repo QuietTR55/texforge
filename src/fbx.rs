@@ -256,12 +256,13 @@ pub fn mesh_from_tree(root: &Node) -> Result<Mesh> {
     if vertices.is_empty() {
         bail!("FBX contains no mesh geometry");
     }
-    if missing_uvs {
-        bail!("the FBX mesh has no UVs. Unwrap the mesh before painting.");
-    }
     let mut m = Mesh::new(String::new(), vertices, indices);
     if missing_normals {
         m.compute_smooth_normals();
+    }
+    if missing_uvs {
+        m = crate::autouv::unwrap(&m, &crate::autouv::UnwrapOptions::default());
+        m.uvs_generated = true;
     }
     Ok(m)
 }
