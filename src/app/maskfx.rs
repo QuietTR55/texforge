@@ -1,8 +1,10 @@
 //! The "Mask effects" window (layer panel > Mask > Mask effects…): blur, levels, grow / shrink,
-//! sharpen and a gradient fill on the mask of one layer. There is no live preview: Apply runs
+//! sharpen and a gradient fill on the mask of one layer. With "Live preview" on, the result shows
+//! on the model while the window is open (`Engine::mask_preview`; nothing is stored). Apply runs
 //! the effect on the mask as one undo step (Ctrl+Z reverts it).
 
 use super::*;
+use texforge::engine::maskfx::MaskFx;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MaskOp {
@@ -43,6 +45,9 @@ pub(super) struct MaskFxUi {
     sharpen: f32,
     from: [f32; 2],
     to: [f32; 2],
+    preview: bool,
+    /// The preview currently shown: layer and effect.
+    shown: Option<(LayerId, MaskFx)>,
 }
 
 impl Default for MaskFxUi {
@@ -61,6 +66,8 @@ impl Default for MaskFxUi {
             sharpen: 0.5,
             from: [0.0, 0.0],
             to: [1.0, 0.0],
+            preview: true,
+            shown: None,
         }
     }
 }
@@ -68,20 +75,41 @@ impl Default for MaskFxUi {
 impl TexForgeApp {
     /// Opens the window on layer `id`.
     pub(super) fn open_mask_effects(&mut self, id: LayerId) {
+        self.close_mask_preview();
         self.mask_fx_ui.open = true;
         self.mask_fx_ui.layer = Some(id);
     }
 
+    /// Drops the live preview, if one is shown.
+    fn close_mask_preview(&mut self) {
+        self.engine.mask_preview_clear();
+        self.mask_fx_ui.shown = None;
+    }
+
+    /// The effect the window's controls describe.
+    fn mask_fx_of(s: &MaskFxUi) -> MaskFx {
+        match s.op {
+            MaskOp::Blur => MaskFx::Blur { radius: s.blur },
+            MaskOp::Levels => MaskFx::Levels { input: [s.in_black, s.in_white], gamma: s.gamma, output: [s.out_black, s.out_white] },
+            MaskOp::Grow => MaskFx::Grow { px: s.grow },
+            MaskOp::Sharpen => MaskFx::Sharpen { amount: s.sharpen },
+            MaskOp::Gradient => MaskFx::Gradient { from: s.from, to: s.to },
+        }
+    }
+
     pub(super) fn mask_fx_window(&mut self, ctx: &egui::Context) {
         if !self.mask_fx_ui.open {
+            self.close_mask_preview();
             return;
         }
         let Some(id) = self.mask_fx_ui.layer else {
             self.mask_fx_ui.open = false;
+            self.close_mask_preview();
             return;
         };
         let Some(name) = self.doc.layer(id).map(|l| l.name.clone()) else {
             self.mask_fx_ui.open = false;
+            self.close_mask_preview();
             return;
         };
         let mut st = std::mem::take(&mut self.mask_fx_ui);
@@ -136,8 +164,21 @@ impl TexForgeApp {
                 }
                 ui.weak("Ctrl+Z reverts");
             });
+            ui.checkbox(&mut st.preview, "Live preview");
         });
         st.open = open;
+        // Keep the preview in step with the controls: a new effect or layer replaces it, turning
+        // it off drops it. Apply runs with the preview dropped.
+        let want = (st.preview && !apply && open).then(|| (id, Self::mask_fx_of(&st)));
+        if want != st.shown {
+            match want {
+                Some((lid, fx)) => {
+                    self.engine.mask_preview(&self.doc, lid, fx);
+                }
+                None => self.engine.mask_preview_clear(),
+            }
+            st.shown = want;
+        }
         self.mask_fx_ui = st;
         if apply {
             self.apply_mask_fx(id);
@@ -147,15 +188,10 @@ impl TexForgeApp {
     /// Runs the window's current effect on the mask of layer `id`.
     fn apply_mask_fx(&mut self, id: LayerId) {
         self.commit_layer_edit();
+        self.close_mask_preview();
         self.engine.sync_locks(&self.doc);
         let s = self.mask_fx_ui.clone();
-        let ok = match s.op {
-            MaskOp::Blur => self.engine.mask_blur(&self.doc, id, s.blur),
-            MaskOp::Levels => self.engine.mask_levels(&self.doc, id, [s.in_black, s.in_white], s.gamma, [s.out_black, s.out_white]),
-            MaskOp::Grow => self.engine.mask_grow(&self.doc, id, s.grow),
-            MaskOp::Sharpen => self.engine.mask_sharpen(&self.doc, id, s.sharpen),
-            MaskOp::Gradient => self.engine.mask_gradient(&self.doc, id, s.from, s.to),
-        };
+        let ok = self.engine.mask_fx_apply(&self.doc, id, Self::mask_fx_of(&s));
         self.status = if ok {
             format!("Applied {} to the mask", s.op.label().to_lowercase())
         } else {

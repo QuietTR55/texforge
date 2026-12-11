@@ -65,7 +65,8 @@ impl Engine {
     /// nothing below the item, or a layer below reads a layer that is not below it (an anchor
     /// above the stroke), since that content changes while painting.
     pub(super) fn cc_plan(&self, doc: &Document, items: &[&Layer]) -> Option<(usize, String)> {
-        if self.cc.disabled {
+        // A mask preview changes one layer's composite without changing its signature.
+        if self.cc.disabled || self.maskfx.preview.is_some() {
             return None;
         }
         let stroke = self.stroke.as_ref()?;

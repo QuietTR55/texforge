@@ -66,7 +66,7 @@ use layers::Accum;
 pub use layers::{MAX_FOLDER_DEPTH, THUMB_SIZE};
 pub mod idmask;
 mod uvtools;
-mod maskfx;
+pub mod maskfx;
 mod viewport;
 mod symmetry;
 pub use viewport::{BackgroundMode, EnvPreset, ToneMap, ViewportFx};
@@ -1210,6 +1210,7 @@ impl Engine {
     pub fn set_mesh(&mut self, mesh: Mesh) {
         self.mesh_gpu = Self::upload_mesh(&self.device, &mesh);
         self.mesh = mesh;
+        self.mask_fx_reset();
         self.set_highlight(None);
         self.uvtools_rebuild(true);
         self.fx.mesh_changed();
@@ -1893,7 +1894,7 @@ impl Engine {
             Res::View(view_a),
             Res::View(view_b),
             Res::View(view_h),
-            Res::View(&gpu.mask.view),
+            Res::View(self.mask_view_of(layer.id, gpu)),
             Res::View(&self.bake0.view),
             Res::View(&self.bake1.view),
             Res::View(src[2]),
@@ -2122,6 +2123,7 @@ impl Engine {
         self.bakes_invalidate();
         self.ids_rebuild();
         self.geo_reapply();
+        self.mask_fx_reset();
         self.trim_history();
         // The new targets are empty until the next composite.
         self.composite_dirty = true;
