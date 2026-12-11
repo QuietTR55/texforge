@@ -45,6 +45,8 @@ struct Chart {
     size: Vec2,
     /// Lower-left corner of the chart in the packed layout (unit square coordinates).
     place: Vec2,
+    /// Turned 90° in the layout.
+    rot: bool,
 }
 
 impl Chart {
@@ -232,7 +234,7 @@ fn fit_charts(grown: Vec<(Vec<u32>, Vec3)>, tris: &[[u32; 3]], pos: &[Vec3]) -> 
                 }
             }
             let (cos, sin, min, size) = best;
-            Chart { faces, t, b, cos, sin, min, size, place: Vec2::ZERO }
+            Chart { faces, t, b, cos, sin, min, size, place: Vec2::ZERO, rot: false }
         })
         .collect()
 }
@@ -263,39 +265,122 @@ fn convex_hull(mut pts: Vec<Vec2>) -> Vec<Vec2> {
     hull
 }
 
-/// Scales every chart by one factor, shelf-packs them into the unit square and returns the
-/// mapping from a world position of a chart to its UV. The layout is stored in `place`.
+/// Top edge of the packed charts so far, as a function of x: a list of horizontal segments
+/// covering [0, 1] left to right. Used by the skyline (bottom-left) packer.
+struct Skyline {
+    /// (left x, width, top y) per segment.
+    segs: Vec<(f32, f32, f32)>,
+}
+
+impl Skyline {
+    fn new() -> Self {
+        Skyline { segs: vec![(0.0, 1.0, 0.0)] }
+    }
+
+    /// Lowest position (x, y) where a w×h box fits inside the unit width, or None if it can't
+    /// fit horizontally. Ties go to the leftmost position.
+    fn find(&self, w: f32, h: f32) -> Option<(f32, f32)> {
+        const EPS: f32 = 1e-6;
+        if w > 1.0 + EPS {
+            return None;
+        }
+        let mut best: Option<(f32, f32)> = None;
+        for i in 0..self.segs.len() {
+            let x = self.segs[i].0;
+            if x + w > 1.0 + EPS {
+                break;
+            }
+            let mut y = 0.0f32;
+            let mut j = i;
+            loop {
+                y = y.max(self.segs[j].2);
+                if self.segs[j].0 + self.segs[j].1 >= x + w - EPS || j + 1 == self.segs.len() {
+                    break;
+                }
+                j += 1;
+            }
+            let better = match best {
+                None => true,
+                Some((bx, by)) => y + h < by + h - EPS || (y + h <= by + h + EPS && x < bx),
+            };
+            if better {
+                best = Some((x, y));
+            }
+        }
+        best
+    }
+
+    /// Records a w×h box placed at (x, y).
+    fn place(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let (x1, top) = (x + w, y + h);
+        let mut out: Vec<(f32, f32, f32)> = Vec::with_capacity(self.segs.len() + 2);
+        for &(sx, sw, sy) in &self.segs {
+            let (a, b) = (sx, sx + sw);
+            if a < x {
+                out.push((a, x.min(b) - a, sy));
+            }
+            if b > x1 {
+                let l = a.max(x1);
+                out.push((l, b - l, sy));
+            }
+        }
+        out.push((x, w, top));
+        out.sort_by(|p, q| p.0.total_cmp(&q.0));
+        // Merge neighbours at the same height so the skyline stays short.
+        let mut merged: Vec<(f32, f32, f32)> = Vec::with_capacity(out.len());
+        for s in out {
+            match merged.last_mut() {
+                Some(last) if (last.2 - s.2).abs() < 1e-9 => last.1 += s.1,
+                _ => merged.push(s),
+            }
+        }
+        self.segs = merged;
+    }
+}
+
+/// Scales every chart by one factor, skyline-packs them into the unit square and returns the
+/// mapping from a world position of a chart to its UV. The layout is stored in `place` and
+/// `rot`. Each chart may be rotated by 90°, whichever orientation sits lower on the skyline.
 fn layout(charts: &mut [Chart], opts: &UnwrapOptions) -> impl Fn(&Chart, Vec3) -> Vec2 {
     let pad = (opts.padding_px / opts.resolution.max(1.0)).max(0.0);
     let total: f32 = charts.iter().map(|c| c.size.x * c.size.y).sum();
-    let max_w = charts.iter().map(|c| c.size.x).fold(0.0f32, f32::max);
-    let max_h = charts.iter().map(|c| c.size.y).fold(0.0f32, f32::max);
+    let max_side = charts.iter().map(|c| c.size.max_element()).fold(0.0f32, f32::max);
     let mut scale = if total > 1e-20 { (TARGET_FILL / total).sqrt() } else { 1.0 };
-    let fit_w = if max_w > 0.0 { (1.0 - pad) / max_w } else { f32::MAX };
-    let fit_h = if max_h > 0.0 { (1.0 - pad) / max_h } else { f32::MAX };
-    scale = scale.min(fit_w).min(fit_h);
+    if max_side > 0.0 {
+        scale = scale.min((1.0 - pad) / max_side);
+    }
 
-    // Charts sorted by height (then width, then index) so each shelf is tidy and stable.
+    // Biggest charts first (by longest side, then area, then index), so the tall ones don't
+    // strand gaps under the small ones.
     let mut order: Vec<usize> = (0..charts.len()).collect();
     order.sort_by(|&a, &b| {
         let (ca, cb) = (&charts[a], &charts[b]);
-        cb.size.y.total_cmp(&ca.size.y).then(cb.size.x.total_cmp(&ca.size.x)).then(a.cmp(&b))
+        cb.size.max_element().total_cmp(&ca.size.max_element()).then((cb.size.x * cb.size.y).total_cmp(&(ca.size.x * ca.size.y))).then(a.cmp(&b))
     });
+    // Returns the stack height, or infinity when a chart is wider than the unit square.
     let pack = |scale: f32, charts: &mut [Chart]| -> f32 {
-        let (mut x, mut y, mut row_h) = (0.0f32, 0.0f32, 0.0f32);
+        let mut sky = Skyline::new();
+        let mut top = 0.0f32;
         for &i in &order {
-            let w = charts[i].size.x * scale;
-            let h = charts[i].size.y * scale;
-            if x > 0.0 && x + w > 1.0 {
-                x = 0.0;
-                y += row_h + pad;
-                row_h = 0.0;
-            }
+            let (w, h) = (charts[i].size.x * scale + pad, charts[i].size.y * scale + pad);
+            let a = sky.find(w, h);
+            let b = sky.find(h, w);
+            let choice = match (a, b) {
+                (None, None) => return f32::INFINITY,
+                (Some((x, y)), None) => (false, x, y),
+                (None, Some((x, y))) => (true, x, y),
+                (Some((xa, ya)), Some((xb, yb))) => {
+                    if ya + h <= yb + w { (false, xa, ya) } else { (true, xb, yb) }
+                }
+            };
+            let (rot, x, y) = choice;
+            let (pw, ph) = if rot { (h, w) } else { (w, h) };
+            sky.place(x, y, pw, ph);
+            charts[i].rot = rot;
             charts[i].place = Vec2::new(x, y);
-            x += w + pad;
-            row_h = row_h.max(h);
+            top = top.max(y + ph);
         }
-        y + row_h
+        top
     };
     // The stack height grows with the scale, so bisect for the largest scale that still fits
     // in the unit square (the target fill is only a starting guess).
@@ -320,6 +405,8 @@ fn layout(charts: &mut [Chart], opts: &UnwrapOptions) -> impl Fn(&Chart, Vec3) -
     pack(scale, charts);
     move |c: &Chart, p: Vec3| {
         let l = c.local(p);
+        // A 90° turn maps the chart's (w, h) box to (h, w): (x, y) -> (h - y, x).
+        let l = if c.rot { Vec2::new(c.size.y - l.y, l.x) } else { l };
         c.place + l * scale
     }
 }
