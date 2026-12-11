@@ -381,7 +381,9 @@ impl Engine {
             self.fx.glass_order = None;
             return;
         }
-        if self.fx.glass_order.as_ref().is_some_and(|g| g.eye == eye) {
+        // The order only needs to be roughly right: re-sort after the eye has moved by 2% of
+        // its distance, not on every frame of an orbit.
+        if self.fx.glass_order.as_ref().is_some_and(|g| (g.eye - eye).length() <= 0.02 * eye.length().max(1e-3)) {
             return;
         }
         let mesh = &self.mesh;
