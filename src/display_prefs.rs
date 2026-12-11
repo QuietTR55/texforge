@@ -43,6 +43,7 @@ pub struct DisplayPrefs {
     pub grade_saturation: f32,
     pub grade_temperature: f32,
     pub grade_tint: f32,
+    pub emissive_intensity: f32,
 }
 
 impl Default for DisplayPrefs {
@@ -87,6 +88,7 @@ impl DisplayPrefs {
             grade_saturation: v.grade_saturation,
             grade_temperature: v.grade_temperature,
             grade_tint: v.grade_tint,
+            emissive_intensity: v.emissive_intensity,
         }
     }
 
@@ -125,6 +127,7 @@ impl DisplayPrefs {
             grade_saturation: self.grade_saturation,
             grade_temperature: self.grade_temperature,
             grade_tint: self.grade_tint,
+            emissive_intensity: self.emissive_intensity,
             ..ViewSettings::default()
         }
     }
