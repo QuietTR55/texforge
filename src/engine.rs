@@ -71,6 +71,7 @@ pub mod maskfx;
 mod viewport;
 mod symmetry;
 mod jitter;
+mod dabjit;
 pub use viewport::{BackgroundMode, EnvPreset, ToneMap, ViewportFx};
 
 // --------------------------------------------------------------------------------------------
@@ -94,6 +95,10 @@ struct PaintUniform {
     /// [symmetry center xyz, radial copies (1 = off)], [radial axis (0 X, 1 Y, 2 Z), UV mirror U,
     /// UV mirror V, UV wrap] (the last three only in the 2D view). See `engine::symmetry`.
     sym: [[f32; 4]; 2],
+    /// Per dab color / material offsets (`engine/dabjit.rs`, the jitter pass only): x, y, z =
+    /// hue, saturation, value, w = roughness. `jit2` x = metallic.
+    jit: [[f32; 4]; MAX_DABS],
+    jit2: [[f32; 4]; MAX_DABS],
 }
 
 #[repr(C)]
@@ -573,6 +578,8 @@ pub struct Engine {
     stroke_serial: u64,
     /// The current stroke's color / material jitter, drawn on its first paint.
     stroke_jit: Option<jitter::StrokeJitter>,
+    /// Per-dab color / material variation (`engine/dabjit.rs`): offset maps and their pipelines.
+    dabjit: dabjit::DabJitState,
     pub composite_dirty: bool,
     /// Most GPU memory (bytes) the undo + redo history may hold. The oldest steps are
     /// dropped past it; the newest step is always kept.
@@ -1127,6 +1134,7 @@ impl Engine {
             stroke_label: "Paint stroke",
             stroke_serial: 0,
             stroke_jit: None,
+            dabjit: Default::default(),
             composite_dirty: true,
             undo_budget: DEFAULT_UNDO_BUDGET,
             revision: 0,
@@ -1549,18 +1557,29 @@ impl Engine {
             return;
         }
         self.ensure_stroke_jitter(brush);
-        let jb = jitter::jittered(brush, self.stroke_jit.unwrap_or([0.0; 5]));
-        let brush = &jb;
         let textured = self.brush_material_prepare(brush);
+        // Per-dab variation replaces the per-stroke offset (`engine/dabjit.rs`).
+        let per_dab = self.dab_jitter_on(brush, tool, textured);
+        if per_dab {
+            self.dabjit_begin();
+        }
+        let jb = if per_dab { *brush } else { jitter::jittered(brush, self.stroke_jit.unwrap_or([0.0; 5])) };
+        let brush = &jb;
         let (Some(_), Some(view)) = (&self.stroke, if uv_mode { self.uv.paint_view } else { self.paint_view }) else { return };
         // The 2D view paints without depth testing; the shader never reads this.
         let Some(vp_depth) = (if uv_mode { Some(&self.uv.dummy_depth) } else { self.vp_depth.as_ref() }) else { return };
 
         for chunk in dabs.chunks(MAX_DABS) {
             self.dab_pass(&self.stroke_mask.view, false, chunk, brush, &view, uv_mode, vp_depth);
+            if per_dab {
+                self.dabjit_batch(chunk, brush, &view, uv_mode, vp_depth);
+            }
         }
 
         self.apply_stroke(brush, tool, view, textured);
+        if per_dab {
+            self.dabjit_recolor(brush);
+        }
         self.composite_dirty = true;
     }
 
@@ -1649,19 +1668,8 @@ impl Engine {
         self.queue.submit([enc.finish()]);
     }
 
-    /// Renders one batch of at most `MAX_DABS` dabs into `target` (an R16F coverage map),
-    /// over its current contents unless `clear`. Shared by painting and the smudge tools.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn dab_pass(
-        &self,
-        target: &wgpu::TextureView,
-        clear: bool,
-        chunk: &[Dab],
-        brush: &Brush,
-        view: &PaintView,
-        uv_mode: bool,
-        vp_depth: &Tex,
-    ) {
+    /// The uniform of one batch of dabs (camera, brush settings, symmetry, stencil, dab list).
+    fn dab_uniform(&self, chunk: &[Dab], brush: &Brush, view: &PaintView, uv_mode: bool) -> PaintUniform {
         let mut u = PaintUniform::zeroed();
         u.view_proj = view.view_proj.to_cols_array_2d();
         // A perspective camera is a point (w = 1); an orthographic one is a direction
@@ -1682,6 +1690,23 @@ impl Engine {
             u.dabs[i] = [d.x, d.y, d.radius, d.strength];
             u.dabs2[i] = [d.angle, 0.0, 0.0, 0.0];
         }
+        u
+    }
+
+    /// Renders one batch of at most `MAX_DABS` dabs into `target` (an R16F coverage map),
+    /// over its current contents unless `clear`. Shared by painting and the smudge tools.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dab_pass(
+        &self,
+        target: &wgpu::TextureView,
+        clear: bool,
+        chunk: &[Dab],
+        brush: &Brush,
+        view: &PaintView,
+        uv_mode: bool,
+        vp_depth: &Tex,
+    ) {
+        let u = self.dab_uniform(chunk, brush, view, uv_mode);
         self.queue.write_buffer(&self.paint_buf, 0, bytemuck::bytes_of(&u));
         let bg = bind_group(&self.device, &self.layouts.dab, &[
             Res::Buf(&self.paint_buf),

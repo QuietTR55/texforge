@@ -26,6 +26,17 @@ pub fn draw_stroke_jitter(brush: &Brush, serial: u64) -> StrokeJitter {
     [rng.signed() * h * 0.5, rng.signed() * s, rng.signed() * v, rng.signed() * r, rng.signed() * m]
 }
 
+/// True when the brush varies color or material at all (zero ranges draw no offsets).
+pub fn has_jitter(brush: &Brush) -> bool {
+    brush.color_jitter != [0.0; 3] || brush.material_jitter != [0.0; 2]
+}
+
+/// Offsets of one dab in a stroke (`Brush::jitter_per_dab`): drawn from the same seed as the
+/// stroke, offset by the dab's index, so every dab of every stroke gets its own values.
+pub fn draw_dab_jitter(brush: &Brush, serial: u64, index: u64) -> StrokeJitter {
+    draw_stroke_jitter(brush, serial.wrapping_add(index.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+}
+
 /// The brush with a stroke's offsets applied to its color, roughness and metallic. A brush
 /// with no jitter comes back untouched, so zero jitter changes no output bit.
 pub fn jittered(brush: &Brush, d: StrokeJitter) -> Brush {
