@@ -309,3 +309,72 @@ fn project_save_keeps_the_obj_material_file() {
     println!("project mesh keeps {} materials", materials(&loaded.mesh).len());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A spiral ramp (1.5 turns of a helicoid): every face points nearly straight up, so a single
+/// planar projection would fold the second half-turn over the first. The unwrap must split it.
+fn spiral_ramp() -> Mesh {
+    let (nt, nr) = (180usize, 6usize);
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for i in 0..=nt {
+        let th = i as f32 / nt as f32 * 3.0 * std::f32::consts::PI;
+        for j in 0..=nr {
+            let r = 0.4 + 0.6 * j as f32 / nr as f32;
+            vertices.push(Vertex { pos: [r * th.cos(), 0.05 * th, r * th.sin()], normal: [0.0, 1.0, 0.0], ..Default::default() });
+        }
+    }
+    let w = (nr + 1) as u32;
+    for i in 0..nt as u32 {
+        for j in 0..nr as u32 {
+            let a = i * w + j;
+            indices.extend_from_slice(&[a, a + 1, a + w + 1, a, a + w + 1, a + w]);
+        }
+    }
+    Mesh::new("spiral", vertices, indices)
+}
+
+#[test]
+fn spiral_ramp_is_split_so_its_turns_do_not_overlap() {
+    // Stretch: the ramp tilts at most ~7°, so charts stay nearly flat.
+    check_unwrap("spiral", &spiral_ramp(), 0.001, 0.1, 1.5);
+}
+
+/// A dense sphere with bumps: many small charts, the worst case for merging tiny charts.
+#[test]
+fn bumpy_dense_sphere_unwraps_quickly_without_overlap() {
+    let mut m = Mesh::sphere(300, 150);
+    for v in &mut m.vertices {
+        let p = glam::Vec3::from(v.pos);
+        let d = 1.0 + 0.03 * (37.0 * p.x).sin() * (41.0 * p.y).sin() * (43.0 * p.z).sin();
+        v.pos = (p * d).into();
+        v.uv = [0.0, 0.0];
+    }
+    let t = std::time::Instant::now();
+    let mut out = unwrap(&m, &UnwrapOptions::default());
+    let secs = t.elapsed().as_secs_f32();
+    out.finalize();
+    println!("bumpy sphere: {} triangles in {secs:.3} s, {} islands", m.triangle_count(), out.uv_island_count());
+    assert!(secs < 5.0, "unwrap took {secs:.2} s");
+    let counts = coverage_counts(&out);
+    let covered = counts.iter().filter(|&&c| c > 0).count();
+    let overlapped = counts.iter().filter(|&&c| c > 1).count();
+    println!("bumpy sphere: coverage {:.3}, overlap {:.5}", covered as f32 / (RES * RES) as f32, overlapped as f32 / covered as f32);
+    assert!((overlapped as f32 / covered as f32) < 0.002);
+}
+
+#[test]
+fn chart_counts_stay_low_on_smooth_meshes() {
+    // Rounding in the overlap test must not split smooth surfaces: a dense sphere gets about as
+    // many charts per unit area as a coarse one would at the same angle limit.
+    let mut dense = Mesh::sphere(450, 225);
+    for v in &mut dense.vertices {
+        v.uv = [0.0, 0.0];
+    }
+    for (name, m, max) in [("cube", cube_no_uv(), 6), ("torus", torus_no_uv(), 13), ("sphere", sphere_no_uv(), 55), ("spiral", spiral_ramp(), 2), ("dense sphere", dense, 600)] {
+        let mut out = unwrap(&m, &UnwrapOptions::default());
+        out.finalize();
+        let charts = out.uv_island_count();
+        println!("{name}: {charts} charts for {} triangles", m.triangle_count());
+        assert!(charts <= max, "{name}: {charts} charts");
+    }
+}
