@@ -13,7 +13,7 @@ struct PaintUniform {
     cam_pos: vec4<f32>,    // w = 1: camera position; w = 0 (orthographic): unit direction towards the camera
     viewport: vec4<f32>,   // width, height, near, far
     params: vec4<f32>,     // hardness, angle_fade, symmetry axes (bits), uv mode (1 = 2D view)
-    alpha: vec4<f32>,      // brush alpha enabled, alpha size (texels), orthographic (1/0), _
+    alpha: vec4<f32>,      // brush alpha enabled, alpha size (texels), orthographic (1/0), geometry mask on (1/0)
     dabs: array<vec4<f32>, 128>,  // x, y (pixels), radius (pixels), strength
     dabs2: array<vec4<f32>, 128>, // rotation (radians), _, _, _
     stencil: array<vec4<f32>, 3>, // [center x, y, size x, y (px)], [cos, sin, enabled, flags (1 tile, 2 invert)], [strength, _, _, _]; in pixels of the panel being painted
@@ -25,6 +25,7 @@ struct PaintUniform {
 @group(0) @binding(2) var brush_alpha: texture_2d<f32>;
 @group(0) @binding(3) var alpha_samp: sampler;
 @group(0) @binding(4) var stencil_tex: texture_2d<f32>;
+@group(0) @binding(5) var paint_mask: texture_2d<f32>; // geometry mask: 1 where the texel may be painted
 
 struct DabOut {
     @builtin(position) clip: vec4<f32>,
@@ -159,11 +160,27 @@ fn rot_axis(v: vec3<f32>, ang: f32, ax: u32) -> vec3<f32> {
     return vec3<f32>(c * v.x - s * v.y, s * v.x + c * v.y, v.z);
 }
 
+// Geometry mask of the texel itself (the one being painted, not its mirror images).
+fn paint_allowed(uv: vec2<f32>) -> bool {
+    if (pu.alpha.w < 0.5) {
+        return true;
+    }
+    if (any(uv < vec2<f32>(0.0, 0.0)) || any(uv >= vec2<f32>(1.0, 1.0))) {
+        return false;
+    }
+    let dims = vec2<f32>(textureDimensions(paint_mask, 0));
+    let texel = vec2<i32>(clamp(floor(uv * dims), vec2<f32>(0.0, 0.0), dims - vec2<f32>(1.0, 1.0)));
+    return textureLoad(paint_mask, texel, 0).r > 0.5;
+}
+
 @fragment
 fn fs_dab(i: DabOut) -> @location(0) vec4<f32> {
     let dab = pu.dabs[i.dab];
     let angle = pu.dabs2[i.dab].x;
     var a = 0.0;
+    if (!paint_allowed(i.uv)) {
+        discard;
+    }
     if (pu.params.w > 0.5) {
         // 2D view: a texel is painted when one of its images under the UV mirror (U and/or V
         // about 0.5) and the UV wrap (copies one tile away) is under the brush.

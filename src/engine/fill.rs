@@ -110,6 +110,8 @@ impl Engine {
             return false;
         }
         self.ensure_fill_pipes();
+        let faces = self.geo_allowed_faces(faces);
+        let faces = faces.as_slice();
         let (ibuf, index_count) = self.face_index_buffer(faces);
         if index_count == 0 {
             return false;

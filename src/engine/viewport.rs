@@ -284,9 +284,14 @@ fn depth_only_pipeline(
 }
 
 fn draw_mesh(pass: &mut wgpu::RenderPass<'_>, mesh: &MeshGpu) {
+    // Hidden faces (geometry mask) are left out of the visible index buffer.
+    let (ibuf, count) = match &mesh.vis {
+        Some((buf, n)) => (buf, *n),
+        None => (&mesh.ibuf, mesh.index_count),
+    };
     pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
-    pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+    pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+    pass.draw_indexed(0..count, 0, 0..1);
 }
 
 fn depth_att(view: &wgpu::TextureView) -> wgpu::RenderPassDepthStencilAttachment<'_> {

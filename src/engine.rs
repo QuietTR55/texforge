@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use wgpu::util::DeviceExt;
 
 pub mod brush;
+pub mod geomask;
 mod smudge;
 mod texset;
 mod compcache;
@@ -471,6 +472,8 @@ struct MeshGpu {
     /// Unique triangle edges as a line list, for the wireframe overlay.
     edge_buf: wgpu::Buffer,
     edge_count: u32,
+    /// Index buffer without the hidden faces, when some faces are hidden (`engine/geomask.rs`).
+    vis: Option<(wgpu::Buffer, u32)>,
 }
 
 struct Pipelines {
@@ -564,6 +567,8 @@ pub struct Engine {
     pub revision: u64,
     /// Polygon fill pipelines and the hover highlight.
     fill: fill::FillState,
+    /// Geometry mask (paint restriction and hidden parts, `engine/geomask.rs`).
+    geo: geomask::GeomState,
     /// Stencil and clone state (`engine/brush.rs`).
     ext: brush::BrushExt,
     /// The 2D texture view and painting in UV space (`engine/uvview.rs`).
@@ -784,7 +789,7 @@ impl Engine {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, mesh: Mesh, res: u32) -> Engine {
         let layouts = Layouts {
             empty: bgl(&device, "empty", &[]),
-            dab: bgl(&device, "dab", &[Bind::Uniform, Bind::TexDepth, Bind::TexFilter, Bind::Sampler, Bind::TexFilter]),
+            dab: bgl(&device, "dab", &[Bind::Uniform, Bind::TexDepth, Bind::TexFilter, Bind::Sampler, Bind::TexFilter, Bind::TexFilter]),
             // Uniform, stroke mask, snapshot A/B/H, textured brush A/B/H, snapshot E/O, textured brush E/O,
             // snapshot N, textured brush N.
             apply: bgl(&device, "apply", &[Bind::Uniform, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad]),
@@ -1058,6 +1063,7 @@ impl Engine {
         let mat_mips = [mip_views(&rt.4), mip_views(&rt.5), mip_views(&rt.7), mip_views(&rt.8)];
 
         let uv = uvview::UvState::new(&device);
+        let geo = geomask::GeomState::new(&device, &queue);
         let lx = layers::LayerState::new(&device, &layouts.composite, &bakes.comp_layout);
         let mut engine = Engine {
             device,
@@ -1105,6 +1111,7 @@ impl Engine {
             cc: Default::default(),
             ops: Default::default(),
             uv,
+            geo,
             materials: Default::default(),
             brushmat: Default::default(),
             lx,
@@ -1159,6 +1166,7 @@ impl Engine {
                 usage: wgpu::BufferUsages::INDEX,
             }),
             index_count: mesh.indices.len() as u32,
+            vis: None,
         }
     }
 
@@ -1200,6 +1208,7 @@ impl Engine {
         self.bakes_invalidate();
         self.ids_rebuild();
         self.uvtools_rebuild(false);
+        self.geo_reapply();
         self.revision += 1;
     }
 
@@ -1621,7 +1630,7 @@ impl Engine {
         u.params = [brush.hardness, brush.angle_fade, symmetry::mirror_bits(brush, uv_mode), uv_mode as u32 as f32];
         u.sym = symmetry::sym_uniform(brush, uv_mode);
         // alpha.z: orthographic camera (depth is linear); see `linear_depth` in dab.wgsl.
-        u.alpha = [self.has_brush_alpha as u32 as f32, self.brush_alpha.width as f32, view.ortho as u32 as f32, 0.0];
+        u.alpha = [self.has_brush_alpha as u32 as f32, self.brush_alpha.width as f32, view.ortho as u32 as f32, self.paint_mask_on() as u32 as f32];
         u.stencil = self.stencil_uniform(uv_mode);
         for (i, d) in chunk.iter().enumerate() {
             u.dabs[i] = [d.x, d.y, d.radius, d.strength];
@@ -1634,6 +1643,7 @@ impl Engine {
             Res::View(&self.brush_alpha.view),
             Res::Samp(&self.mip_sampler),
             Res::View(self.stencil_view()),
+            Res::View(self.paint_mask_view()),
         ]);
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
@@ -2078,6 +2088,7 @@ impl Engine {
         self.hp_invalidate();
         self.bakes_invalidate();
         self.ids_rebuild();
+        self.geo_reapply();
         self.trim_history();
         // The new targets are empty until the next composite.
         self.composite_dirty = true;

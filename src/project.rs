@@ -1,7 +1,7 @@
 //! Project files: a folder with `project.json`, the mesh and one PNG per layer texture.
 
 use crate::camera::CameraBookmark;
-use crate::document::{Document, ImageId, Layer, LayerId};
+use crate::document::{Document, GeometryMask, ImageId, Layer, LayerId};
 use crate::engine::{Engine, LayerPixels};
 use crate::export::ExportSettings;
 use crate::mesh::Mesh;
@@ -58,6 +58,9 @@ struct ProjectFile {
     /// Reference images shown in the Reference window. Missing files are skipped on load.
     #[serde(default)]
     references: Vec<PathBuf>,
+    /// Geometry mask (absent in older files).
+    #[serde(default)]
+    geometry_mask: GeometryMask,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -285,6 +288,7 @@ fn write_project_files(
         export: export.cloned(),
         cameras: cameras.to_vec(),
         references: references.to_vec(),
+        geometry_mask: doc.geometry_mask.clone(),
     };
     std::fs::write(dir.join("project.json"), serde_json::to_string_pretty(&pf)?)?;
     crate::engine::bake::save_bakes(dir, engine)?;
@@ -400,6 +404,7 @@ pub fn load_project(dir: &Path) -> Result<LoadedProject> {
         selected: pf.layers.last().map(|l| l.id),
         layers: pf.layers,
         next_id: pf.next_id,
+        geometry_mask: pf.geometry_mask,
     };
     Ok(LoadedProject { mesh, mesh_source, resolution: n, doc, pixels, images, export: pf.export, cameras: pf.cameras, references: pf.references, bakes: crate::engine::bake::load_bakes(dir), id: crate::engine::idmask::load_id_map(dir), hp_bake: crate::hpbake::load_baked(dir)? })
 }
