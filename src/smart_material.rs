@@ -79,8 +79,7 @@ pub enum Scope {
     AllEffects,
 }
 
-/// The layers of `doc` a smart material would be built from (paint layers included; `from_layers`
-/// leaves them out).
+/// The layers of `doc` a smart material would be built from (paint layers included).
 pub fn pick_layers(doc: &Document, scope: Scope) -> Vec<Layer> {
     let sel = doc.selected.and_then(|id| doc.index_of(id));
     match scope {
@@ -91,9 +90,19 @@ pub fn pick_layers(doc: &Document, scope: Scope) -> Vec<Layer> {
 }
 
 impl SmartMaterial {
-    /// Builds a smart material from layers, dropping paint layers and embedding the images the
-    /// fill layers use. Fails if no fill or adjustment layer is left.
+    /// Builds a smart material from layers, embedding the images the fill layers use and the
+    /// pixels of paint layers and painted masks. Fails if no layer is given.
     pub fn from_layers(engine: &Engine, name: &str, layers: &[Layer]) -> Result<SmartMaterial> {
+        Self::build(engine, name, layers, true)
+    }
+
+    /// Like `from_layers` but without reading back painted pixels: for previews, which would
+    /// otherwise read and encode every layer whenever a property changes.
+    pub fn from_layers_preview(engine: &Engine, name: &str, layers: &[Layer]) -> Result<SmartMaterial> {
+        Self::build(engine, name, layers, false)
+    }
+
+    fn build(engine: &Engine, name: &str, layers: &[Layer], with_pixels: bool) -> Result<SmartMaterial> {
         // Anchors read other paint layers, which may not be in the material: their references
         // are dropped here so they don't dangle when the material is applied elsewhere.
         let layers: Vec<Layer> = layers.iter().cloned().map(strip_anchors).collect();
@@ -101,7 +110,7 @@ impl SmartMaterial {
             bail!("nothing to save: no layers selected");
         }
         let mut pixels = Vec::new();
-        for (i, l) in layers.iter().enumerate() {
+        for (i, l) in layers.iter().enumerate().filter(|_| with_pixels) {
             let Some(px) = engine.read_layer(l.id) else { continue };
             let paint = !l.is_mask_only();
             let painted_mask = px.mask.iter().any(|&v| v != 255);
@@ -564,12 +573,12 @@ pub fn builtin() -> Vec<SmartMaterial> {
 
     let mut brick_color = fill(d, "Brick color", [0.55, 0.22, 0.14], 0.8, 0.0);
     brick_color.fill.enabled = [true, false, false, false];
-    brick_color.sources.channels[0] = pattern(ProceduralKind::Bricks, 6.0, 1.0);
+    brick_color.sources.channels[0] = pattern(ProceduralKind::Bricks, 12.0, 1.0);
     let layers = vec![
         fill(d, "Mortar", [0.5, 0.48, 0.45], 0.95, 0.0),
         brick_color,
         rough_pattern(d, "Brick roughness", 0.75, pattern(ProceduralKind::Grunge, 5.0, 1.2), 0.4),
-        bump_pattern(d, "Brick and mortar relief", pattern(ProceduralKind::Bricks, 6.0, 1.2), 1.0),
+        bump_pattern(d, "Brick and mortar relief", pattern(ProceduralKind::Bricks, 12.0, 1.2), 1.0),
         gen(opacity(fill(d, "Edge chips", [0.6, 0.58, 0.55], 0.9, 0.0), 1.0), Edges, 0.6, 0.6, 12.0, 0.4),
         opacity(gen(fill(d, "Cavity soot", [0.08, 0.07, 0.06], 0.95, 0.0), Cavity, 0.5, 0.5, 10.0, 0.3), 0.6),
     ];
@@ -591,7 +600,7 @@ pub fn builtin() -> Vec<SmartMaterial> {
 
     let mut plank_color = fill(d, "Plank color", [0.45, 0.28, 0.14], 0.6, 0.0);
     plank_color.fill.enabled = [true, false, false, false];
-    plank_color.sources.channels[0] = pattern(ProceduralKind::WoodGrain, 14.0, 1.0);
+    plank_color.sources.channels[0] = pattern(ProceduralKind::WoodGrain, 10.0, 1.0);
     let layers = vec![
         plank_color,
         rough_pattern(d, "Plank roughness", 0.65, pattern(ProceduralKind::Fbm, 25.0, 1.2), 0.35),
@@ -624,12 +633,12 @@ pub fn builtin() -> Vec<SmartMaterial> {
 
     let mut tile_color = fill(d, "Tile glaze", [0.86, 0.9, 0.92], 0.1, 0.0);
     tile_color.fill.enabled = [true, false, false, false];
-    tile_color.sources.channels[0] = pattern(ProceduralKind::Tiles, 6.0, 1.0);
+    tile_color.sources.channels[0] = pattern(ProceduralKind::Tiles, 18.0, 1.0);
     let layers = vec![
         fill(d, "Grout", [0.72, 0.72, 0.7], 0.85, 0.0),
         tile_color,
-        rough_pattern(d, "Grout and glaze roughness", 0.1, inverted(pattern(ProceduralKind::Tiles, 6.0, 1.0)), 1.0),
-        bump_pattern(d, "Tile edges", pattern(ProceduralKind::Tiles, 6.0, 1.0), 0.6),
+        rough_pattern(d, "Grout and glaze roughness", 0.1, inverted(pattern(ProceduralKind::Tiles, 18.0, 1.0)), 1.0),
+        bump_pattern(d, "Tile edges", pattern(ProceduralKind::Tiles, 18.0, 1.0), 0.6),
         opacity(gen(fill(d, "Grout grime", [0.25, 0.25, 0.24], 0.9, 0.0), Cavity, 0.5, 0.5, 10.0, 0.3), 0.5),
     ];
     out.push(smart("Ceramic tiles", "Glossy square tiles with varied glaze, a rough grout line and grime in the joints.", [0.86, 0.9, 0.92], layers));

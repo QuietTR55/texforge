@@ -192,18 +192,20 @@ fn grunge(p: vec3<f32>) -> f32 {
     return clamp(0.55 * ridge * ridge + 0.45 * blotch, 0.0, 1.0);
 }
 
-// Running bond: mortar is 0, bricks vary per brick. Rows are y, bricks are x.
+// Running bond: mortar is dark (0.22, so a color pattern keeps it visible), bricks vary per
+// brick. Bricks are one unit long in x and half a unit high, rows offset by half a brick.
 fn bricks(p: vec3<f32>) -> f32 {
-    let row = floor(p.y);
+    let yy = p.y * 2.0;
+    let row = floor(yy);
     let x = p.x + select(0.0, 0.5, fract(row * 0.5) > 0.25);
     let col = floor(x);
     let fx = fract(x);
-    let fy = fract(p.y);
+    let fy = fract(yy);
     let edge_x = min(fx, 1.0 - fx);
-    let edge_y = min(fy, 1.0 - fy);
-    let inside = smoothstep(0.03, 0.06, edge_x) * smoothstep(0.05, 0.09, edge_y);
+    let edge_y = min(fy, 1.0 - fy) * 0.5;
+    let inside = smoothstep(0.02, 0.04, edge_x) * smoothstep(0.02, 0.04, edge_y);
     let v = 0.55 + 0.35 * hash3(vec3<f32>(col, row, 4.4)) + 0.08 * value_noise(p * 6.0);
-    return clamp(mix(0.05, v, inside), 0.0, 1.0);
+    return clamp(mix(0.22, v, inside), 0.0, 1.0);
 }
 
 // Square tiles with grout lines and per-tile value variation.
@@ -211,9 +213,9 @@ fn tiles(p: vec3<f32>) -> f32 {
     let c = floor(p.xy);
     let f = fract(p.xy);
     let edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
-    let inside = smoothstep(0.05, 0.1, edge);
-    let v = 0.6 + 0.4 * hash3(vec3<f32>(c, 2.0));
-    return mix(0.05, v, inside);
+    let inside = smoothstep(0.03, 0.06, edge);
+    let v = 0.75 + 0.25 * hash3(vec3<f32>(c, 2.0));
+    return mix(0.22, v, inside);
 }
 
 // Parallel bands along x, with hard-ish edges.
@@ -261,7 +263,8 @@ fn cell_edges(p: vec3<f32>) -> f32 {
 fn wood_grain(p: vec3<f32>) -> f32 {
     let warp = fbm(vec3<f32>(p.xy * vec2<f32>(0.35, 0.08), 0.0));
     let r = sin((p.x + 2.5 * warp) * 6.2831853);
-    return 0.5 + 0.5 * r;
+    // Late wood (dark rings) to early wood: 0.45..1, so a color pattern stays wood-colored.
+    return 0.45 + 0.55 * (0.5 + 0.5 * r);
 }
 
 // Vertical streaks: columns of varying length and intensity (rust runs, dirt). Streaks run

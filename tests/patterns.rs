@@ -62,8 +62,9 @@ fn periodic_patterns_repeat_along_x() {
     // (kind, scale in UV space, mark): one period is RES / scale texels.
     let cases: [(ProceduralKind, f32, Mark); 3] = [
         // Dark grout / mortar.
-        (ProceduralKind::Bricks, 8.0, |v| v < 0.3),
-        (ProceduralKind::Tiles, 4.0, |v| v < 0.3),
+        // Mortar and grout are thin lines: a few texels per period at this resolution.
+        (ProceduralKind::Bricks, 2.0, |v| v < 0.4),
+        (ProceduralKind::Tiles, 2.0, |v| v < 0.4),
         // Bands.
         (ProceduralKind::Stripes, 8.0, |v| v > 0.5),
     ];
@@ -73,7 +74,7 @@ fn periodic_patterns_repeat_along_x() {
         let w = RES as usize;
         let mark: Vec<bool> = v.iter().map(|x| is_mark(*x)).collect();
         let marked = mark.iter().filter(|m| **m).count() as f32 / mark.len() as f32;
-        assert!((0.05..0.7).contains(&marked), "{kind:?}: marked fraction {marked}");
+        assert!((0.03..0.7).contains(&marked), "{kind:?}: marked fraction {marked}");
         let mut mismatch = 0;
         let mut total = 0;
         for y in 0..w {

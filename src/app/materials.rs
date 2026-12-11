@@ -192,7 +192,7 @@ impl TexForgeApp {
             let name = if self.materials.save_name.trim().is_empty() { "My material".to_string() } else { self.materials.save_name.clone() };
             let key = format!("{name}\u{0}{}", serde_json::to_string(&layers).unwrap_or_default());
             if self.materials.draft.as_ref().map(|(k, _)| k) != Some(&key) {
-                let sm = SmartMaterial::from_layers(&self.engine, &name, &layers).ok();
+                let sm = SmartMaterial::from_layers_preview(&self.engine, &name, &layers).ok();
                 self.materials.draft = Some((key, sm.map(|sm| (material_key(&sm), sm))));
             }
             self.materials.draft.as_ref().and_then(|(_, d)| d.as_ref())
