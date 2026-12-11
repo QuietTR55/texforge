@@ -217,9 +217,12 @@ impl TexForgeApp {
             }
         }
 
+        // Fill tool with a lasso shape: the outline selects faces by their UV centroid.
+        let uv_lasso = !self.uv.stroking && !stencil_edit && self.uv_lasso_input(&ctx, &resp, rect, hover_pos, space);
+
         // Painting
         let mut press_pos = hover_pos.filter(|_| {
-            !self.uv.stroking && !self.painting && !space && !alt && !stencil_edit && pointer.primary_pressed() && resp.hovered()
+            !self.uv.stroking && !self.painting && !space && !alt && !stencil_edit && !uv_lasso && pointer.primary_pressed() && resp.hovered()
         });
         // Ctrl+click with the clone tool sets the source instead of painting.
         if let (true, true, Some(p)) = (self.tool == Tool::Clone, ctrl, press_pos) {
@@ -357,6 +360,7 @@ impl TexForgeApp {
             }
         }
         self.uv_island_overlay_2d(&painter, rect, ppp, hover_pos);
+        self.fill_overlay(&painter);
         let layer_name = self.doc.selected_layer().map(|l| l.name.clone()).unwrap_or_else(|| "no layer".into());
         let on_mask = self.target == PaintTarget::Mask || self.doc.selected_layer().is_some_and(Layer::is_mask_only);
         let mut info = format!("{layer_name}{} · {:.0}%", if on_mask { " · mask" } else { "" }, self.uv.view.texel_px(res) * 100.0);
