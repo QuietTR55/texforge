@@ -79,6 +79,17 @@ import, mipmapped viewport sampling, export presets dialog, 21 tests.
 - [x] glTF opacity and alpha mode, emissive strength, original-scale switch; emissive
       intensity; planar rotation
 
+2026-12-11, seventh batch (7 feature branches, 400 tests):
+- [x] Ten procedural patterns, six smart materials (tuned from renders)
+- [x] Geometry mask, hide/isolate parts
+- [x] Path tool (3D and 2D)
+- [x] Recent colors, palettes (.gpl), hex/HSV input, PBR hint
+- [x] Automatic UV unwrap (on load and from the File menu; persists with the project)
+- [x] GIF turntables, heartbeat session lock, anchor mismatch warning, paint in smart
+      materials
+- [x] Vertex colors (OBJ/glTF/FBX), vertex color ID maps and view, object-space mesh maps
+- [x] Fix: OBJ material files weren't copied into projects
+
 ## Needs a human
 
 Nobody has clicked through any of the new UI. Engine-side behavior is covered by tests; the
@@ -122,6 +133,11 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
       glowing model, vignette, grading); File > Import texture set on a real download
       (Poly Haven / ambientCG, OpenGL and DirectX normals); painting normals with a textured
       brush and the Normal view; glTF with MASK/BLEND opacity in Blender.
+- [ ] Seventh batch: Path tool (click/drag/delete points, Enter, taper, 2D view); Geometry
+      mask section (picking, tint, hide/isolate with Alt+I/Alt+H); Palettes window and
+      .gpl files from GIMP/Krita; Auto unwrap on a real game mesh (chart count, packing);
+      GIF turntable size and look; vertex-color meshes from Blender; the new patterns in
+      triplanar and the six new smart materials on real models.
 - [ ] Release workflow has never run: try a `workflow_dispatch` run before the first tag.
 - [ ] `cargo fmt`: the code doesn't match rustfmt at any width. One big formatting commit
       (with a `rustfmt.toml`, e.g. `max_width = 130`) then `fmt --check` in CI?
@@ -139,12 +155,17 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
   mask without a blend mode. Blended opacity in the viewport writes depth, so transparent
   surfaces hide what's behind them.
 - The memory warning is an estimate (wgpu reports no VRAM size) and only guards resolution
-  changes. Two editors running at once make the second one think the first crashed.
-- Turntable renders write PNG frames, not GIF/video.
+  changes. A second editor running at once doesn't autosave.
+- Turntable GIFs use a fixed palette per frame (no video formats).
+- A fill's color pattern multiplies the color, so patterns can't yet act as a mask between
+  two colors: "Leaking rust" shows blotches rather than streaks. A Pattern mask generator
+  would fix it.
+- The auto unwrap packs bounding rectangles on shelves (about 40% coverage on curved
+  meshes) and has no chart size cap. Wireframe overlay still draws hidden faces.
 - Thickness bake is approximate for meshes with holes; the Light generator casts no shadows.
 - FBX: 7.x only (FBX 6 ASCII is refused); only the XYZ rotation order is tested. "Reload mesh" re-reads the project's own copy
   once saved.
-- Smart materials exclude paint layers and hand-painted masks.
+- Smart material paint is resampled nearest-neighbour and only lines up on the same UVs.
 - The composite shader is at the 16 sampled-texture limit and passes at the 32-byte color
   target limit: a further layer channel needs a different layout. Stacked Anchor masks must
   read the same source (alpha/luminance vs. height) as the primary one. Texture set import

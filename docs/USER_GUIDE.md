@@ -146,6 +146,7 @@ The tool buttons at the top of the Brush panel:
 | **Blur** | `J` | Softens the layer's existing content under the stroke. Has a **Blur radius** slider (default 6, 0.5 to 40). |
 | **Eyedropper (I)** | `I` | While on, click the model to copy its color, roughness and metallic into the brush |
 | **Polygon fill (G)** | `G` | Fills faces with the brush material (see below) |
+| **Path (P)** | `P` | Paints along a curve through points you place (see below) |
 
 The eyedropper is the **Eyedropper (I)** toggle (or `I`). While it is on, click the model to copy
 its color, roughness and metallic into the brush.
@@ -177,6 +178,50 @@ Paint fills with the brush material. Erase clears the fill. Press `B` to return 
 brush.
 
 Polygon fill is undoable as one step.
+
+#### Path
+
+1. Press `P` or click **Path (P)**.
+2. Click on the model to add points. Drag a point to move it; right-click or Alt+click a
+   point to delete it; Backspace removes the last one. In the 2D view, clicks add points in
+   texture space (a separate path).
+3. Tick **Closed** for a loop and set **Taper** to thin the stroke at both ends.
+4. Press Enter (or **Paint path on model** / **Paint UV path**) to paint the curve with the
+   current brush as one undo step. The path stays, so you can undo, adjust and paint again.
+   Esc clears it.
+
+Points are stored on the surface, so you can orbit while placing them. Parts of the curve
+behind the model or the camera are skipped.
+
+#### Geometry mask
+
+The **Geometry mask** section (in the Layers column) limits painting to some parts of the
+mesh: brush strokes, smudge, blur, clone, polygon fill and 2D strokes all obey it.
+
+1. Tick **Restrict painting to selection** and choose the **Units**: mesh parts, UV islands
+   or materials.
+2. Turn on **Add under cursor** (or **Remove under cursor**) and click parts in the 3D view.
+   **Select all**, **Clear** and **Invert** work on the whole list. Selected parts are tinted
+   while the section is open.
+3. Paint. Only the selected parts take paint.
+
+**Hide selected**, **Isolate** (Alt+I) and **Unhide all** (Alt+H) hide parts in the viewport,
+to reach the ones behind them. Hidden parts never take paint. The mask is saved with the
+project; it is not part of the undo history.
+
+#### Colors
+
+Under the brush color:
+
+- A hex field (`#RRGGBB`) and **H**, **S**, **V** sliders.
+- **Recent**: the last 16 colors you painted with. Click one to use it.
+- A red hint when the base color is outside the usual PBR range (dielectrics between about
+  30 and 240 sRGB, metals brighter than about 180).
+- **Palettes…** opens the Palettes window: the built-in **PBR reference** palette and your
+  own palettes (create, rename, delete, **Add brush color**, right-click a swatch to remove
+  it). Click a swatch to use it; **Set fill layer color** applies it to the selected fill
+  layer (undoable). **Import .gpl…** / **Export .gpl…** read and write GIMP palettes, which
+  Krita and Inkscape also use.
 
 ### Brush settings
 
@@ -573,11 +618,11 @@ and packed ORM or MRA maps. Ambient occlusion and specular maps are skipped.
 
 ### Smart materials
 
-A smart material is a set of fill and adjustment layers saved as one `.tfmat` file. It can be
-applied to any project in one undoable step. Paint layers and hand-painted masks are not
-included.
+A smart material is a set of layers saved as one `.tfmat` file. It can be applied to any
+project in one undoable step. Paint layers and painted masks are saved as pixels and
+resampled to the project's size; they only line up on a mesh with the same UV layout.
 
-Six built-in smart materials:
+Twelve built-in smart materials:
 
 - **Painted metal (edge wear)**
 - **Rusty iron (cavity dirt)**
@@ -585,6 +630,12 @@ Six built-in smart materials:
 - **Dusty surface**
 - **Gold**
 - **Rubber**
+- **Old bricks**
+- **Cracked concrete**
+- **Wood planks**
+- **Scratched steel**
+- **Leaking rust**
+- **Ceramic tiles**
 
 #### Save a smart material
 
@@ -758,6 +809,11 @@ Under **Camera** (and the **View** menu):
 - **2× (W×H)**
 - **4K square (3840×3840)**
 
+**Turntable render…** (in the Cameras section) renders the model turning, as PNG frames or as
+one animated **GIF** (with **FPS** and optional dithering). A GIF's transparency is on or off
+per pixel, so soft edges get a hard outline over a transparent background. The window shows
+the estimated size and warns above 100 MB.
+
 ### Display settings
 
 The environment, tone mapping, background, shadow, SSAO and ground settings are remembered
@@ -910,7 +966,15 @@ re-reads the mesh file the project was started from.
   supported.
 
 Meshes are scaled to radius 1 and their V texture coordinate is flipped to the usual image
-convention. If the mesh has no normals or tangents, they are generated.
+convention. If the mesh has no normals or tangents, they are generated. Vertex colors are
+read from all three formats; they show in the **Vertex color** view and can make the Color
+ID map.
+
+A mesh without UVs is unwrapped automatically when it loads. **File > Auto unwrap UVs…**
+makes new UVs for the current mesh (angle and padding options). Existing paint is laid out
+by the old UVs and won't follow, and the step can't be undone (the project is autosaved
+first). The unwrapped mesh is written as an OBJ and becomes the project's mesh, so the new
+UVs are kept when you save.
 
 ### Autosave and recovery
 
@@ -967,6 +1031,7 @@ editor's built-in bindings. In the tables, Ctrl means Ctrl on Linux and Windows,
 | Blur tool | `J` | Blur tool |
 | Eyedropper | `I` | Eyedropper: pick the material under the cursor |
 | Polygon fill mode | `G` | Polygon fill mode (toggle) |
+| Path tool | `P` | Path tool (Enter paints the path) |
 | Stencil | `S` (hold) | Hold and drag to move the stencil (right drag scales and rotates) |
 | Paint content / mask | `M` | Paint content / mask (toggle) |
 | Brush smaller | `[` | Brush smaller |
@@ -1006,6 +1071,8 @@ editor's built-in bindings. In the tables, Ctrl means Ctrl on Linux and Windows,
 | 3D and 2D side by side | `F4` | 3D and 2D side by side |
 | 2D view: hold and drag to pan | `Space` (hold) | 2D view: hold and drag to pan |
 | Controls window | `F1` | Controls window |
+| Isolate selected parts | Alt+`I` | Geometry mask: hide everything but the selected parts |
+| Unhide all parts | Alt+`H` | Geometry mask: show every part again |
 
 Not in the table, and fixed:
 
@@ -1051,7 +1118,10 @@ The **Help > Controls** window lists the same keys.
 | Lazy mouse | Lazy mouse | |
 | Pen pressure | Pen pressure | Size and/or flow |
 | Bake mesh maps | Bake mesh maps… | AO, thickness, high-poly normal, AO, curvature, ID |
-| Color ID / ID map | Color ID map and Color selection (ID) | |
+| Color ID / ID map | Color ID map and Color selection (ID) | Also from vertex colors |
+| Geometry mask, hide | Geometry mask section | Parts, UV islands or materials; Alt+I, Alt+H |
+| Path tool | Path tool (`P`) | |
+| Auto unwrap | File > Auto unwrap UVs… | Also automatic for meshes without UVs |
 | Viewport HDRI | Environment and HDRI file | `.hdr` and `.exr` |
 | Export presets | Export presets and templates | Unreal, Unity, Godot, glTF |
 | Export settings / padding | Output options | PNG, TGA, EXR; padding; normal map |

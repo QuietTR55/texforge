@@ -66,6 +66,14 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   cursor"), **radial symmetry** with up to 32 copies around an axis, and in the 2D view
   mirroring across U/V plus **wrap-around painting** for tileable textures. Guides show the
   mirror planes in both views.
+- **Path tool** (`P`): place points on the model or in the 2D view, adjust them, and paint a
+  smooth curve along them as one stroke, open or closed, with taper. Good for seams and
+  stitches.
+- **Geometry mask:** limit painting to selected mesh parts, UV islands or materials, and hide
+  or isolate parts (Alt+I, Alt+H) to reach the ones behind.
+- **Colors:** recent colors, palettes with GIMP `.gpl` import/export, a built-in PBR
+  reference palette, hex and HSV input, and a hint when a base color is outside the usual
+  PBR range.
 - **Lazy mouse**, Shift+click straight lines, and an **eyedropper** that copies the material
   under the cursor into the brush.
 
@@ -93,7 +101,8 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
 - **Filter layers:** blur, sharpen, noise, warp and directional blur of everything below,
   shaped by a mask and generator.
 - **Fill layers** take each channel from a constant, an image or a procedural pattern
-  (noise, cells, fractal noise). Images project through the UVs (tiling, offset, rotation),
+  (noise, cells, fractal noise, scratches, grunge, bricks, tiles, stripes, dots, cell edges,
+  wood grain, leaks and checker). Images project through the UVs (tiling, offset, rotation),
   triplanar, planar, spherical or cylindrical, with a 3D center, rotation and stretch and
   "Fit to mesh".
 - **Normal-map channel:** paint normals with a textured brush or a constant tilt, take a
@@ -104,10 +113,11 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   roughness/gloss, metallic, height, normal, emissive, opacity, packed ORM/MRA) and makes a
   fill layer from them.
 - **Material browser** with rendered sphere thumbnails of presets, built-ins and your library.
-- **Smart materials:** save fill and adjustment layers (with their generators and images) as
-  a `.tfmat` in your library and apply them to any project in one undoable step. Six
-  built-ins: painted metal, rusty iron, worn plastic, dusty surface, gold, rubber. Paint
-  layers and hand-painted masks are not included.
+- **Smart materials:** save layers (with their generators and images) as a `.tfmat` in your
+  library and apply them to any project in one undoable step. Paint layers and painted masks
+  are saved as pixels (they line up on the same UV layout). Twelve built-ins: painted metal,
+  rusty iron, worn plastic, dusty surface, gold, rubber, old bricks, cracked concrete, wood
+  planks, scratched steel, leaking rust, ceramic tiles.
 - **Mask generators** (fill, adjustment, filter layers and folders): Edges (wear), Cavity
   (dirt), Top (dust), Noise, Gradient (height), AO dirt, Thickness, World-space gradient,
   Edge wear with a width in world units, a directional Light, and Color selection (pick
@@ -122,8 +132,8 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   progress). The baked normal shades the viewport, combines with painted height in the
   exported normal map, and is saved with the project. The same bake also produces
   high-poly AO, curvature and an ID map; all mesh maps can be exported as 16-bit PNGs.
-- **Color ID map** from mesh parts, UV islands, the file's materials, or an ID texture you
-  load, shown in the "Color ID" view and used by the Color selection generator.
+- **Color ID map** from mesh parts, UV islands, the file's materials, vertex colors, or an ID
+  texture you load, shown in the "Color ID" view and used by the Color selection generator.
 - **Undo/redo** for strokes, fills, mask operations and every layer change: adding, deleting,
   duplicating, reordering, merging and editing properties. Pixel undo swaps GPU snapshots, so
   nothing is read back to the CPU, and a deleted layer keeps its textures until its undo step
@@ -150,7 +160,7 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   checker, color ID and texel density.
 - **UV inspection:** UV seams drawn on the model, the island under the cursor highlighted in
   3D and 2D, and UV statistics (islands, coverage, overlap, faces outside 0–1, flipped faces).
-- **Camera bookmarks** saved with the project, **turntable renders** (PNG frames), **beauty
+- **Camera bookmarks** saved with the project, **turntable renders** (PNG frames or an animated GIF), **beauty
   shots** up to 8K with an optional transparent background, and a floating **reference
   image** window.
 
@@ -181,8 +191,9 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   reports, GPU errors in the status bar, a clear message when the GPU device is lost, a
   warning before resolution changes that would exceed GPU memory, and validation of
   projects, meshes and images on load.
-- **Meshes:** OBJ, glTF/GLB and FBX 7 (binary or ASCII, with pivots and geometric offsets);
-  reload the mesh from disk while keeping layers.
+- **Meshes:** OBJ, glTF/GLB and FBX 7 (binary or ASCII, with pivots and geometric offsets),
+  with vertex colors; reload the mesh from disk while keeping layers. Meshes without UVs are
+  unwrapped automatically, and File > Auto unwrap UVs… makes new UVs for any mesh.
 - **Resolution:** 512 to 4096. Changing it resamples every layer.
 - **UV dilation:** islands are padded in the viewport so mipmaps and bilinear filtering
   don't bleed across seams.

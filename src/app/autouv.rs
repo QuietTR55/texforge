@@ -1,4 +1,4 @@
-//! "Auto unwrap UVs" in the Mesh menu: generates new UVs for the current mesh.
+//! "Auto unwrap UVs" in the File menu: generates new UVs for the current mesh.
 
 use super::*;
 use texforge::autouv::{self, UnwrapOptions};

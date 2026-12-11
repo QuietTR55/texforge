@@ -34,6 +34,11 @@ All notable changes to TexForge are listed here. The format follows
   compositing, the viewport (cutout or blended opacity, Emissive and Opacity views),
   projects and exports.
 - Symmetry guides in the 3D and 2D views.
+- Path tool (`P`): paint along a curve through points placed on the model or in the 2D view.
+- Geometry mask: paint only on selected mesh parts, UV islands or materials; hide and isolate
+  parts (Alt+I / Alt+H).
+- Recent colors, palettes (GIMP `.gpl` import/export, a PBR reference palette), hex and HSV
+  input, and a PBR range hint for base colors.
 - Normal-map channel: paint normals with a textured brush or a constant tilt, image normal
   maps in fills (OpenGL or DirectX), Normal or Combine (whiteout) blending per layer, shown
   in the viewport and combined into the exported normal map.
@@ -62,6 +67,9 @@ All notable changes to TexForge are listed here. The format follows
   or cylindrical projection, with a 3D transform and "Fit to mesh") or a procedural pattern
   (noise, cells, fractal noise).
 - Material browser with rendered sphere thumbnails.
+- Ten more procedural patterns (scratches, grunge, bricks, tiles, stripes, dots, cell edges,
+  wood grain, leaks, checker) and six more built-in smart materials. Smart materials can
+  hold paint layers and painted masks.
 - Import texture set: a folder of PBR maps (including packed ORM/MRA, gloss and DirectX
   normals) becomes a fill layer in one undoable step.
 - Smart materials: save fill and adjustment layers as a `.tfmat` in a library and apply them
@@ -83,8 +91,9 @@ All notable changes to TexForge are listed here. The format follows
 - High → low poly normal baking from a loaded high-poly mesh, shown in the viewport, blended
   into the exported normal map and saved with the project. It also bakes high-poly AO,
   curvature and an ID map, and all mesh maps can be exported as 16-bit PNGs.
-- Color ID map from mesh parts, UV islands, file materials or a loaded ID texture, with a
-  "Color ID" view.
+- Color ID map from mesh parts, UV islands, file materials, vertex colors or a loaded ID
+  texture, with a "Color ID" view.
+- Object-space normal, position and vertex color maps in the mesh map export.
 
 ### Viewport
 
@@ -138,12 +147,18 @@ All notable changes to TexForge are listed here. The format follows
   markers, and validation of projects, meshes and images on load.
 - Copy/paste layer shortcuts (Ctrl+C / Ctrl+V).
 - Drop a mesh or a `.tfproj` folder onto the window to open it.
+- Meshes without UVs are unwrapped automatically; File > Auto unwrap UVs… generates new UVs
+  for any mesh. Vertex colors load from OBJ, glTF and FBX, with a Vertex color view.
+- Turntables as animated GIFs.
 
 ### Fixed
 
 - Adjustment layers with a generator applied it twice, so their effect came out squared.
 - The Color selection generator now honors level, contrast, noise and invert.
 - GPU tests could segfault when they created devices in parallel (NVIDIA driver).
+- Two editors running at once no longer make the second one offer crash recovery, and the
+  second one doesn't autosave over the first's recovery file.
+- OBJ material files are copied into the project, so file materials survive a save.
 - Planar fill projections ignored the 2D rotation; spherical projections shimmer less at the
   poles.
 
