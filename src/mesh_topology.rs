@@ -182,6 +182,47 @@ impl Mesh {
         max: [f32; 2],
         visible_only: bool,
     ) -> Vec<u32> {
+        self.faces_in_screen_area(view_proj, eye, size, visible_only, |p| {
+            p[0] >= min[0] && p[0] <= max[0] && p[1] >= min[1] && p[1] <= max[1]
+        })
+    }
+
+    /// Faces whose center projects inside the screen polygon `poly` (pixels, y down, closed
+    /// by its last-to-first edge; even-odd, see `lasso::point_in_polygon`). Otherwise as
+    /// `faces_in_screen_rect`.
+    pub fn faces_in_screen_polygon(
+        &self,
+        view_proj: Mat4,
+        eye: Vec3,
+        size: [f32; 2],
+        poly: &[[f32; 2]],
+        visible_only: bool,
+    ) -> Vec<u32> {
+        self.faces_in_screen_area(view_proj, eye, size, visible_only, |p| crate::lasso::point_in_polygon(p, poly))
+    }
+
+    /// Faces whose UV centroid lies inside the UV-space polygon `poly` (even-odd).
+    pub fn faces_in_uv_polygon(&self, poly: &[[f32; 2]]) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (f, t) in self.indices.as_chunks::<3>().0.iter().enumerate() {
+            let uv = t.map(|k| self.vertices[k as usize].uv);
+            let c = [(uv[0][0] + uv[1][0] + uv[2][0]) / 3.0, (uv[0][1] + uv[1][1] + uv[2][1]) / 3.0];
+            if crate::lasso::point_in_polygon(c, poly) {
+                out.push(f as u32);
+            }
+        }
+        out
+    }
+
+    /// Shared by the screen-space selections: `inside` gets each face center's pixel position.
+    fn faces_in_screen_area(
+        &self,
+        view_proj: Mat4,
+        eye: Vec3,
+        size: [f32; 2],
+        visible_only: bool,
+        inside: impl Fn([f32; 2]) -> bool,
+    ) -> Vec<u32> {
         let mut out = Vec::new();
         for (f, t) in self.indices.as_chunks::<3>().0.iter().enumerate() {
             let c = t.map(|k| Vec3::from(self.vertices[k as usize].pos)).iter().sum::<Vec3>() / 3.0;
@@ -190,9 +231,8 @@ impl Mesh {
                 continue;
             }
             let ndc = clip.truncate() / clip.w;
-            let sx = (ndc.x * 0.5 + 0.5) * size[0];
-            let sy = (0.5 - ndc.y * 0.5) * size[1];
-            if sx < min[0] || sx > max[0] || sy < min[1] || sy > max[1] || !(0.0..=1.0).contains(&ndc.z) {
+            let px = [(ndc.x * 0.5 + 0.5) * size[0], (0.5 - ndc.y * 0.5) * size[1]];
+            if !inside(px) || !(0.0..=1.0).contains(&ndc.z) {
                 continue;
             }
             if visible_only {

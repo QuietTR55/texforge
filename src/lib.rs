@@ -20,6 +20,7 @@ pub mod fbx;
 pub mod fbx_ascii;
 pub mod gltf_export;
 pub mod idmap;
+pub mod lasso;
 pub mod logging;
 pub mod hpbake;
 pub mod mesh;
