@@ -83,6 +83,9 @@ pub(super) struct FillUniform {
     kinds2: [f32; 4],
     /// Procedural kind, scale, contrast, invert of the emissive and opacity sources.
     chan2: [[f32; 4]; 2],
+    /// Image channel select per source (color, roughness, metallic, height, emissive,
+    /// opacity), 0 = luminance, 1..4 = R, G, B, A. Six used, packed in two vec4s.
+    chsel: [[f32; 4]; 2],
 }
 
 /// Rotation matrix for Euler angles in degrees, applied as Z·Y·X to column vectors.
@@ -406,7 +409,9 @@ pub(super) fn fill_uniform(f: &Material, s: &FillSources, images: &BTreeMap<Imag
     let rot = s.rotation.to_radians();
     let mut kinds = [0.0; 6];
     let mut chan = [[0.0; 4]; 6];
+    let mut chsel = [0.0; 8];
     for (i, c) in s.channels().enumerate() {
+        chsel[i] = c.channel.min(4) as f32;
         // An image channel without a usable image falls back to the constant.
         let usable = match c.kind {
             SourceKind::Constant => false,
@@ -437,5 +442,6 @@ pub(super) fn fill_uniform(f: &Material, s: &FillSources, images: &BTreeMap<Imag
         pstretch: [s.stretch[0].max(0.01), s.stretch[1].max(0.01), s.stretch[2].max(0.01), 0.0],
         kinds2: [kinds[4], kinds[5], 0.0, 0.0],
         chan2: [chan[4], chan[5]],
+        chsel: [[chsel[0], chsel[1], chsel[2], chsel[3]], [chsel[4], chsel[5], 0.0, 0.0]],
     }
 }

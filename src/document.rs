@@ -766,11 +766,15 @@ pub struct ChannelSource {
     pub contrast: f32,
     /// Inverts the image or pattern.
     pub invert: bool,
+    /// Image channel for scalar channels: 0 = luminance, 1 = R, 2 = G, 3 = B, 4 = A (packed
+    /// maps such as ORM). Ignored for the color channel and for patterns.
+    #[serde(default)]
+    pub channel: u8,
 }
 
 impl Default for ChannelSource {
     fn default() -> Self {
-        ChannelSource { kind: SourceKind::Constant, image: None, procedural: ProceduralKind::Noise, scale: 8.0, contrast: 1.0, invert: false }
+        ChannelSource { kind: SourceKind::Constant, image: None, procedural: ProceduralKind::Noise, scale: 8.0, contrast: 1.0, invert: false, channel: 0 }
     }
 }
 
