@@ -998,8 +998,8 @@ impl Engine {
                 depth: Some(depth_test(true, wgpu::CompareFunction::Less)),
             }),
             vp_mesh_opaque: viewport::mesh_part_pipeline(&device, &l_vp, &m_vp, "fs_mesh_opaque", None, true, true),
-            vp_glass_back: viewport::mesh_part_pipeline(&device, &l_vp, &m_vp, "fs_mesh_glass", Some(wgpu::Face::Front), false, false),
-            vp_glass_front: viewport::mesh_part_pipeline(&device, &l_vp, &m_vp, "fs_mesh_glass", Some(wgpu::Face::Back), false, false),
+            vp_glass_back: viewport::mesh_part_pipeline(&device, &l_vp, &m_vp, "fs_mesh_glass", Some(wgpu::Face::Front), false, true),
+            vp_glass_front: viewport::mesh_part_pipeline(&device, &l_vp, &m_vp, "fs_mesh_glass", Some(wgpu::Face::Back), false, true),
             vp_wire: make_pipeline_with(
                 &device,
                 PipeDesc {

@@ -269,7 +269,9 @@ fn mesh_out(i: VOut, part: u32) -> MeshOut {
     var glow = vec3<f32>(0.0);
     var o: MeshOut;
     o.color = mesh_color(i, part, &glow);
-    o.glow = vec4<f32>(glow * cam.params.w, 0.0);
+    // Transparent texels add their glow scaled by opacity (the glass passes add, see `mesh_part_pipeline`).
+    let k = select(1.0, o.color.a, part == 2u);
+    o.glow = vec4<f32>(glow * cam.params.w * k, 0.0);
     return o;
 }
 
