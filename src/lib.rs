@@ -4,6 +4,7 @@
 pub use eframe::egui_wgpu::wgpu;
 
 pub mod alpha;
+pub mod brush_preview;
 pub mod anchor_rules;
 pub mod autouv;
 pub mod obj_export;

@@ -2,6 +2,7 @@
 //! `jitter_seed`) and the preset round trip of those fields.
 
 use std::path::Path;
+use texforge::brush_preview::BrushPreview;
 use texforge::camera::OrbitCamera;
 use texforge::document::*;
 use texforge::engine::{Dab, Engine, ViewSettings};
@@ -109,12 +110,54 @@ fn zero_jitter_paints_the_plain_material_color_for_any_seed() {
 
 #[test]
 fn stroke_offsets_clamp_roughness_and_metallic() {
-    // Roughness and metallic are clamped to 0..1 even with a large offset.
-    let Some((mut engine, _doc, ids)) = setup(1) else { return };
-    let brush = Brush { material_jitter: [1.0, 1.0], material: Material { roughness: 0.95, metallic: 0.02, ..Brush::default().material }, ..jitter_brush(3) };
-    stroke(&mut engine, ids[0], &row(), &brush);
-    let solid = solid_colors(&engine, ids[0]);
-    assert!(solid.len() > 100);
+    // Roughness 0.95 + up to +0.5 and metallic 0.02 + up to -0.5 leave the 0..1 range. The B
+    // texture is RGBA8, so out-of-range values saturate to 0 or 255 and must never wrap.
+    let Some((mut engine, _doc, ids)) = setup(3) else { return };
+    let brush = Brush {
+        material_jitter: [1.0, 1.0],
+        material: Material { roughness: 0.95, metallic: 0.02, ..Brush::default().material },
+        ..jitter_brush(3)
+    };
+    let mut rough_top = 0;
+    let mut metal_zero = 0;
+    for &id in &ids {
+        stroke(&mut engine, id, &row(), &brush);
+        let px = engine.read_layer(id).unwrap();
+        let solid: Vec<[u8; 4]> = px.a.chunks(4).zip(px.b.chunks(4)).filter(|(a, _)| a[3] == 255).map(|(_, b)| [b[0], b[1], b[2], b[3]]).collect();
+        assert!(solid.len() > 100, "the stroke must paint the torus");
+        // Uniform within the stroke, so the clamp applies to one value for the whole stroke.
+        let rough: Vec<[u8; 3]> = solid.iter().map(|b| [b[0], b[0], b[0]]).collect();
+        assert!(spread(&rough) <= 2, "roughness must stay one value per stroke");
+        assert!(solid.iter().all(|b| b[1] == solid[0][1]), "metallic must stay one value per stroke");
+        if solid[0][0] >= 254 {
+            rough_top += 1;
+        }
+        if solid[0][1] <= 1 {
+            metal_zero += 1;
+        }
+    }
+    println!("clamped strokes: roughness at 1 in {rough_top}, metallic at 0 in {metal_zero} of 3");
+    assert!(rough_top + metal_zero > 0, "some stroke must hit the clamp, so the offset really reaches the range edge");
+}
+
+#[test]
+fn stroke_preview_paints_grows_with_size_and_is_repeatable() {
+    let Ok((device, queue, _)) = texforge::headless_device() else {
+        eprintln!("no GPU adapter, skipping");
+        return;
+    };
+    let mut preview = BrushPreview::new(device, queue);
+    let small = Brush { radius: 8.0, hardness: 1.0, flow: 1.0, ..Brush::default() };
+    let big = Brush { radius: 16.0, ..small };
+    let a = preview.render(&small, None).unwrap();
+    let b = preview.render(&big, None).unwrap();
+    let c = preview.render(&small, None).unwrap();
+    let painted = |img: &image::RgbaImage| img.pixels().filter(|p| p[3] > 0).count();
+    let (pa, pb) = (painted(&a), painted(&b));
+    println!("preview painted texels: small {pa}, big {pb}");
+    assert!(pa > 1000, "the preview must show the stroke");
+    assert!(pb > pa * 3 / 2, "a bigger brush must paint a bigger area");
+    assert_eq!(a.as_raw(), c.as_raw(), "identical brushes must give identical previews");
 }
 
 #[test]

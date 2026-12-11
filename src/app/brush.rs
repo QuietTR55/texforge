@@ -4,7 +4,24 @@
 use super::*;
 use texforge::engine::brush::{StencilImage, StencilParams};
 use texforge::presets::{self, AlphaRef, BrushPreset};
+use texforge::brush_preview::BrushPreview;
 use texforge::symmetry_overlay;
+use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
+
+/// The brush panel's stroke preview: re-rendered when the brush changes, at most every 150 ms.
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(150);
+/// Shown size of the preview in points.
+const PREVIEW_SHOWN: f32 = 160.0;
+
+#[derive(Default)]
+pub struct PreviewUi {
+    renderer: Option<BrushPreview>,
+    tex: Option<egui::TextureHandle>,
+    /// Hash of the brush the texture shows; `None` before the first render.
+    shown: Option<u64>,
+    last: Option<Instant>,
+}
 
 /// Longest side of the stencil preview drawn over the viewport.
 const PREVIEW_SIDE: usize = 512;
@@ -47,6 +64,7 @@ pub struct BrushUi {
     current_preset: String,
     stencil: Option<StencilUi>,
     clone: Option<CloneSource>,
+    preview: PreviewUi,
     pub(super) clone_aligned: bool,
 }
 
@@ -62,6 +80,7 @@ impl BrushUi {
             current_preset: String::new(),
             stencil: None,
             clone: None,
+            preview: PreviewUi::default(),
             clone_aligned: false,
         }
     }
@@ -260,6 +279,35 @@ impl TexForgeApp {
         }
     }
 
+    /// The stroke preview at the top of the brush panel.
+    pub(super) fn brush_preview_ui(&mut self, ui: &mut egui::Ui) {
+        let key = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            format!("{:?}", self.brush).hash(&mut h);
+            self.brush_alpha.as_ref().map(|a| a.name.clone()).hash(&mut h);
+            h.finish()
+        };
+        if self.bx.preview.shown != Some(key) {
+            let due = self.bx.preview.last.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL);
+            if due {
+                let (device, queue) = (self.render_state.device.clone(), self.render_state.queue.clone());
+                let renderer = self.bx.preview.renderer.get_or_insert_with(|| BrushPreview::new(device, queue));
+                if let Ok(img) = renderer.render(&self.brush, self.brush_alpha.as_ref()) {
+                    let size = [img.width() as usize, img.height() as usize];
+                    let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                    self.bx.preview.tex = Some(ui.ctx().load_texture("brush-preview", color, egui::TextureOptions::LINEAR));
+                }
+                self.bx.preview.shown = Some(key);
+                self.bx.preview.last = Some(Instant::now());
+            } else {
+                ui.ctx().request_repaint_after(PREVIEW_INTERVAL);
+            }
+        }
+        if let Some(tex) = &self.bx.preview.tex {
+            ui.image((tex.id(), Vec2::splat(PREVIEW_SHOWN)));
+        }
+    }
+
     pub(super) fn brush_extras_ui(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Pressure & flow").show(ui, |ui| {
             egui::Grid::new("pressure_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
@@ -283,6 +331,7 @@ impl TexForgeApp {
             ui.label(RichText::new(format!("Pen pressure now: {:.2} (a mouse always reports 1.00)", self.bx.pressure)).weak());
         });
         egui::CollapsingHeader::new("Variation").show(ui, |ui| {
+            self.brush_preview_ui(ui);
             ui.label(RichText::new("Each stroke draws one random offset, so a stroke stays even while strokes differ.").small().weak());
             egui::Grid::new("variation_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                 ui.label("Hue");
