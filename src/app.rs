@@ -74,6 +74,8 @@ fn is_mesh_file(p: &std::path::Path) -> bool {
 
 mod brush;
 use brush::BrushUi;
+mod pathtool;
+use pathtool::PathUi;
 
 pub struct TexForgeApp {
     engine: Engine,
@@ -83,6 +85,7 @@ pub struct TexForgeApp {
     brush_alpha: Option<BrushAlpha>,
     /// Presets, pen pressure, stencil and clone state (`app/brush.rs`).
     bx: BrushUi,
+    pathtool: PathUi,
     rng: Rng,
     tool: Tool,
     target: PaintTarget,
@@ -199,6 +202,7 @@ impl TexForgeApp {
             brush: Brush::default(),
             brush_alpha: None,
             bx: BrushUi::new(),
+            pathtool: PathUi::default(),
             rng: Rng(0x2545_F491_4F6C_DD1D),
             tool: Tool::Paint,
             target: PaintTarget::Content,
@@ -780,6 +784,10 @@ impl TexForgeApp {
                     self.tool = Tool::Blur;
                     self.picking = false;
                 }
+                Action::PathTool => {
+                    self.tool = Tool::Path;
+                    self.picking = false;
+                }
                 Action::ToggleMask => {
                     self.target = match self.target {
                         PaintTarget::Content => PaintTarget::Mask,
@@ -1117,6 +1125,8 @@ impl TexForgeApp {
                 .on_hover_text("Drags the layer's existing content along the stroke");
             ui.selectable_value(&mut self.tool, Tool::Blur, "Blur (J)")
                 .on_hover_text("Softens the layer's existing content under the stroke");
+            ui.selectable_value(&mut self.tool, Tool::Path, "Path (P)")
+                .on_hover_text("Click points on the model or in the UV view, then Enter paints a smooth stroke along them");
             ui.toggle_value(&mut self.picking, "Eyedropper (I)")
                 .on_hover_text("Click the model to copy its color, roughness and metallic into the brush");
         });
@@ -1133,6 +1143,7 @@ impl TexForgeApp {
                     ui.add(egui::Slider::new(&mut self.brush.blur_radius, 0.5..=40.0)).on_hover_text("In texels at 1024 px; scales with the resolution");
                 });
             }
+            Tool::Path => self.path_panel(ui),
             _ => {}
         }
         self.fill_panel(ui);
@@ -1599,7 +1610,12 @@ impl TexForgeApp {
         let id_picking = self.id_pick_input(&ctx, &resp, rect, hover_pos, (px_w, px_h));
         self.uv_island_hover_3d(hover_pos.map(to_px).map(|p| [p.x, p.y]), (px_w, px_h));
         let fill_active = id_picking || self.fill_input(&ctx, &resp, rect, hover_pos, (px_w, px_h));
-        let press_pos = press_pos.filter(|_| !fill_active);
+        let path_mode = self.tool == Tool::Path && !stencil_edit;
+        if path_mode {
+            let hover_px = hover_pos.map(to_px).map(|p| [p.x, p.y]);
+            self.path_viewport_input(&resp, &pointer, hover_px, alt, [px_w as f32, px_h as f32], ppp);
+        }
+        let press_pos = press_pos.filter(|_| !fill_active && !path_mode);
         let press_pos = self.clone_source_click(press_pos, ctx.input(|i| i.modifiers.command), rect, ppp);
         if let (true, Some(p)) = (self.pick_sym_center, press_pos) {
             self.pick_symmetry_center(to_px(p), px_w as f32, px_h as f32);
@@ -1649,6 +1665,9 @@ impl TexForgeApp {
             }
         }
         self.sync_stencil(ppp);
+        if self.path_take_request(false) {
+            self.path_paint_3d([px_w as f32, px_h as f32], ppp);
+        }
         if !self.pending_dabs.is_empty() {
             let dabs = std::mem::take(&mut self.pending_dabs);
             self.engine.stroke_dabs(&dabs, &self.brush, self.tool);
@@ -1683,6 +1702,9 @@ impl TexForgeApp {
         self.fill_overlay(&painter);
         self.stencil_overlay(&painter, rect, false);
         self.symmetry_overlay(&painter, rect);
+        if self.tool == Tool::Path {
+            self.path_overlay_3d(&painter, rect, ppp, [px_w as f32, px_h as f32]);
+        }
         if self.tool == Tool::Clone {
             self.clone_overlay(&painter, rect, ppp, hover_pos);
         }
@@ -1710,6 +1732,7 @@ impl TexForgeApp {
                     Tool::Clone => Color32::from_rgb(120, 200, 255),
                     Tool::Smudge => Color32::from_rgb(160, 255, 160),
                     Tool::Blur => Color32::from_rgb(255, 220, 120),
+                    Tool::Path => Color32::from_rgb(255, 160, 255),
                 };
                 painter.circle_stroke(p, self.brush.radius, Stroke::new(1.2, col));
                 painter.circle_stroke(p, self.brush.radius * self.brush.hardness.max(0.02), Stroke::new(1.0, col.gamma_multiply(0.4)));
@@ -1819,6 +1842,7 @@ impl eframe::App for TexForgeApp {
         let ctx = ui.ctx().clone();
         if self.confirm.is_none() && self.recovery_offer.is_none() {
             self.handle_dropped_files(&ctx);
+            self.path_hotkeys(&ctx);
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             self.commit_layer_edit();

@@ -1001,6 +1001,9 @@ pub enum Tool {
     Smudge,
     /// Averages the layer's current content under the stroke (`engine::smudge`).
     Blur,
+    /// Places points on the model or the 2D view and paints a smooth stroke along them
+    /// (`app::pathtool`, `path_curve`).
+    Path,
 }
 
 impl Tool {
@@ -1012,6 +1015,7 @@ impl Tool {
             Tool::Clone => "Clone stroke",
             Tool::Smudge => "Smudge",
             Tool::Blur => "Blur",
+            Tool::Path => "Path",
         }
     }
 }

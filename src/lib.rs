@@ -22,6 +22,7 @@ pub mod hpbake;
 pub mod mesh;
 pub mod mesh_maps;
 pub mod mesh_topology;
+pub mod path_curve;
 pub mod presets;
 pub mod robust;
 pub mod prefs;
