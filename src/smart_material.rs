@@ -387,11 +387,11 @@ fn resample_pairs(data: &[u8], from: u32, to: u32) -> Vec<u8> {
         return data.to_vec();
     }
     let pair = |v: usize, a: usize| -> Vec<u8> {
-        let two: Vec<u8> = data.chunks_exact(4).flat_map(|t| [t[v], t[a]]).collect();
+        let two: Vec<u8> = data.as_chunks::<4>().0.iter().flat_map(|t| [t[v], t[a]]).collect();
         resample_square(&two, from, to, 2, Some(1))
     };
     let (rough, metal) = (pair(0, 2), pair(1, 3));
-    rough.chunks_exact(2).zip(metal.chunks_exact(2)).flat_map(|(r, m)| [r[0], m[0], r[1], m[1]]).collect()
+    rough.as_chunks::<2>().0.iter().zip(metal.as_chunks::<2>().0).flat_map(|(r, m)| [r[0], m[0], r[1], m[1]]).collect()
 }
 
 /// The color a smart material is shown with: the topmost fill layer that covers everything,
