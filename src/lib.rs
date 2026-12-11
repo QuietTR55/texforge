@@ -36,6 +36,7 @@ pub mod project;
 pub mod shortcuts;
 pub mod symmetry_overlay;
 pub mod smart_material;
+pub mod smart_mask;
 pub mod thumbs;
 pub mod texset_import;
 pub mod turntable;
