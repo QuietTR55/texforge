@@ -288,7 +288,10 @@ fn decode_pixels(sp: &SmartPixels, res: u32) -> Result<LayerPixels> {
         // Textures with a coverage or alpha channel are resampled premultiplied (see
         // `resample_f32`); the height is kept as f32 until it is packed back into f16.
         let data = match t.name.as_str() {
-            "a" | "b" | "e" | "n" => resample_square(&img.to_rgba8().into_raw(), from, res, 4, Some(3)),
+            "a" | "e" | "n" => resample_square(&img.to_rgba8().into_raw(), from, res, 4, Some(3)),
+            // B holds two values with their own coverage: roughness (r, coverage b) and
+            // metallic (g, coverage a), resampled as two pairs.
+            "b" => resample_pairs(&img.to_rgba8().into_raw(), from, res),
             "h" => {
                 let src: Vec<f32> = img.to_luma_alpha16().into_raw().iter().map(|v| *v as f32 / 65535.0).collect();
                 let h = if from == res { src } else { resample_f32(&src, from, res, 2, Some(1)) };
@@ -367,8 +370,6 @@ fn resample_square(data: &[u8], from: u32, to: u32, channels: usize, alpha: Opti
     resample_f32(&src, from, to, channels, alpha).iter().map(|v| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8).collect()
 }
 
-/// The color a smart material is shown with: the topmost fill layer that covers everything,
-/// or failing that the lowest fill layer.
 /// A copy of `layer` without anchor references (the primary generator's and every stack
 /// entry's `anchor_layer`).
 fn strip_anchors(mut layer: Layer) -> Layer {
@@ -379,6 +380,22 @@ fn strip_anchors(mut layer: Layer) -> Layer {
     layer
 }
 
+/// Resamples a B texture (roughness, metallic, roughness coverage, metallic coverage): each
+/// value is premultiplied by its own coverage, not by the texel's last channel.
+fn resample_pairs(data: &[u8], from: u32, to: u32) -> Vec<u8> {
+    if from == to {
+        return data.to_vec();
+    }
+    let pair = |v: usize, a: usize| -> Vec<u8> {
+        let two: Vec<u8> = data.chunks_exact(4).flat_map(|t| [t[v], t[a]]).collect();
+        resample_square(&two, from, to, 2, Some(1))
+    };
+    let (rough, metal) = (pair(0, 2), pair(1, 3));
+    rough.chunks_exact(2).zip(metal.chunks_exact(2)).flat_map(|(r, m)| [r[0], m[0], r[1], m[1]]).collect()
+}
+
+/// The color a smart material is shown with: the topmost fill layer that covers everything,
+/// or failing that the lowest fill layer.
 fn default_swatch(layers: &[Layer]) -> [f32; 3] {
     let fills = || layers.iter().filter(|l| l.kind == LayerKind::Fill);
     fills()

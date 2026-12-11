@@ -29,8 +29,11 @@ fn painted_edges_resample_smoothly_and_flat_areas_keep_their_color() {
             let i = (y * n + x) * 4;
             if x == 20 || x == 21 {
                 px.a[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
+                // Roughness 0.8 painted, metallic not (its coverage stays 0).
+                px.b[i..i + 4].copy_from_slice(&[204, 0, 255, 0]);
             } else {
                 px.a[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
+                px.b[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
             }
         }
     }
@@ -53,6 +56,16 @@ fn painted_edges_resample_smoothly_and_flat_areas_keep_their_color() {
     assert!(partial.len() >= 2, "the edges should be smooth, not hard");
     // Inside the line the colour is exact (premultiplied averaging of identical texels).
     assert_eq!(at(84), [255, 0, 0, 255], "fully painted texel keeps its colour");
+    // Roughness keeps its own coverage even though metallic has none.
+    let b = |x: usize| {
+        let i = (128 * m + x) * 4;
+        [out.b[i], out.b[i + 1], out.b[i + 2], out.b[i + 3]]
+    };
+    assert_eq!(b(84), [204, 0, 255, 0], "roughness survives without metallic coverage");
+    for &x in &partial {
+        let p = b(x);
+        assert!(p[2] > 0 && (p[0] as i32 - 204).abs() <= 2, "roughness edge texel {x}: {p:?}");
+    }
     // Along the edge the colour stays red: no darkening from the transparent neighbours.
     for &x in &partial {
         let p = at(x);
