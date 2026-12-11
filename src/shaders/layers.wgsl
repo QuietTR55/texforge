@@ -512,7 +512,7 @@ fn thumb_tap(frag: vec2<f32>, i: i32, j: i32, dims: vec2<u32>) -> vec2<i32> {
     return tex_clamp(vec2<i32>(floor(uv * vec2<f32>(dims))), dims);
 }
 
-fn checker(frag: vec2<f32>) -> vec3<f32> {
+fn thumb_checker(frag: vec2<f32>) -> vec3<f32> {
     let c = (u32(frag.x / 6.0) + u32(frag.y / 6.0)) % 2u;
     return vec3<f32>(select(0.34, 0.5, c == 0u));
 }
@@ -520,7 +520,7 @@ fn checker(frag: vec2<f32>) -> vec3<f32> {
 // Color of a paint layer over a checkerboard, or a fill layer's color.
 @fragment
 fn fs_thumb_color(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let bg = checker(frag.xy);
+    let bg = thumb_checker(frag.xy);
     if (lu.params.x > 0.5 && lu.fill_vals.w < 0.5) {
         let c = select(vec3<f32>(0.5), lu.fill_color.rgb, lu.fill_color.a > 0.5);
         return vec4<f32>(c, 1.0);

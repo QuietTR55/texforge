@@ -132,13 +132,15 @@ struct GenUniform {
     /// The extra effects of the mask stack (`MaskEffect`), one `ENT_ROWS` block each:
     /// 0: mode, level, contrast, invert · 1: noise scale, noise amount, op, opacity ·
     /// 2: axis xyz, range · 3: light xyz, wrap · 4: offset, edge width, AO influence,
-    /// enabled · 5: anchor valid, anchor source.
+    /// enabled · 5: anchor valid, anchor source · 6: pattern kind, scale, UV projection.
     ents: [[[f32; 4]; ENT_ROWS]; MASK_STACK_MAX],
     /// The primary generator's anchor: x = valid, y = source (same layout as `ents[..][5]`).
     anchor: [f32; 4],
+    /// The primary generator's pattern (same layout as `ents[..][6]`).
+    pattern: [f32; 4],
 }
 
-const ENT_ROWS: usize = 6;
+const ENT_ROWS: usize = 7;
 
 /// The world-space rows (axis, light, gradient/edge/AO params) of `w`, normalized the way the
 /// shader expects them.
@@ -164,7 +166,13 @@ fn entry_rows(g: &GeneratorParams, w: &WorldGenParams, op: MaskOp, opacity: f32,
         light,
         [params[0], params[1], params[2], enabled as u32 as f32],
         [anchor_ok as u32 as f32, w.anchor_source.index() as f32, 0.0, 0.0],
+        pattern_row(w),
     ]
+}
+
+/// Pattern generator parameters (kind, scale, UV projection) of `w`.
+fn pattern_row(w: &WorldGenParams) -> [f32; 4] {
+    [w.pattern.index() as f32, w.pattern_scale.max(0.01), w.pattern_uv as u32 as f32, 0.0]
 }
 
 /// Whether the layer's anchor is read through the height (H) texture. Only one anchor texture is
@@ -213,6 +221,7 @@ impl GenUniform {
             select: [count as f32, cs.tolerance.max(0.0), cs.soft.max(0.0), 0.0],
             ents,
             anchor: [primary_ok as u32 as f32, layer.world.anchor_source.index() as f32, 0.0, 0.0],
+            pattern: pattern_row(&layer.world),
         }
     }
 }

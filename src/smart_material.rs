@@ -11,7 +11,7 @@
 //! `pixels` and load as before.
 
 use crate::document::{
-    ChannelSource, Document, GeneratorParams, ImageId, Layer, LayerId, LayerKind, MaskGenerator, Material, ProceduralKind,
+    ChannelSource, Document, GeneratorParams, ImageId, Layer, LayerId, LayerKind, MaskGenerator, Material, ProceduralKind, WorldGenParams,
     SourceKind,
 };
 use crate::engine::{Engine, LayerPixels};
@@ -517,6 +517,14 @@ fn gen(mut l: Layer, mode: MaskGenerator, level: f32, contrast: f32, noise_scale
     l
 }
 
+/// A layer whose mask is a procedural pattern (`MaskGenerator::Pattern`): UV or object-space
+/// projection at `scale`, optionally inverted.
+fn pattern_mask(mut l: Layer, kind: ProceduralKind, scale: f32, uv: bool, contrast: f32, invert: bool) -> Layer {
+    l.generator = GeneratorParams { mode: MaskGenerator::Pattern, level: 0.5, contrast, noise_scale: 6.0, noise_amount: 0.0, invert };
+    l.world = WorldGenParams { pattern: kind, pattern_scale: scale, pattern_uv: uv, ..Default::default() };
+    l
+}
+
 fn opacity(mut l: Layer, o: f32) -> Layer {
     l.opacity = o;
     l
@@ -632,9 +640,11 @@ pub fn builtin() -> Vec<SmartMaterial> {
     let mut brick_color = fill(d, "Brick color", [0.55, 0.22, 0.14], 0.8, 0.0);
     brick_color.fill.enabled = [true, false, false, false];
     brick_color.sources.channels[0] = pattern(ProceduralKind::Bricks, 12.0, 1.0);
+    let mortar = pattern_mask(fill(d, "Mortar color", [0.74, 0.73, 0.7], 0.95, 0.0), ProceduralKind::Bricks, 12.0, true, 0.9, true);
     let layers = vec![
         fill(d, "Mortar", [0.5, 0.48, 0.45], 0.95, 0.0),
         brick_color,
+        mortar,
         rough_pattern(d, "Brick roughness", 0.75, pattern(ProceduralKind::Grunge, 5.0, 1.2), 0.4),
         bump_pattern(d, "Brick and mortar relief", pattern(ProceduralKind::Bricks, 12.0, 1.2), 1.0),
         gen(opacity(fill(d, "Edge chips", [0.6, 0.58, 0.55], 0.9, 0.0), 1.0), Edges, 0.6, 0.6, 12.0, 0.4),
@@ -677,13 +687,13 @@ pub fn builtin() -> Vec<SmartMaterial> {
     ];
     out.push(smart("Scratched steel", "Brushed steel with fine random scratches, bright edges and oil in the cavities.", [0.62, 0.63, 0.65], layers));
 
-    let mut rust_runs = fill(d, "Rust runs", [0.5, 0.2, 0.07], 0.9, 0.0);
-    rust_runs.fill.enabled = [true, false, false, false];
-    rust_runs.sources.channels[0] = pattern(ProceduralKind::Leaks, 12.0, 1.0);
+    // Rust is a mask over clean iron: streaks from the Leaks pattern, flakes from Grunge.
+    let rust_runs = pattern_mask(fill(d, "Rust runs", [0.5, 0.2, 0.07], 0.9, 0.0), ProceduralKind::Leaks, 12.0, true, 0.9, false);
+    let rust_flakes = pattern_mask(fill(d, "Rust flakes", [0.45, 0.2, 0.09], 0.85, 0.0), ProceduralKind::Grunge, 9.0, true, 0.9, false);
     let layers = vec![
         fill(d, "Iron", [0.4, 0.41, 0.43], 0.55, 1.0),
         opacity(rust_runs, 0.85),
-        gen(fill(d, "Rust flakes", [0.45, 0.2, 0.09], 0.85, 0.0), Noise, 0.5, 0.7, 9.0, 0.0),
+        rust_flakes,
         rough_pattern(d, "Rust roughness", 0.8, pattern(ProceduralKind::Grunge, 6.0, 1.0), 0.5),
         opacity(gen(fill(d, "Grime streaks", [0.08, 0.06, 0.04], 0.95, 0.0), Cavity, 0.5, 0.5, 10.0, 0.3), 0.6),
     ];
@@ -692,9 +702,11 @@ pub fn builtin() -> Vec<SmartMaterial> {
     let mut tile_color = fill(d, "Tile glaze", [0.86, 0.9, 0.92], 0.1, 0.0);
     tile_color.fill.enabled = [true, false, false, false];
     tile_color.sources.channels[0] = pattern(ProceduralKind::Tiles, 18.0, 1.0);
+    let grout = pattern_mask(fill(d, "Grout color", [0.8, 0.79, 0.76], 0.85, 0.0), ProceduralKind::Tiles, 18.0, true, 0.9, true);
     let layers = vec![
         fill(d, "Grout", [0.72, 0.72, 0.7], 0.85, 0.0),
         tile_color,
+        grout,
         rough_pattern(d, "Grout and glaze roughness", 0.1, inverted(pattern(ProceduralKind::Tiles, 18.0, 1.0)), 1.0),
         bump_pattern(d, "Tile edges", pattern(ProceduralKind::Tiles, 18.0, 1.0), 0.6),
         opacity(gen(fill(d, "Grout grime", [0.25, 0.25, 0.24], 0.9, 0.0), Cavity, 0.5, 0.5, 10.0, 0.3), 0.5),
