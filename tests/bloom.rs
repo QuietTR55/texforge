@@ -113,16 +113,36 @@ fn vignette_darkens_corners_more_than_the_center() {
 
 #[test]
 fn transparent_beauty_shot_keeps_corner_alpha_with_bloom() {
-    let Some((mut engine, mut doc, _)) = setup([6.0, 3.0, 0.5]) else { return };
+    // Emissive within the editor's 0..1 range, default bloom, a viewport-sized image: the glow
+    // fades out well before the corners, which stay transparent. (At 192 px the five-level
+    // bloom chain spans the whole frame.)
+    let Some((mut engine, mut doc, _)) = setup([1.0, 0.5, 0.1]) else { return };
     let cam = camera(&engine);
-    let glow = ViewSettings { bloom: true, bloom_intensity: 2.0, bloom_radius: 3.0, vignette: 0.3, ..ViewSettings::default() };
-    let img = engine.render_viewport_image_with(&cam, W, H, &glow, true);
-    for (x, y) in [(0, 0), (W - 1, 0), (0, H - 1), (W - 1, H - 1)] {
-        assert_eq!(img.get_pixel(x, y)[3], 0, "corner ({x},{y}) must stay transparent");
+    let glow = ViewSettings { bloom: true, vignette: 0.3, ..ViewSettings::default() };
+    let (bw, bh) = (768, 768);
+    let big = engine.render_viewport_image_with(&cam, bw, bh, &glow, true);
+    for (x, y) in [(0, 0), (bw - 1, 0), (0, bh - 1), (bw - 1, bh - 1)] {
+        assert_eq!(big.get_pixel(x, y)[3], 0, "corner ({x},{y}) must stay transparent: {:?}", big.get_pixel(x, y).0);
     }
+    doc.layers[0].fill.emissive = [6.0, 3.0, 0.5];
+    engine.composite(&doc);
+    let img = engine.render_viewport_image_with(&cam, W, H, &glow, true);
     let mesh_alpha = img.pixels().filter(|p| p[3] == 255).count();
     println!("transparent beauty shot: {mesh_alpha} opaque pixels");
     assert!(mesh_alpha > 500, "the mesh must stay opaque");
+    // Strong, wide bloom reaches the background: there the glow raises alpha, so it survives
+    // compositing (a glow pixel's alpha covers its brightest channel).
+    let strong = ViewSettings { bloom: true, bloom_intensity: 2.0, bloom_radius: 3.0, ..ViewSettings::default() };
+    let img = engine.render_viewport_image_with(&cam, W, H, &strong, true);
+    let mut glowing = 0;
+    for p in img.pixels() {
+        let m = p[0].max(p[1]).max(p[2]);
+        if m > 8 {
+            glowing += 1;
+            assert!(p[3] as i32 >= m as i32 - 2, "glow pixel {:?} has too little alpha", p.0);
+        }
+    }
+    assert!(glowing > 1000, "strong bloom should light the background: {glowing}");
     // Drawing again afterwards still works with the same engine.
     doc.layers[0].fill.emissive = [0.0; 3];
     engine.composite(&doc);
