@@ -260,9 +260,6 @@ pub fn mesh_from_tree(root: &Node) -> Result<Mesh> {
     if vertices.is_empty() {
         bail!("FBX contains no mesh geometry");
     }
-    if missing_uvs {
-        bail!("the FBX mesh has no UVs. Unwrap the mesh before painting.");
-    }
     let any_colors = colors.iter().any(Option::is_some);
     let mut m = Mesh::new(String::new(), vertices, indices);
     if missing_normals {
@@ -270,6 +267,11 @@ pub fn mesh_from_tree(root: &Node) -> Result<Mesh> {
     }
     if any_colors {
         m.set_colors(colors.into_iter().map(|c| c.unwrap_or([1.0; 3])).collect());
+    }
+    // Without UVs the mesh is unwrapped (after the colors, which the unwrap carries along).
+    if missing_uvs {
+        m = crate::autouv::unwrap(&m, &crate::autouv::UnwrapOptions::default());
+        m.uvs_generated = true;
     }
     Ok(m)
 }

@@ -551,14 +551,15 @@ fn fbx_loads_triangulated_polygons_uvs_and_node_transforms() {
     let m = Mesh::load(&path).unwrap();
     assert!(m.vertices.iter().all(|v| v.normal[1] > 0.99), "normal {:?}", m.vertices[0].normal);
 
-    // No UVs -> a clear error rather than a broken mesh.
+    // No UVs -> the UVs are generated (autouv) and the mesh flags it.
     let mut f = fbx_builder::Fbx::new();
     f.model(10, 0, [0.0; 3], [0.0; 3], [1.0; 3]);
     f.quad(20, 10, false);
     let path = dir.join("nouv.fbx");
     f.write(&path);
-    let err = Mesh::load(&path).err().unwrap().to_string();
-    assert!(err.contains("UV"), "{err}");
+    let m = Mesh::load(&path).expect("FBX without UVs should load with generated UVs");
+    assert!(m.uvs_generated);
+    assert!(m.vertices.iter().all(|v| v.uv.iter().all(|c| (0.0..=1.0).contains(c))));
 
     // Not an FBX at all.
     std::fs::write(dir.join("junk.fbx"), b"nope").unwrap();
