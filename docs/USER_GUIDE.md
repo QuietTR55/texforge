@@ -512,6 +512,9 @@ Painting and polygon fill are undoable too.
 Undo history is capped by memory. The default is 1.5 GB of GPU memory. Change it in
 Preferences (see [Preferences](#preferences)).
 
+**Edit > History** (Ctrl+H) lists every step by name, newest at the bottom. Click a step to
+undo or redo back to it; the steps after it stay available until you change something.
+
 <!-- screenshot: a folder expanded with three member layers and a mask generator open -->
 
 ---
@@ -541,8 +544,9 @@ Under **Images & patterns** (collapsed by default):
 
 - **Image**: choose a loaded image from the list, or **Load…** to add one. The image is
   stored in the project. Colors are used as stored (sRGB).
-- **Projection**: **UV** or **Triplanar**. Triplanar has no seams. UV follows the mesh's UV layout
-  and shows seams for patterns.
+- **Projection**: **UV**, **Triplanar**, **Planar**, **Spherical** or **Cylindrical**.
+  Triplanar has no seams. UV follows the mesh's UV layout and shows seams for patterns. The
+  last three have a 3D center, rotation and stretch, and **Fit to mesh**.
 - **Tiling**, **Scale**, **Blend sharpness** (Triplanar), **Offset**, **Rotation** (-180° to 180°).
 - **Procedural** patterns: **Noise**, **Cells**, **Fractal noise**, with a **Scale** and a
   **Contrast**. A pattern darkens the fill color.
@@ -551,8 +555,21 @@ Under **Images & patterns** (collapsed by default):
 **Copy to brush** (in the fill section of the Layers panel) copies the fill and its
 sources into the brush, so you can paint with it.
 
-Fill layers have no normal-map channel. Normals come from height, and from the high-poly
-normal bake if you made one.
+**Normal** takes a tangent-space normal map from an image (it has no constant or pattern).
+**Strength** scales the tilt, and **DirectX (flip green)** is for maps made for DirectX
+(+Y down). Each layer blends its normal with the **Normal** blend mode (replace, by the
+mask) or **Combine** (adds detail on top, whiteout). Normals from height and from the
+high-poly bake are still added on top in the viewport and the exported normal map.
+
+### Importing a texture set
+
+**File > Import texture set (folder)…** reads a folder of PBR maps, such as a download from
+a material library, and lists the sets it found by name; **Import texture set (file)…**
+picks one map and imports its set. Importing one adds
+a fill layer above the selected layer (one undo step). Maps are recognized by their names:
+base color / albedo / diffuse, roughness (or gloss, inverted), metallic, height /
+displacement, normal (`NormalDX` / `nor_dx` are flipped for DirectX), emissive, opacity,
+and packed ORM or MRA maps. Ambient occlusion and specular maps are skipped.
 
 ### Smart materials
 
@@ -748,6 +765,19 @@ between sessions. The turntable is not.
 
 Dragging an `.hdr` or `.exr` file onto the window also loads it as the environment.
 
+### Post effects
+
+Under **Post effects**:
+
+- **Bloom** > **Glow from emissive and bright areas**, with **Threshold**, **Intensity** and
+  **Radius**. Emissive surfaces glow around their edges.
+- **Vignette** darkens the corners (**amount**, **Softness**).
+- **Contrast**, **Saturation**, **Temperature** and **Tint** grade the image.
+
+The viewport's **Emissive** intensity (0 to 16) brightens emissive surfaces without changing
+what you painted. Post effects also apply to screenshots and beauty shots; in a beauty shot
+with a transparent background, the glow keeps its alpha so it survives compositing.
+
 <!-- screenshot: the viewport with a ground plane, shadows on and the Environment & tone section open -->
 
 ---
@@ -805,6 +835,12 @@ File name tokens: `$project`, `$mesh`, `$map`, `$convention`, `$size`. The defau
   seams.
 - **Normal map**: **OpenGL (Y+)** or **DirectX (Y−)**, the green-channel convention. Choose the
   one your engine expects. The **Unreal Engine** preset selects DirectX.
+- **Emissive intensity** (0 to 16) multiplies the emissive map. EXR keeps values above 1;
+  PNG and TGA clip at 1; the glTF export stores it as the emissive strength.
+- **Opacity in base color alpha** writes opacity into the alpha of the base color file.
+- **glTF** > **Original scale** writes the model in the units of the source file (otherwise
+  the normalized size TexForge works in). The glTF base color alpha is always the opacity,
+  with the alpha mode (opaque, mask or blend) chosen from what you painted.
 
 ### Exporting
 
@@ -991,6 +1027,7 @@ The **Help > Controls** window lists the same keys.
 |---|---|---|
 | Project (`.spp`) | Project (`.tfproj` folder) | A folder with JSON, the mesh and PNGs |
 | Texture set | One material per mesh | There are no texture sets yet (see below) |
+| Import a material (texture set) | **File > Import texture set** | Becomes a fill layer |
 | Mesh import | **File > New project…**, **Replace mesh** | OBJ, glTF/GLB, FBX |
 | Paint layer | Paint layer | Color, roughness, metallic, height and a mask |
 | Fill layer | Fill layer | Constant, image or procedural source per channel |
@@ -1028,12 +1065,8 @@ These features are missing or unfinished. The project's roadmap is in `TODO.md`.
 - **Texture sets and multiple materials per mesh.** A project has one material for the whole
   mesh. There are no separate sets.
 - **UDIMs.** Not supported.
-- **Emissive and opacity channels.** Planned, not implemented.
-- **Anchors** exist, but the project's TODO.md still lists them as next. Check the release
-  notes before relying on them for a production project.
-- **Normal-map channel in the composite.** Fill layers do not carry their own normal map.
-- **High-poly AO, curvature and ID bakes.** The high-poly section of the bake window has these
-  options, but TODO.md lists them as not done. Treat them as experimental.
+- **Stacked anchors with different sources.** Extra Anchor generators on one mask must read
+  the same kind of source (alpha/luminance or height) as the first one.
 - **Dirty-rect painting** (faster 4096² strokes) is not done, so large strokes at 4096² can be slow.
 
 Also note:

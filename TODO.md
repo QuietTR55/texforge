@@ -70,6 +70,15 @@ import, mipmapped viewport sampling, export presets dialog, 21 tests.
 - [x] Color selection levels, merge down onto fills, inherited folder locks, nesting cap
 - [x] Fix: parallel GPU device creation segfaulted the NVIDIA driver in tests
 
+2026-12-11, sixth batch (5 feature branches, 345 tests):
+- [x] Normal-map channel in layers: painting, image fills (DirectX flip), Normal/Combine
+      blending, viewport, export
+- [x] History window with named steps (Ctrl+H)
+- [x] Post effects: bloom, vignette, color grading
+- [x] Import PBR texture sets as fill layers (normal maps included)
+- [x] glTF opacity and alpha mode, emissive strength, original-scale switch; emissive
+      intensity; planar rotation
+
 ## Needs a human
 
 Nobody has clicked through any of the new UI. Engine-side behavior is covered by tests; the
@@ -109,6 +118,10 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
       fill editors, projection controls and "Fit to mesh", symmetry guides, the new
       shortcuts, "Export model as glTF…" opened in Blender (check the normal map's
       handedness and that textures aren't flipped).
+- [ ] Sixth batch: History window (click steps, Ctrl+H); Viewport post section (bloom on a
+      glowing model, vignette, grading); File > Import texture set on a real download
+      (Poly Haven / ambientCG, OpenGL and DirectX normals); painting normals with a textured
+      brush and the Normal view; glTF with MASK/BLEND opacity in Blender.
 - [ ] Release workflow has never run: try a `workflow_dispatch` run before the first tag.
 - [ ] `cargo fmt`: the code doesn't match rustfmt at any width. One big formatting commit
       (with a `rustfmt.toml`, e.g. `max_width = 130`) then `fmt --check` in CI?
@@ -118,11 +131,11 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
 
 - Non-Normal folder blend modes are approximate for multi-layer groups. Moving a folder with
   a deep subtree can still exceed the 8-level nesting cap (it then composites flat).
-- Spherical and cylindrical projections show seams and pole artifacts; planar ignores the 2D
-  rotation and spherical ignores stretch.
-- The glTF export writes base alpha 1 (opacity isn't in it yet) and has no "original scale"
-  switch.
-- Emissive is stored as 8-bit 0–1 (no HDR intensity). Folder emissive mixes by the folder
+- Spherical and cylindrical projections show seams; the spherical pole is blurred rather
+  than exact.
+- glTF MASK/BLEND is decided from covered texels only.
+- Emissive is stored as 8-bit 0–1; the HDR intensity is one value for the viewport and one
+  for export, not per layer. Folder emissive mixes by the folder
   mask without a blend mode. Blended opacity in the viewport writes depth, so transparent
   surfaces hide what's behind them.
 - The memory warning is an estimate (wgpu reports no VRAM size) and only guards resolution
@@ -132,18 +145,15 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
 - FBX: 7.x only (FBX 6 ASCII is refused); only the XYZ rotation order is tested. "Reload mesh" re-reads the project's own copy
   once saved.
 - Smart materials exclude paint layers and hand-painted masks.
-- Fill layers have no normal-map channel (normals come from height plus the baked high-poly
-  normal). The high-poly bake makes normals only; GPU copy is 8-bit.
+- The composite shader is at the 16 sampled-texture limit and passes at the 32-byte color
+  target limit: a further layer channel needs a different layout. Stacked Anchor masks must
+  read the same source (alpha/luminance vs. height) as the primary one. Texture set import
+  ignores AO.
+- The high-poly bake's GPU copy is 8-bit.
 - Smudge carries no paint between batches beyond the strength mix; blur weights roughness,
   metallic and height by the color alpha.
 
 ## Next
-
-Painting
-- [ ] HDR emissive intensity
-
-Layers
-- [ ] Normal-map channel in the composite (image fills, painting)
 
 Baking & meshes
 - [ ] Texture sets / multiple materials per mesh, UDIMs

@@ -96,6 +96,13 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   (noise, cells, fractal noise). Images project through the UVs (tiling, offset, rotation),
   triplanar, planar, spherical or cylindrical, with a 3D center, rotation and stretch and
   "Fit to mesh".
+- **Normal-map channel:** paint normals with a textured brush or a constant tilt, take a
+  fill's normal from an image (OpenGL or DirectX), and blend each layer's normal as Normal
+  or Combine (whiteout). Layer normals show in the viewport and are combined into the
+  exported normal map.
+- **Import texture sets:** File > Import texture set reads a folder of PBR maps (base color,
+  roughness/gloss, metallic, height, normal, emissive, opacity, packed ORM/MRA) and makes a
+  fill layer from them.
 - **Material browser** with rendered sphere thumbnails of presets, built-ins and your library.
 - **Smart materials:** save fill and adjustment layers (with their generators and images) as
   a `.tfmat` in your library and apply them to any project in one undoable step. Six
@@ -121,7 +128,8 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   duplicating, reordering, merging and editing properties. Pixel undo swaps GPU snapshots, so
   nothing is read back to the CPU, and a deleted layer keeps its textures until its undo step
   expires. History is capped by GPU memory (1.5 GB by default, Preferences > Painting) and survives
-  resolution changes.
+  resolution changes. The History window (Ctrl+H) lists every step by name and jumps to
+  any of them.
 
 ### Viewport
 
@@ -135,6 +143,8 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
 - Drop an `.hdr`/`.exr` onto the window to light with it; display settings are remembered
   between sessions.
 - Save a viewport screenshot at the window size, 2× or 4K (View menu).
+- Post effects: bloom on emissive surfaces, vignette and color grading (contrast,
+  saturation, temperature, tint), plus an emissive intensity for the viewport.
 - Trilinear/anisotropic mipmapped sampling, normals derived from height, a wireframe
   overlay, and views for base color, roughness, metallic, height, normal, curvature, a UV
   checker, color ID and texel density.
@@ -151,8 +161,11 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   `$mesh` and `$map` name patterns. Built-in templates for Unreal, Unity, Godot and glTF, and
   your own saved as JSON. Emissive and opacity maps are added when the project uses them.
 - **glTF / GLB model export** (File menu or `texforge-export --gltf`): the mesh in its
-  original scale with base color, ORM, normal and emissive textures embedded, ready for any
-  glTF viewer or engine.
+  original scale (or normalized) with base color, ORM, normal and emissive textures
+  embedded, opacity in the base color alpha (OPAQUE, MASK or BLEND picked from the painted
+  opacity) and the emissive intensity, ready for any glTF viewer or engine.
+- **Emissive intensity** (0–16) for exports: EXR keeps the HDR values, glTF writes it as
+  `KHR_materials_emissive_strength`. Templates can put opacity into the base color alpha.
 - PNG (8/16-bit), TGA and EXR (half/float), any output size, configurable UV padding
   (including infinite), Normal map in OpenGL or DirectX convention. Export settings are saved
   with the project.
@@ -255,14 +268,13 @@ src/
 5. `mip`: the material's mip chain is rebuilt with 2×2 box-filter passes, for the viewport's
    trilinear sampling.
 
-**Layer storage at 2048²:** about 76 MB per paint layer: RGBA8 color+alpha, RGBA8
+**Layer storage at 2048²:** about 92 MB per paint layer: RGBA8 color+alpha, RGBA8
 roughness/metallic with their alphas, RG16F height+alpha, RGBA8 emissive+coverage, RG8
-opacity+coverage, and an R8 mask. Fill layers store only the mask (4 MB).
+opacity+coverage, the tangent-space normal with coverage, and an R8 mask. Fill layers store only the mask (4 MB).
 
 ## Roadmap (not implemented yet)
 
 - Texture sets / multiple materials per mesh, UDIMs
-- A normal-map channel in layers (image fills, painting)
 - Dirty-rect painting for faster strokes on the lower layers of big stacks (painting on top
   already reuses the composite below: 9 ms instead of 98 ms per frame at 4096² with 30
   layers)

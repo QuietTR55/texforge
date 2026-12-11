@@ -34,6 +34,9 @@ All notable changes to TexForge are listed here. The format follows
   compositing, the viewport (cutout or blended opacity, Emissive and Opacity views),
   projects and exports.
 - Symmetry guides in the 3D and 2D views.
+- Normal-map channel: paint normals with a textured brush or a constant tilt, image normal
+  maps in fills (OpenGL or DirectX), Normal or Combine (whiteout) blending per layer, shown
+  in the viewport and combined into the exported normal map.
 
 ### Layers & materials
 
@@ -59,6 +62,8 @@ All notable changes to TexForge are listed here. The format follows
   or cylindrical projection, with a 3D transform and "Fit to mesh") or a procedural pattern
   (noise, cells, fractal noise).
 - Material browser with rendered sphere thumbnails.
+- Import texture set: a folder of PBR maps (including packed ORM/MRA, gloss and DirectX
+  normals) becomes a fill layer in one undoable step.
 - Smart materials: save fill and adjustment layers as a `.tfmat` in a library and apply them
   in one undoable step. Six built-ins: painted metal, rusty iron, worn plastic, dusty
   surface, gold, rubber.
@@ -68,6 +73,7 @@ All notable changes to TexForge are listed here. The format follows
   Up to three more generators can be stacked on a mask.
 - Undo and redo for strokes, fills, mask operations and every layer change. History is capped
   by GPU memory (1.5 GB by default) and survives resolution changes.
+- History window (Ctrl+H): every undo step by name; click one to go back or forward to it.
 
 ### Baking
 
@@ -96,6 +102,8 @@ All notable changes to TexForge are listed here. The format follows
 - Viewport screenshots at window size, 2× or 4K; beauty shots up to 8K with an optional
   transparent background; turntable renders as PNG frames.
 - Camera bookmarks saved with the project, and a floating reference image window.
+- Post effects: bloom from emissive surfaces, vignette and color grading; viewport emissive
+  intensity. Bloom keeps transparent beauty shots usable (the glow raises alpha).
 - UV inspection: texel density view, UV seams on the model, island highlight, UV statistics.
 
 ### Files & export
@@ -116,6 +124,9 @@ All notable changes to TexForge are listed here. The format follows
   estimated GPU memory gets too high.
 - glTF / GLB model export with embedded textures (File menu, `texforge-export --gltf`).
 - Emissive and Opacity export files, added when the project uses them.
+- glTF: opacity in the base color alpha with OPAQUE/MASK/BLEND chosen from the painted
+  opacity, emissive strength, and an original-scale switch. Export emissive intensity (HDR in
+  EXR) and an "Opacity in base color alpha" option for templates.
 - Painting on the top layer of a big stack reuses the composite below it: a stroke frame at
   4096² with 30 layers takes 9 ms instead of 98 ms.
 - Shortcuts for new/duplicate/delete layer, merge down, flatten, Save as, and camera
@@ -133,6 +144,8 @@ All notable changes to TexForge are listed here. The format follows
 - Adjustment layers with a generator applied it twice, so their effect came out squared.
 - The Color selection generator now honors level, contrast, noise and invert.
 - GPU tests could segfault when they created devices in parallel (NVIDIA driver).
+- Planar fill projections ignored the 2D rotation; spherical projections shimmer less at the
+  poles.
 
 ### Tooling
 
