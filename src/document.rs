@@ -699,15 +699,60 @@ pub enum ProceduralKind {
     Cells,
     /// Layered noise (clouds, grain).
     Fbm,
+    /// Thin random scratches.
+    Scratches,
+    /// Ridged, warped noise with blotches (worn surfaces).
+    Grunge,
+    /// Running-bond bricks with dark mortar.
+    Bricks,
+    /// Square tiles with grout.
+    Tiles,
+    /// Parallel bands.
+    Stripes,
+    /// Round dots on a grid.
+    Dots,
+    /// Worley F2 - F1 borders (cracks, crazing).
+    CellEdges,
+    /// Warped rings running along the grain.
+    WoodGrain,
+    /// Vertical streaks (rust runs, dirt).
+    Leaks,
+    /// Checkerboard.
+    Checker,
 }
 
 impl ProceduralKind {
-    pub const ALL: [ProceduralKind; 3] = [ProceduralKind::Noise, ProceduralKind::Cells, ProceduralKind::Fbm];
+    /// Order matches the numbers `procedural()` switches on in `fill_resolve.wgsl`. Append only.
+    pub const ALL: [ProceduralKind; 13] = [
+        ProceduralKind::Noise,
+        ProceduralKind::Cells,
+        ProceduralKind::Fbm,
+        ProceduralKind::Scratches,
+        ProceduralKind::Grunge,
+        ProceduralKind::Bricks,
+        ProceduralKind::Tiles,
+        ProceduralKind::Stripes,
+        ProceduralKind::Dots,
+        ProceduralKind::CellEdges,
+        ProceduralKind::WoodGrain,
+        ProceduralKind::Leaks,
+        ProceduralKind::Checker,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             ProceduralKind::Noise => "Noise",
             ProceduralKind::Cells => "Cells",
             ProceduralKind::Fbm => "Fractal noise",
+            ProceduralKind::Scratches => "Scratches",
+            ProceduralKind::Grunge => "Grunge",
+            ProceduralKind::Bricks => "Bricks",
+            ProceduralKind::Tiles => "Tiles",
+            ProceduralKind::Stripes => "Stripes",
+            ProceduralKind::Dots => "Dots",
+            ProceduralKind::CellEdges => "Cell edges",
+            ProceduralKind::WoodGrain => "Wood grain",
+            ProceduralKind::Leaks => "Leaks / streaks",
+            ProceduralKind::Checker => "Checker",
         }
     }
     pub fn index(self) -> u32 {

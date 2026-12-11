@@ -158,12 +158,157 @@ fn cells3(p: vec3<f32>) -> f32 {
     return clamp(1.0 - sqrt(best), 0.0, 1.0);
 }
 
+// Patterns below the first three. Each returns 0..1 and is deterministic (hash based). The 2D
+// patterns read only .xy; the triplanar projection blends three planes for them (see
+// `procedural_blend`).
+
+// Thin random lines: one line per column cell, tilted slightly, broken into segments along y.
+fn scratches(p: vec3<f32>) -> f32 {
+    let i = floor(p.x);
+    var best = 0.0;
+    for (var k = -2; k <= 2; k = k + 1) {
+        let c = i + f32(k);
+        let h = hash3(vec3<f32>(c, 3.1, 7.7));
+        let h2 = hash3(vec3<f32>(c, 11.3, 2.9));
+        let x = c + 0.15 + 0.7 * h2 + (h - 0.5) * 0.04 * p.y;
+        let d = abs(p.x - x);
+        let seg = step(0.1, hash3(vec3<f32>(floor(p.y * 0.6 + h * 9.0), c, 1.0)));
+        best = max(best, (1.0 - smoothstep(0.0, 0.06, d)) * seg);
+    }
+    return best;
+}
+
+// Layered, warped noise with ridges and soft blotches (worn surfaces).
+fn grunge(p: vec3<f32>) -> f32 {
+    let w = vec3<f32>(
+        fbm(p + vec3<f32>(1.7, 9.2, 3.1)),
+        fbm(p + vec3<f32>(8.3, 2.8, 5.4)),
+        fbm(p + vec3<f32>(3.3, 7.1, 1.9)),
+    );
+    let q = p + 1.6 * (w - vec3<f32>(0.5));
+    let n = fbm(q * 1.3);
+    let ridge = 1.0 - abs(2.0 * n - 1.0);
+    let blotch = smoothstep(0.4, 0.65, fbm(p * 0.35 + vec3<f32>(5.0, 1.0, 2.0)));
+    return clamp(0.55 * ridge * ridge + 0.45 * blotch, 0.0, 1.0);
+}
+
+// Running bond: mortar is 0, bricks vary per brick. Rows are y, bricks are x.
+fn bricks(p: vec3<f32>) -> f32 {
+    let row = floor(p.y);
+    let x = p.x + select(0.0, 0.5, fract(row * 0.5) > 0.25);
+    let col = floor(x);
+    let fx = fract(x);
+    let fy = fract(p.y);
+    let edge_x = min(fx, 1.0 - fx);
+    let edge_y = min(fy, 1.0 - fy);
+    let inside = smoothstep(0.03, 0.06, edge_x) * smoothstep(0.05, 0.09, edge_y);
+    let v = 0.55 + 0.35 * hash3(vec3<f32>(col, row, 4.4)) + 0.08 * value_noise(p * 6.0);
+    return clamp(mix(0.05, v, inside), 0.0, 1.0);
+}
+
+// Square tiles with grout lines and per-tile value variation.
+fn tiles(p: vec3<f32>) -> f32 {
+    let c = floor(p.xy);
+    let f = fract(p.xy);
+    let edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
+    let inside = smoothstep(0.05, 0.1, edge);
+    let v = 0.6 + 0.4 * hash3(vec3<f32>(c, 2.0));
+    return mix(0.05, v, inside);
+}
+
+// Parallel bands along x, with hard-ish edges.
+fn stripes(p: vec3<f32>) -> f32 {
+    let t = fract(p.x);
+    return smoothstep(0.0, 0.06, t) * (1.0 - smoothstep(0.5, 0.56, t));
+}
+
+// Round dots on a grid, each with its own radius.
+fn dots(p: vec3<f32>) -> f32 {
+    let c = floor(p.xy);
+    let f = fract(p.xy) - vec2<f32>(0.5);
+    let r = 0.2 + 0.2 * hash3(vec3<f32>(c, 6.6));
+    let d = length(f);
+    return 1.0 - smoothstep(r - 0.04, r, d);
+}
+
+// Worley F2 - F1: bright along the cell borders (cracks, crazing).
+fn cell_edges(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    var f1 = 8.0;
+    var f2 = 8.0;
+    for (var z = -1; z <= 1; z = z + 1) {
+        for (var y = -1; y <= 1; y = y + 1) {
+            for (var x = -1; x <= 1; x = x + 1) {
+                let o = vec3<f32>(f32(x), f32(y), f32(z));
+                let c = i + o;
+                let j = vec3<f32>(hash3(c), hash3(c + vec3<f32>(17.3, 5.1, 9.7)), hash3(c + vec3<f32>(3.9, 23.7, 41.3)));
+                let d = o + j - f;
+                let dd = sqrt(dot(d, d));
+                if (dd < f1) {
+                    f2 = f1;
+                    f1 = dd;
+                } else if (dd < f2) {
+                    f2 = dd;
+                }
+            }
+        }
+    }
+    return clamp(1.0 - (f2 - f1) * 5.0, 0.0, 1.0);
+}
+
+// Rings along x, warped by noise: grain lines running along y.
+fn wood_grain(p: vec3<f32>) -> f32 {
+    let warp = fbm(vec3<f32>(p.xy * vec2<f32>(0.35, 0.08), 0.0));
+    let r = sin((p.x + 2.5 * warp) * 6.2831853);
+    return 0.5 + 0.5 * r;
+}
+
+// Vertical streaks: columns of varying length and intensity (rust runs, dirt). Streaks run
+// along y (down in object space).
+fn leaks(p: vec3<f32>) -> f32 {
+    let col = smoothstep(0.35, 0.75, value_noise(vec3<f32>(p.x * 0.9, 0.0, 5.0)));
+    let run = value_noise(vec3<f32>(p.x * 5.0, p.y * 0.12, 7.0));
+    let drip = smoothstep(0.45, 0.8, value_noise(vec3<f32>(p.x * 14.0, p.y * 0.05, 9.0)));
+    return clamp(col * (0.55 * run + 0.45 * drip) * 1.4, 0.0, 1.0);
+}
+
+// Checkerboard with 0.15 / 0.9 squares.
+fn checker(p: vec3<f32>) -> f32 {
+    let s = floor(p.x) + floor(p.y);
+    return select(0.15, 0.9, fract(s * 0.5) > 0.25);
+}
+
 fn procedural(kind: u32, q: vec3<f32>) -> f32 {
     switch kind {
         case 1u: { return cells3(q); }
         case 2u: { return fbm(q); }
+        case 3u: { return scratches(q); }
+        case 4u: { return grunge(q); }
+        case 5u: { return bricks(q); }
+        case 6u: { return tiles(q); }
+        case 7u: { return stripes(q); }
+        case 8u: { return dots(q); }
+        case 9u: { return cell_edges(q); }
+        case 10u: { return wood_grain(q); }
+        case 11u: { return leaks(q); }
+        case 12u: { return checker(q); }
         default: { return value_noise(q); }
     }
+}
+
+// Kinds that are planar patterns (they read only .xy).
+fn planar_kind(kind: u32) -> bool {
+    return kind == 3u || (kind >= 5u && kind <= 8u) || kind == 10u || kind == 11u || kind == 12u;
+}
+
+// Triplanar blend of a planar pattern: three xy-planes through the object-space point, blended
+// by the same weights as the image projection. `q` is the scaled object-space point.
+fn procedural_blend(kind: u32, q: vec3<f32>, w: vec3<f32>, sg: vec3<f32>) -> f32 {
+    let a = procedural(kind, vec3<f32>(q.z * sg.x, q.y, 0.0));
+    let b = procedural(kind, vec3<f32>(q.x * sg.y, q.z, 0.0));
+    let c = procedural(kind, vec3<f32>(q.x * sg.z, q.y, 0.0));
+    return a * w.x + b * w.y + c * w.z;
 }
 
 struct FillOut_all {
@@ -282,7 +427,13 @@ fn fs_resolve_at(frag: vec4<f32>) -> FillOut_all {
             }
             v = vec4<f32>(v.rgb, l);
         } else if (kind == 2u && c < 6) {
-            var n = procedural(u32(chan_of(c).x + 0.5), pq * chan_of(c).y);
+            let pk = u32(chan_of(c).x + 0.5);
+            var n = 0.0;
+            if (tri && planar_kind(pk)) {
+                n = procedural_blend(pk, pq * chan_of(c).y, w, sg);
+            } else {
+                n = procedural(pk, pq * chan_of(c).y);
+            }
             if (chan_of(c).w > 0.5) {
                 n = 1.0 - n;
             }

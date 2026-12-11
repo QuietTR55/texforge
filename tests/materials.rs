@@ -280,7 +280,7 @@ fn applying_a_smart_material_is_one_undo_step() {
     let original: Vec<LayerId> = doc.layers.iter().map(|l| l.id).collect();
 
     let materials = builtin();
-    assert_eq!(materials.len(), 6);
+    assert_eq!(materials.len(), 12);
     let gold = &materials[4];
     let n = gold.layers.len();
     let rev = engine.revision;
