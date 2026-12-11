@@ -309,6 +309,13 @@ fn write_layer_pngs(dir: &Path, n: u32, layer: &Layer, px: LayerPixels) -> Resul
         ImageBuffer::<LumaA<u16>, Vec<u16>>::from_raw(n, n, h16)
             .context("layer h")?
             .save(base.with_extension("h.png"))?;
+        // Emissive and opacity are optional: layers from before them have no pixels here.
+        if !px.e.is_empty() {
+            RgbaImage::from_raw(n, n, px.e).context("layer e")?.save(base.with_extension("e.png"))?;
+        }
+        if !px.o.is_empty() {
+            ImageBuffer::<LumaA<u8>, Vec<u8>>::from_raw(n, n, px.o).context("layer o")?.save(base.with_extension("o.png"))?;
+        }
     }
     GrayImage::from_raw(n, n, px.mask).context("mask")?.save(base.with_extension("mask.png"))?;
     Ok(())
@@ -325,6 +332,13 @@ fn read_layer_pngs(dir: &Path, n: u32, layer: &Layer) -> Result<(LayerId, LayerP
         let h = open_sized(&base.with_extension("h.png"), n, layer.id)?.to_luma_alpha16().into_raw();
         let hf: Vec<f16> = h.iter().map(|v| f16::from_f32(*v as f32 / 65535.0)).collect();
         px.h = bytemuck::cast_slice(&hf).to_vec();
+        // Missing files mean the project predates the channel: the layer keeps empty E/O.
+        if base.with_extension("e.png").exists() {
+            px.e = open_sized(&base.with_extension("e.png"), n, layer.id)?.to_rgba8().into_raw();
+        }
+        if base.with_extension("o.png").exists() {
+            px.o = open_sized(&base.with_extension("o.png"), n, layer.id)?.to_luma_alpha8().into_raw();
+        }
     }
     Ok((layer.id, px))
 }

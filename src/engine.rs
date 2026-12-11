@@ -305,6 +305,16 @@ pub enum OpacityMode {
 }
 
 impl OpacityMode {
+    pub const ALL: [OpacityMode; 3] = [OpacityMode::Cutout, OpacityMode::Blend, OpacityMode::Ignore];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OpacityMode::Cutout => "Cutout",
+            OpacityMode::Blend => "Blend",
+            OpacityMode::Ignore => "Ignore",
+        }
+    }
+
     /// The value `viewport.wgsl` reads from `Camera.viewport.z`.
     pub fn index(self) -> u32 {
         match self {

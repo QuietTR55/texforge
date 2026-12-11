@@ -80,7 +80,7 @@ impl Engine {
         self.ops.pipes = Some(OpsPipes {
             bake: pipe("mask_bake", "fs_mask_bake", &[target(FMT_MASK)]),
             alpha: pipe("mask_alpha", "fs_mask_alpha", &[target(FMT_MASK)]),
-            rasterize: pipe("rasterize", "fs_rasterize", &[target(FMT_A), target(FMT_B), target(FMT_H)]),
+            rasterize: pipe("rasterize", "fs_rasterize", &[target(FMT_A), target(FMT_B), target(FMT_H), target(FMT_E), target(FMT_O)]),
         });
     }
 
@@ -370,6 +370,8 @@ impl Engine {
                     color_attachment(&dst.a.view, None),
                     color_attachment(&dst.b.view, None),
                     color_attachment(&dst.h.view, None),
+                    color_attachment(&dst.e.view, None),
+                    color_attachment(&dst.o.view, None),
                 ];
                 let mut p = begin_pass(&mut enc, "rasterize", &colors, None);
                 p.set_pipeline(pipe);

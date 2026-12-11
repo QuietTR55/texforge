@@ -73,6 +73,10 @@ pub(super) struct FillUniform {
     ext: [f32; 4],
     /// Constant opacity x, y = enabled (`Material::enabled_ext[1]`).
     ext2: [f32; 4],
+    /// Kinds of the emissive and opacity sources (x, y).
+    kinds2: [f32; 4],
+    /// Procedural kind, scale, contrast, invert of the emissive and opacity sources.
+    chan2: [[f32; 4]; 2],
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -210,6 +214,8 @@ impl Engine {
                 Bind::TexFilter,
                 Bind::TexFilter,
                 Bind::Sampler,
+                Bind::TexFilter,
+                Bind::TexFilter,
             ],
         );
         let mip_layout = bgl(d, "image_mip", &[Bind::TexFilter, Bind::Sampler]);
@@ -280,7 +286,7 @@ impl Engine {
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let img_view = |c: usize| -> &wgpu::TextureView {
-            let ch = &src.channels[c];
+            let ch = src.channel(c);
             match ch.image.and_then(|id| self.materials.images.get(&id)) {
                 Some(e) if ch.kind == SourceKind::Image => &e.tex.view,
                 _ => &gpu.dummy.view,
@@ -295,6 +301,8 @@ impl Engine {
             Res::View(img_view(2)),
             Res::View(img_view(3)),
             Res::Samp(&gpu.sampler),
+            Res::View(img_view(4)),
+            Res::View(img_view(5)),
         ]);
         let mut pass = begin_pass(
             enc,
@@ -370,9 +378,9 @@ impl Engine {
 pub(super) fn fill_uniform(f: &Material, s: &FillSources, images: &BTreeMap<ImageId, ImageEntry>) -> FillUniform {
     let en = |b: bool| if b { 1.0 } else { 0.0 };
     let rot = s.rotation.to_radians();
-    let mut kinds = [0.0; 4];
-    let mut chan = [[0.0; 4]; 4];
-    for (i, c) in s.channels.iter().enumerate() {
+    let mut kinds = [0.0; 6];
+    let mut chan = [[0.0; 4]; 6];
+    for (i, c) in s.channels().enumerate() {
         // An image channel without a usable image falls back to the constant.
         let usable = match c.kind {
             SourceKind::Constant => false,
@@ -394,9 +402,11 @@ pub(super) fn fill_uniform(f: &Material, s: &FillSources, images: &BTreeMap<Imag
         en: [en(f.enabled[1]), en(f.enabled[2]), en(f.enabled[3]), s.sharpness.max(0.1)],
         xform: [s.tiling[0], s.tiling[1], s.offset[0], s.offset[1]],
         xform2: [rot.cos(), rot.sin(), s.triplanar_scale, 0.0],
-        kinds,
-        chan,
+        kinds: [kinds[0], kinds[1], kinds[2], kinds[3]],
+        chan: [chan[0], chan[1], chan[2], chan[3]],
         ext: [f.emissive[0], f.emissive[1], f.emissive[2], en(f.enabled_ext[0])],
         ext2: [f.opacity, en(f.enabled_ext[1]), 0.0, 0.0],
+        kinds2: [kinds[4], kinds[5], 0.0, 0.0],
+        chan2: [chan[4], chan[5]],
     }
 }

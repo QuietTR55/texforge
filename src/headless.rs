@@ -310,6 +310,31 @@ fn extra_features(out: &Path) -> Result<()> {
     let diff = material_diff(&before, &e2.read_material());
     println!("  round-trip max diff with images and bakes: {diff:.4}");
     ensure!(diff < 0.02, "feature project round trip mismatch ({diff})");
+
+    // 18. Emissive and opacity: paint emissive light, export the Emissive file (and no Opacity
+    // file, since nothing is cut out).
+    step(18, "emissive export");
+    let mut e = new_engine(64, 256)?;
+    let mut doc = Document::default();
+    let base = doc.new_layer(LayerKind::Paint);
+    let base_id = push_layer(&mut e, &mut doc, base);
+    doc.selected = Some(base_id);
+    e.composite(&doc);
+    let mut glow = Brush { radius: 60.0, hardness: 1.0, flow: 1.0, ..Brush::default() };
+    glow.material.emissive = [1.0, 0.6, 0.1];
+    glow.material.enabled_ext = [true, false];
+    let uv_view = UvView { offset: [0.0, 0.0], scale: 256.0, width: 256, height: 256 };
+    ensure!(e.begin_stroke_uv(base_id, PaintTarget::Content, &uv_view), "emissive stroke did not start");
+    e.stroke_dabs(&[Dab { x: 128.0, y: 128.0, radius: 60.0, strength: 1.0, angle: 0.0 }], &glow, Tool::Paint);
+    e.end_stroke();
+    e.composite(&doc);
+    let files = export_textures(&e, &out.join("emissive"), "cube", &ExportSettings::default())?;
+    let emissive = files.iter().find(|p| p.to_string_lossy().ends_with("_Emissive.png"));
+    ensure!(emissive.is_some(), "no Emissive file among {files:?}");
+    ensure!(!files.iter().any(|p| p.to_string_lossy().ends_with("_Opacity.png")), "Opacity file written with nothing cut out");
+    let px = image::open(emissive.unwrap())?.to_rgb8().get_pixel(128, 128).0;
+    println!("  emissive center texel {px:?}");
+    ensure!(px[0] > 240 && px[1] > 130 && px[2] < 60, "emissive center is not the painted glow: {px:?}");
     Ok(())
 }
 

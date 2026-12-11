@@ -1002,6 +1002,11 @@ impl TexForgeApp {
                     ui.selectable_value(&mut self.view.mode, m, m.label());
                 }
             });
+            egui::ComboBox::from_id_salt("opacitymode").selected_text(format!("Opacity: {}", self.view.opacity_mode.label())).show_ui(ui, |ui| {
+                for m in texforge::engine::OpacityMode::ALL {
+                    ui.selectable_value(&mut self.view.opacity_mode, m, m.label());
+                }
+            }).response.on_hover_text("How the opacity channel shows on the mesh: Cutout drops texels below half opacity, Blend alpha-blends, Ignore disables it");
             self.layout_switcher(ui);
         });
     }
@@ -1027,6 +1032,14 @@ impl TexForgeApp {
             ui.checkbox(&mut m.enabled[3], "");
             ui.label("Height");
             ui.add(egui::Slider::new(&mut m.height, 0.0..=1.0)).on_hover_text("0.5 = flat, above raises, below carves");
+            ui.end_row();
+            ui.checkbox(&mut m.enabled_ext[0], "");
+            ui.label("Emissive");
+            ui.color_edit_button_rgb(&mut m.emissive).on_hover_text("Light the surface emits (added after shading; export clamps to 0..1)");
+            ui.end_row();
+            ui.checkbox(&mut m.enabled_ext[1], "");
+            ui.label("Opacity");
+            ui.add(egui::Slider::new(&mut m.opacity, 0.0..=1.0)).on_hover_text("Coverage: 1 opaque, 0 cut out (see the viewport's Opacity mode)");
             ui.end_row();
         });
         ui.collapsing("Presets", |ui| {
@@ -1432,7 +1445,7 @@ impl TexForgeApp {
                         ui.separator();
                         ui.label("Fill");
                         Self::material_editor(ui, &mut layer.fill, "fill_mat");
-                        Self::sources_editor(ui, &mut self.engine, &mut self.status, &mut layer.sources, layer.fill.enabled);
+                        Self::sources_editor(ui, &mut self.engine, &mut self.status, &mut layer.sources, layer.fill.enabled_all());
                         if ui.button("Pick up as brush material").on_hover_text("Copy this fill and its sources into the brush").clicked() {
                             self.brush.material = layer.fill;
                             self.brush.sources = layer.sources;

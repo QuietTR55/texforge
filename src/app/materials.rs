@@ -255,7 +255,7 @@ impl TexForgeApp {
     /// Editor for where a fill layer's channels come from (constants, images, patterns) and
     /// how images are projected.
     /// Shared by fill layers and the brush (`enabled` = the material's channel switches).
-    pub(super) fn sources_editor(ui: &mut egui::Ui, engine: &mut Engine, status: &mut String, s: &mut FillSources, enabled: [bool; 4]) {
+    pub(super) fn sources_editor(ui: &mut egui::Ui, engine: &mut Engine, status: &mut String, s: &mut FillSources, enabled: [bool; 6]) {
         let images = engine.images();
         ui.collapsing("Images & patterns", |ui| {
             ui.horizontal(|ui| {
@@ -292,9 +292,9 @@ impl TexForgeApp {
                 ui.add(egui::Slider::new(&mut s.rotation, -180.0..=180.0).suffix("°"));
                 ui.end_row();
             });
-            for (c, name) in ["Color", "Roughness", "Metallic", "Height"].into_iter().enumerate() {
+            for (c, name) in ["Color", "Roughness", "Metallic", "Height", "Emissive", "Opacity"].into_iter().enumerate() {
                 ui.separator();
-                let ch = &mut s.channels[c];
+                let ch = s.channel_mut(c);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(name).strong());
                     egui::ComboBox::from_id_salt(("src_kind", c)).selected_text(ch.kind.label()).show_ui(ui, |ui| {

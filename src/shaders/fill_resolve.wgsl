@@ -5,6 +5,8 @@
 //   target 2 (H): height, height enabled
 //   target 3 (E): emissive rgb, emissive enabled (constant from the material)
 //   target 4 (O): opacity, opacity enabled (constant from the material)
+// Channels 0..6 in `kind_of` / `chan_of` order: color, roughness, metallic, height, emissive
+// (rgb), opacity. Emissive and opacity can come from images or patterns too.
 
 struct FillUniform {
     color: vec4<f32>,   // constant sRGB color, color enabled
@@ -16,6 +18,8 @@ struct FillUniform {
     chan: array<vec4<f32>, 4>, // per channel: procedural kind, procedural scale, contrast, invert
     ext: vec4<f32>,     // constant emissive rgb, emissive enabled
     ext2: vec4<f32>,    // constant opacity, opacity enabled, _, _
+    kinds2: vec4<f32>,  // emissive, opacity: kind as above (x, y)
+    chan2: array<vec4<f32>, 2>, // emissive, opacity: chan as above
 };
 
 @group(0) @binding(0) var<uniform> fu: FillUniform;
@@ -26,6 +30,8 @@ struct FillUniform {
 @group(0) @binding(5) var img2: texture_2d<f32>;
 @group(0) @binding(6) var img3: texture_2d<f32>;
 @group(0) @binding(7) var samp: sampler;
+@group(0) @binding(8) var img4: texture_2d<f32>;
+@group(0) @binding(9) var img5: texture_2d<f32>;
 
 fn rot2(v: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(fu.xform2.x * v.x - fu.xform2.y * v.y, fu.xform2.y * v.x + fu.xform2.x * v.y);
@@ -36,12 +42,34 @@ fn sample_img(c: i32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32
         case 0: { return textureSampleGrad(img0, samp, uv, ddx, ddy); }
         case 1: { return textureSampleGrad(img1, samp, uv, ddx, ddy); }
         case 2: { return textureSampleGrad(img2, samp, uv, ddx, ddy); }
-        default: { return textureSampleGrad(img3, samp, uv, ddx, ddy); }
+        case 3: { return textureSampleGrad(img3, samp, uv, ddx, ddy); }
+        case 4: { return textureSampleGrad(img4, samp, uv, ddx, ddy); }
+        default: { return textureSampleGrad(img5, samp, uv, ddx, ddy); }
     }
 }
 
 fn kind_of(c: i32) -> u32 {
-    return u32(fu.kinds[c] + 0.5);
+    var k = 0.0;
+    switch c {
+        case 0: { k = fu.kinds.x; }
+        case 1: { k = fu.kinds.y; }
+        case 2: { k = fu.kinds.z; }
+        case 3: { k = fu.kinds.w; }
+        case 4: { k = fu.kinds2.x; }
+        default: { k = fu.kinds2.y; }
+    }
+    return u32(k + 0.5);
+}
+
+fn chan_of(c: i32) -> vec4<f32> {
+    switch c {
+        case 0: { return fu.chan[0]; }
+        case 1: { return fu.chan[1]; }
+        case 2: { return fu.chan[2]; }
+        case 3: { return fu.chan[3]; }
+        case 4: { return fu.chan2[0]; }
+        default: { return fu.chan2[1]; }
+    }
 }
 
 fn cells3(p: vec3<f32>) -> f32 {
@@ -126,8 +154,8 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
         pq = pos;
     }
 
-    var values = array<vec4<f32>, 4>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
-    for (var c = 0; c < 4; c = c + 1) {
+    var values = array<vec4<f32>, 6>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+    for (var c = 0; c < 6; c = c + 1) {
         let kind = kind_of(c);
         var v = vec4<f32>(0.0);
         if (kind == 1u) {
@@ -138,15 +166,15 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
             } else {
                 v = sample_img(c, uv_t, uv_dx, uv_dy);
             }
-            if (fu.chan[c].w > 0.5) {
+            if (chan_of(c).w > 0.5) {
                 v = vec4<f32>(1.0 - v.rgb, v.a);
             }
             // Luminance for the scalar channels.
             let l = dot(v.rgb, vec3<f32>(0.299, 0.587, 0.114));
             v = vec4<f32>(v.rgb, l);
         } else if (kind == 2u) {
-            var n = procedural(u32(fu.chan[c].x + 0.5), pq * fu.chan[c].y);
-            if (fu.chan[c].w > 0.5) {
+            var n = procedural(u32(chan_of(c).x + 0.5), pq * chan_of(c).y);
+            if (chan_of(c).w > 0.5) {
                 n = 1.0 - n;
             }
             v = vec4<f32>(n, n, n, n);
@@ -168,7 +196,7 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
     for (var c = 1; c < 4; c = c + 1) {
         if (kind_of(c) != 0u) {
             let l = values[c].a;
-            s[c - 1] = clamp((l - 0.5) * fu.chan[c].z + 0.5, 0.0, 1.0);
+            s[c - 1] = clamp((l - 0.5) * chan_of(c).z + 0.5, 0.0, 1.0);
         }
     }
 
@@ -176,7 +204,23 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
     o.a = vec4<f32>(color, fu.color.w);
     o.b = vec4<f32>(s.x, s.y, fu.en.x, fu.en.y);
     o.h = vec4<f32>(s.z, fu.en.z, 0.0, 0.0);
-    o.e = fu.ext;
-    o.o = vec4<f32>(fu.ext2.x, fu.ext2.y, 0.0, 0.0);
+    // Emissive and opacity: constant, the image's color or luminance, or the constant
+    // modulated by a pattern (like the color channel).
+    var emis = fu.ext.rgb;
+    let ek = kind_of(4);
+    if (ek == 1u) {
+        emis = values[4].rgb;
+    } else if (ek == 2u) {
+        emis = fu.ext.rgb * values[4].a;
+    }
+    var opac = fu.ext2.x;
+    let ok = kind_of(5);
+    if (ok == 1u) {
+        opac = values[5].a;
+    } else if (ok == 2u) {
+        opac = fu.ext2.x * values[5].a;
+    }
+    o.e = vec4<f32>(emis, fu.ext.w);
+    o.o = vec4<f32>(opac, fu.ext2.y, 0.0, 0.0);
     return o;
 }

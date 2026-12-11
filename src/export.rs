@@ -4,7 +4,7 @@
 use crate::engine::Engine;
 pub use crate::engine::Padding;
 pub use crate::export_template::{BitDepth, Channel, ChannelSource, ExportTemplate, Layout, OutputFile};
-use crate::export_template::{expand_pattern, sanitize_file_name};
+use crate::export_template::{expand_pattern, ext_output_files, sanitize_file_name};
 use anyhow::{bail, Context, Result};
 use half::f16;
 use image::{DynamicImage, ImageBuffer, Luma, Rgb, Rgba};
@@ -218,12 +218,14 @@ struct Material {
     normal: Option<Vec<[f32; 3]>>,
     /// Baked ambient occlusion per texel, when a file needs it and AO has been baked.
     ao: Option<Vec<f32>>,
+    /// Emissive rgb and opacity per texel (4 values), when a file or the material needs them.
+    ext: Option<Vec<f16>>,
 }
 
 impl Material {
     /// `hp`: the high-poly baked normal (encoded 0..1), blended into the height normal.
     fn new(n: usize, m0: Vec<f16>, m1: Vec<f16>, directx: bool, strength: f32, need_normal: bool, hp: Option<&[[f32; 3]]>) -> Self {
-        let mut m = Material { n, m0, m1, normal: None, ao: None };
+        let mut m = Material { n, m0, m1, normal: None, ao: None, ext: None };
         if need_normal {
             let h = |x: i64, y: i64| -> f32 {
                 let x = x.clamp(0, n as i64 - 1) as usize;
@@ -273,6 +275,16 @@ impl Material {
             Channel::Ao => self.ao.as_ref().map_or(1.0, |v| v[i]),
             Channel::One => 1.0,
             Channel::Zero => 0.0,
+            Channel::EmissiveR | Channel::EmissiveG | Channel::EmissiveB => {
+                let c = match s.channel {
+                    Channel::EmissiveR => 0,
+                    Channel::EmissiveG => 1,
+                    _ => 2,
+                };
+                self.ext.as_ref().map_or(0.0, |e| e[i * 4 + c].to_f32().clamp(0.0, 1.0))
+            }
+            // Nothing covers: fully opaque.
+            Channel::Opacity => self.ext.as_ref().map_or(1.0, |e| e[i * 4 + 3].to_f32()),
         };
         if s.invert {
             1.0 - v
@@ -383,10 +395,19 @@ pub fn export_template(engine: &Engine, dir: &Path, name: &str, t: &ExportTempla
             mat.ao = Some(ao);
         }
     }
+    // Emissive and opacity: read once. Presets gain the Emissive / Opacity files only when the
+    // material has such content, so projects that don't use them export exactly as before.
+    let ext = engine.read_material_ext_padded(s.padding);
+    let emissive_used = ext.chunks(4).any(|c| c[..3].iter().any(|v| v.to_f32() > 0.0));
+    let opacity_used = ext.chunks(4).any(|c| c[3].to_f32() < 1.0);
+    let extra = if t.uses_ext() { Vec::new() } else { ext_output_files(emissive_used, opacity_used) };
+    if t.uses_ext() || emissive_used || opacity_used {
+        mat.ext = Some(ext);
+    }
     let mesh = engine.mesh.name.replace(' ', "_");
 
     let mut out = Vec::new();
-    for f in &t.files {
+    for f in t.files.iter().chain(extra.iter()) {
         let bits = resolve_bits(s.format, f.depth);
         let img = pack(&mat, f, bits);
         let img = if out_size != nu { img.resize_exact(out_size, out_size, image::imageops::FilterType::Lanczos3) } else { img };
