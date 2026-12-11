@@ -488,7 +488,7 @@ impl Engine {
         doc.layers[bi] = merged;
         doc.selected = Some(new_id);
         // The two source layers' GPU data moves into the undo step.
-        self.record_layers(doc, before, selected);
+        self.record_layers_named(doc, before, selected, "Merge down");
         Some(new_id)
     }
 
@@ -532,7 +532,7 @@ impl Engine {
         let new_id = flat.id;
         doc.layers = vec![flat];
         doc.selected = Some(new_id);
-        self.record_layers(doc, before, selected);
+        self.record_layers_named(doc, before, selected, "Flatten");
         Some(new_id)
     }
 }

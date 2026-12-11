@@ -175,7 +175,7 @@ impl SmartMaterial {
             doc.layers.insert(at, layer);
         }
         doc.selected = ids.last().copied();
-        engine.record_layers(doc, before, selected);
+        engine.record_layers_named(doc, before, selected, "Apply smart material");
         Ok(ids)
     }
 }

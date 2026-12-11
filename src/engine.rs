@@ -282,6 +282,13 @@ enum UndoEntry {
     Group(Vec<UndoEntry>),
 }
 
+/// One undo step as the History panel shows it: the entry plus a short name ("Paint stroke",
+/// "Merge down", ...).
+struct HistoryStep {
+    entry: UndoEntry,
+    label: &'static str,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Dab {
     /// Viewport pixel coordinates.
@@ -498,8 +505,10 @@ pub struct Engine {
 
     paint_view: Option<PaintView>,
     stroke: Option<Snapshot>,
-    undo_stack: Vec<UndoEntry>,
-    redo_stack: Vec<UndoEntry>,
+    undo_stack: Vec<HistoryStep>,
+    redo_stack: Vec<HistoryStep>,
+    /// Name of the stroke in progress, given to its undo step at `end_stroke`.
+    stroke_label: &'static str,
     pub composite_dirty: bool,
     /// Most GPU memory (bytes) the undo + redo history may hold. The oldest steps are
     /// dropped past it; the newest step is always kept.
@@ -1014,6 +1023,7 @@ impl Engine {
             stroke: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            stroke_label: "Paint stroke",
             composite_dirty: true,
             undo_budget: DEFAULT_UNDO_BUDGET,
             revision: 0,
@@ -1204,7 +1214,7 @@ impl Engine {
     /// delete a layer undoably, remove it from the document and call `record_layers`.
     pub fn remove_layer(&mut self, id: LayerId) {
         self.layers.remove(&id);
-        let other_layer = |e: &UndoEntry| !matches!(e, UndoEntry::Pixels(s) if s.layer == id);
+        let other_layer = |e: &HistoryStep| !matches!(&e.entry, UndoEntry::Pixels(s) if s.layer == id);
         self.undo_stack.retain(other_layer);
         self.redo_stack.retain(other_layer);
         self.composite_dirty = true;
@@ -1216,9 +1226,14 @@ impl Engine {
     /// and selection as they were. GPU layers that `doc` no longer contains are kept with the
     /// undo step instead of being freed.
     pub fn record_layers(&mut self, doc: &Document, before: Vec<Layer>, selected: Option<LayerId>) {
+        self.record_layers_named(doc, before, selected, "Layer change");
+    }
+
+    /// `record_layers` with the step's name in the History panel.
+    pub fn record_layers_named(&mut self, doc: &Document, before: Vec<Layer>, selected: Option<LayerId>, label: &'static str) {
         let mut stash = HashMap::new();
         self.sync_layers(&doc.layers, &mut stash);
-        self.push_undo(UndoEntry::Layers { layers: before, selected, stash });
+        self.push_undo(UndoEntry::Layers { layers: before, selected, stash }, label);
     }
 
     /// Makes the GPU layers match `layers`: moves layers that aren't listed into `stash`, and
@@ -1289,9 +1304,9 @@ impl Engine {
             .collect()
     }
 
-    fn push_undo(&mut self, entry: UndoEntry) {
+    fn push_undo(&mut self, entry: UndoEntry, label: &'static str) {
         self.revision += 1;
-        self.undo_stack.push(entry);
+        self.undo_stack.push(HistoryStep { entry, label });
         self.redo_stack.clear();
         self.trim_history();
     }
@@ -1303,7 +1318,7 @@ impl Engine {
         while self.undo_stack.len() - drop > 1
             && (self.undo_stack.len() - drop > MAX_UNDO || total > self.undo_budget)
         {
-            total -= self.undo_stack[drop].bytes();
+            total -= self.undo_stack[drop].entry.bytes();
             drop += 1;
         }
         self.undo_stack.drain(..drop);
@@ -1311,7 +1326,7 @@ impl Engine {
 
     /// GPU memory held by undo and redo history.
     pub fn history_bytes(&self) -> u64 {
-        self.undo_stack.iter().chain(&self.redo_stack).map(UndoEntry::bytes).sum()
+        self.undo_stack.iter().chain(&self.redo_stack).map(|s| s.entry.bytes()).sum()
     }
 
     /// Fills or inverts a layer mask (undoable). `value`: Some(v) fills, None inverts.
@@ -1328,7 +1343,8 @@ impl Engine {
                 self.queue.submit([enc.finish()]);
             }
         }
-        self.push_undo(UndoEntry::Pixels(Snapshot { layer: id, target: PaintTarget::Mask, textures: snap }));
+        let label = if value.is_some() { "Mask fill" } else { "Mask invert" };
+        self.push_undo(UndoEntry::Pixels(Snapshot { layer: id, target: PaintTarget::Mask, textures: snap }), label);
         self.composite_dirty = true;
     }
 
@@ -1340,10 +1356,16 @@ impl Engine {
     }
 
     pub fn begin_stroke(&mut self, id: LayerId, target: PaintTarget) -> bool {
+        self.begin_stroke_named(id, target, "Paint stroke")
+    }
+
+    /// `begin_stroke` with the name of the undo step ("Erase", "Smudge", ...).
+    pub fn begin_stroke_named(&mut self, id: LayerId, target: PaintTarget, label: &'static str) -> bool {
         let Some(layer) = self.layers.get(&id).filter(|_| !self.is_locked(id)) else { return false };
         if self.paint_view.is_none() && !self.uv.stroke_uv {
             return false;
         }
+        self.stroke_label = label;
         let mut enc = self.device.create_command_encoder(&Default::default());
         let textures = self.snapshot_textures(&mut enc, layer, target);
         {
@@ -1544,7 +1566,7 @@ impl Engine {
         self.uv.stroke_uv = false;
         self.cc_drop();
         if let Some(s) = self.stroke.take() {
-            self.push_undo(UndoEntry::Pixels(s));
+            self.push_undo(UndoEntry::Pixels(s), self.stroke_label);
         }
     }
 
@@ -1595,10 +1617,10 @@ impl Engine {
     /// Undoes the last stroke, mask operation or layer change, and updates `doc` (its layer
     /// stack and selection) to match. Returns false if there was nothing to undo.
     pub fn undo(&mut self, doc: &mut Document) -> bool {
-        while let Some(mut e) = self.undo_stack.pop() {
-            if self.swap_entry(&mut e, doc) {
+        while let Some(mut step) = self.undo_stack.pop() {
+            if self.swap_entry(&mut step.entry, doc) {
                 self.revision += 1;
-                self.redo_stack.push(e);
+                self.redo_stack.push(step);
                 return true;
             }
         }
@@ -1606,10 +1628,10 @@ impl Engine {
     }
 
     pub fn redo(&mut self, doc: &mut Document) -> bool {
-        while let Some(mut e) = self.redo_stack.pop() {
-            if self.swap_entry(&mut e, doc) {
+        while let Some(mut step) = self.redo_stack.pop() {
+            if self.swap_entry(&mut step.entry, doc) {
                 self.revision += 1;
-                self.undo_stack.push(e);
+                self.undo_stack.push(step);
                 return true;
             }
         }
@@ -1618,6 +1640,32 @@ impl Engine {
 
     pub fn undo_len(&self) -> (usize, usize) {
         (self.undo_stack.len(), self.redo_stack.len())
+    }
+
+    /// Every undo step, oldest first, with its name and whether it is undone (sits on the redo
+    /// stack). The first `undo_len().0` steps are applied.
+    pub fn history(&self) -> Vec<(String, bool)> {
+        let applied = self.undo_stack.iter().map(|s| (s.label.to_string(), false));
+        let undone = self.redo_stack.iter().rev().map(|s| (s.label.to_string(), true));
+        applied.chain(undone).collect()
+    }
+
+    /// Undoes or redoes until exactly `applied` steps are applied (0 is the state before the
+    /// first step, `history().len()` the newest). Returns false if a step could not be applied
+    /// (its layer is gone); the state then stops at the last step that worked.
+    pub fn jump_to(&mut self, doc: &mut Document, applied: usize) -> bool {
+        let target = applied.min(self.undo_stack.len() + self.redo_stack.len());
+        while self.undo_stack.len() > target {
+            if !self.undo(doc) {
+                return false;
+            }
+        }
+        while self.undo_stack.len() < target {
+            if !self.redo(doc) {
+                return false;
+            }
+        }
+        true
     }
 
     // ----------------------------------------------------------------------------------------
@@ -1914,8 +1962,8 @@ impl Engine {
         }
         self.layers = layers;
         let mut stacks = [std::mem::take(&mut self.undo_stack), std::mem::take(&mut self.redo_stack)];
-        for entry in stacks.iter_mut().flatten() {
-            self.resample_entry(entry, res);
+        for step in stacks.iter_mut().flatten() {
+            self.resample_entry(&mut step.entry, res);
         }
         [self.undo_stack, self.redo_stack] = stacks;
         self.res = res;

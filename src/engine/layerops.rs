@@ -156,7 +156,7 @@ impl Engine {
             doc.layers.insert(at + k, l);
         }
         doc.selected = Some(ids[ids.len() - 1]);
-        self.record_layers(doc, before, selected);
+        self.record_layers_named(doc, before, selected, "Paste layer");
         Some(ids)
     }
 
@@ -221,7 +221,7 @@ impl Engine {
         self.push_undo(UndoEntry::Group(vec![
             UndoEntry::Pixels(snap),
             UndoEntry::Layers { layers: before, selected, stash: HashMap::new() },
-        ]));
+        ]), "Bake generators");
         true
     }
 
@@ -236,7 +236,7 @@ impl Engine {
             return false;
         }
         let Some(snap) = self.render_mask(id, &layer, MaskPass::Alpha, false) else { return false };
-        self.push_undo(UndoEntry::Pixels(snap));
+        self.push_undo(UndoEntry::Pixels(snap), "Mask from alpha");
         true
     }
 
@@ -255,7 +255,7 @@ impl Engine {
         layer.generator.invert = false;
         layer.mask_stack.clear();
         let Some(snap) = self.render_mask(id, &layer, MaskPass::Bake, true) else { return false };
-        self.push_undo(UndoEntry::Pixels(snap));
+        self.push_undo(UndoEntry::Pixels(snap), "Mask from color ID");
         true
     }
 
@@ -278,7 +278,7 @@ impl Engine {
         let snap = self.snapshot_textures(&mut enc, gpu, PaintTarget::Mask);
         self.queue.submit([enc.finish()]);
         self.write_tex(&gpu.mask, &mask);
-        self.push_undo(UndoEntry::Pixels(Snapshot { layer: id, target: PaintTarget::Mask, textures: snap }));
+        self.push_undo(UndoEntry::Pixels(Snapshot { layer: id, target: PaintTarget::Mask, textures: snap }), "Import mask");
         self.composite_dirty = true;
         Ok(())
     }
@@ -337,7 +337,7 @@ impl Engine {
         let before = doc.layers.clone();
         let selected = doc.selected;
         let new_id = self.rasterize_fill_raw(doc, id)?;
-        self.record_layers(doc, before, selected);
+        self.record_layers_named(doc, before, selected, "Rasterize fill");
         Some(new_id)
     }
 

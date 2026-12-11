@@ -194,7 +194,7 @@ impl TexForgeApp {
         } else {
             self.doc.layers.insert(0, layer);
         }
-        self.engine.record_layers(&self.doc, before, sel);
+        self.engine.record_layers_named(&self.doc, before, sel, "Move layer");
     }
 
     /// Puts layer `id` into a new folder that takes its place in the stack, inside the
@@ -213,7 +213,7 @@ impl TexForgeApp {
         self.doc.layers[idx].parent = Some(fid);
         self.doc.layers.insert(idx, folder);
         self.doc.selected = Some(fid);
-        self.engine.record_layers(&self.doc, before, sel);
+        self.engine.record_layers_named(&self.doc, before, sel, "New folder");
     }
 
     /// Refuses a layer or folder placed inside `parent` when that would go deeper than

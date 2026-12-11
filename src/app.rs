@@ -17,6 +17,7 @@ mod fill;
 mod uvtools;
 mod uvview;
 mod materials;
+mod history;
 mod thumbs;
 mod export;
 mod layers;
@@ -149,6 +150,8 @@ pub struct TexForgeApp {
     uv: uvview::UvPanel,
     /// Material browser window and its state.
     materials: materials::MaterialsUi,
+    /// The History window (undo steps by name).
+    history_ui: history::HistoryUi,
     /// Layer thumbnails registered with egui.
     thumb_tex: layers::ThumbTextures,
     bake_ui: bake::BakeUi,
@@ -237,6 +240,7 @@ impl TexForgeApp {
             uvt: Default::default(),
             uv: Default::default(),
             materials: Default::default(),
+            history_ui: Default::default(),
             thumb_tex: Default::default(),
             bake_ui: bake::BakeUi::default(),
             hdri_path: None,
@@ -363,7 +367,7 @@ impl TexForgeApp {
     fn commit_layer_edit(&mut self) {
         if let Some((before, selected)) = self.layer_edit.take() {
             if before != self.doc.layers {
-                self.engine.record_layers(&self.doc, before, selected);
+                self.engine.record_layers_named(&self.doc, before, selected, "Layer properties");
             }
         }
     }
@@ -390,7 +394,7 @@ impl TexForgeApp {
         let idx = self.doc.selected.and_then(|id| self.doc.index_of(id)).map(|i| i + 1).unwrap_or(self.doc.layers.len());
         self.doc.selected = Some(layer.id);
         self.doc.layers.insert(idx, layer);
-        self.engine.record_layers(&self.doc, before, sel);
+        self.engine.record_layers_named(&self.doc, before, sel, "Add layer");
     }
 
     /// Adds a paint layer holding an image file in one channel.
@@ -417,7 +421,7 @@ impl TexForgeApp {
         let idx = self.doc.selected.and_then(|id| self.doc.index_of(id)).map(|i| i + 1).unwrap_or(self.doc.layers.len());
         self.doc.selected = Some(layer.id);
         self.doc.layers.insert(idx, layer);
-        self.engine.record_layers(&self.doc, before, sel);
+        self.engine.record_layers_named(&self.doc, before, sel, "Import map");
         self.status = format!("Imported {} as {}", path.display(), channel.label().to_lowercase());
     }
 
@@ -431,7 +435,7 @@ impl TexForgeApp {
         let idx = self.doc.index_of(src.id).unwrap() + 1;
         self.doc.layers.insert(idx, copy);
         self.doc.selected = Some(id);
-        self.engine.record_layers(&self.doc, before, sel);
+        self.engine.record_layers_named(&self.doc, before, sel, "Duplicate layer");
     }
 
     fn delete_layer(&mut self) {
@@ -450,7 +454,7 @@ impl TexForgeApp {
         }
         self.doc.selected = self.doc.layers.get(idx.saturating_sub(1)).or(self.doc.layers.first()).map(|l| l.id);
         // The GPU layer moves into the undo step rather than being freed.
-        self.engine.record_layers(&self.doc, before, sel);
+        self.engine.record_layers_named(&self.doc, before, sel, "Delete layer");
     }
 
     fn move_layer(&mut self, up: bool) {
@@ -459,7 +463,7 @@ impl TexForgeApp {
         if j < self.doc.layers.len() {
             let (before, sel) = self.layers_before();
             self.doc.layers.swap(idx, j);
-            self.engine.record_layers(&self.doc, before, sel);
+            self.engine.record_layers_named(&self.doc, before, sel, "Move layer");
         }
     }
 
@@ -788,6 +792,7 @@ impl TexForgeApp {
                 Action::AxisLeft => self.cam.axis_view(1, true),
                 Action::AxisBottom => self.cam.axis_view(2, true),
                 Action::Help => self.show_help = !self.show_help,
+                Action::History => self.history_ui.open = !self.history_ui.open,
                 Action::CopyLayer => self.copy_layer(),
                 Action::PasteLayer => self.paste_layer(),
                 Action::NewPaintLayer => self.add_layer(LayerKind::Paint),
@@ -977,6 +982,10 @@ impl TexForgeApp {
                 }
                 if ui.add_enabled(r > 0, egui::Button::new(format!("Redo   {}", self.keymap.label(Action::Redo)))).clicked() {
                     self.redo();
+                    ui.close();
+                }
+                if ui.button(format!("History   {}", self.keymap.label(Action::History))).clicked() {
+                    self.history_ui.open = !self.history_ui.open;
                     ui.close();
                 }
                 ui.separator();
@@ -1583,7 +1592,9 @@ impl TexForgeApp {
                 self.engine.sync_locks(&self.doc);
                 if self.engine.is_locked(id) {
                     self.status = "The layer is locked".into();
-                } else if self.start_stroke_ok(to_px(press_pos), target) && self.engine.begin_stroke(id, target) {
+                } else if self.start_stroke_ok(to_px(press_pos), target)
+                    && self.engine.begin_stroke_named(id, target, self.tool.stroke_name())
+                {
                     self.painting = true;
                     self.last_pointer = None;
                     self.lazy_pos = Some(press_pos);
@@ -1854,6 +1865,7 @@ impl eframe::App for TexForgeApp {
         self.reference_window(&ctx);
         self.export_window(&ctx);
         self.materials_window(&ctx);
+        self.history_window(&ctx);
         self.bake_window(&ctx);
         self.bake_tick(&ctx);
         self.confirm_window(&ctx);

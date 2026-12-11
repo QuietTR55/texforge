@@ -103,7 +103,7 @@ impl TexForgeApp {
         if let Some(l) = self.doc.layer_mut(id) {
             l.color_select.colors.push(rgb);
         }
-        self.engine.record_layers(&self.doc, before, selected);
+        self.engine.record_layers_named(&self.doc, before, selected, "Pick color");
         self.engine.composite_dirty = true;
         self.status = format!("Pick: added color {:02x}{:02x}{:02x}", color[0], color[1], color[2]);
     }
