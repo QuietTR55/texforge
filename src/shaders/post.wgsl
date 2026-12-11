@@ -78,7 +78,8 @@ fn fs_up(i: PostOut) -> @location(0) vec4<f32> {
 fn fs_final(i: PostOut) -> @location(0) vec4<f32> {
     let scene = textureSampleLevel(tex_a, post_samp, i.uv, 0.0);
     var c = scene.rgb;
-    c += post_sample(tex_b, i.uv) * post.bloom.y * post.bloom.w;
+    let glow = post_sample(tex_b, i.uv) * post.bloom.y * post.bloom.w;
+    c += glow;
 
     // Color grading, around middle grey (linear 0.18).
     c = max((c - 0.18) * post.grade.x + 0.18, vec3<f32>(0.0));
@@ -97,6 +98,8 @@ fn fs_final(i: PostOut) -> @location(0) vec4<f32> {
     let f = smoothstep(1.0 - max(post.vig.y, 0.001), 1.0, r);
     c *= 1.0 - post.vig.x * f;
 
-    // Alpha is the scene's: a transparent background stays transparent.
-    return vec4<f32>(max(c, vec3<f32>(0.0)), scene.a);
+    // Alpha is the scene's, raised by the glow so bloom over a transparent background still
+    // shows when the image is composited (an unlit background stays fully transparent).
+    let glow_a = clamp(max(glow.r, max(glow.g, glow.b)), 0.0, 1.0);
+    return vec4<f32>(max(c, vec3<f32>(0.0)), max(scene.a, glow_a));
 }

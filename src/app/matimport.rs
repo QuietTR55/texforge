@@ -75,7 +75,7 @@ impl TexForgeApp {
         }
         let name = layer.name.clone();
         self.doc.layers.insert(idx, layer);
-        self.engine.record_layers(&self.doc, before, sel);
+        self.engine.record_layers_named(&self.doc, before, sel, "Import texture set");
         let notes = if plan.notes.is_empty() { String::new() } else { format!(" ({})", plan.notes.join("; ")) };
         self.status = format!("Imported '{}': {}{}{}", name, plan.used_labels().join(", "), notes, saved);
     }
