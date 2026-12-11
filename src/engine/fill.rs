@@ -136,6 +136,7 @@ impl Engine {
             mode: [en(erase), en(textured), 0.0, 0.0],
             emissive: [m.emissive[0], m.emissive[1], m.emissive[2], en(m.enabled_ext[0])],
             opacity: [m.opacity, en(m.enabled_ext[1]), 0.0, 0.0],
+            normal: self.brush_normal_uniform(brush),
         };
         self.queue.write_buffer(&self.brush_buf, 0, bytemuck::bytes_of(&bu));
         match target {
@@ -153,6 +154,8 @@ impl Engine {
                     Res::View(&textures[4].view),
                     Res::View(bm[3]),
                     Res::View(bm[4]),
+                    Res::View(&textures[5].view),
+                    Res::View(bm[5]),
                 ]);
                 let mut pass = begin_pass(
                     &mut enc,
@@ -167,6 +170,11 @@ impl Engine {
                     None,
                 );
                 pass.set_pipeline(&self.pipes.apply_content);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..3, 0..1);
+                drop(pass);
+                let mut pass = begin_pass(&mut enc, "fill_apply_normal", &[color_attachment(&layer.n.view, None)], None);
+                pass.set_pipeline(&self.pipes.apply_normal);
                 pass.set_bind_group(0, &bg, &[]);
                 pass.draw(0..3, 0..1);
             }
@@ -184,6 +192,8 @@ impl Engine {
                     Res::View(&self.dummy[4].view),
                     Res::View(bm[3]),
                     Res::View(bm[4]),
+                    Res::View(&self.dummy[5].view),
+                    Res::View(bm[5]),
                 ]);
                 let mut pass = begin_pass(&mut enc, "fill_apply_mask", &[color_attachment(&layer.mask.view, None)], None);
                 pass.set_pipeline(&self.pipes.apply_mask);

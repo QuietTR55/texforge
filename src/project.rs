@@ -316,6 +316,10 @@ fn write_layer_pngs(dir: &Path, n: u32, layer: &Layer, px: LayerPixels) -> Resul
         if !px.o.is_empty() {
             ImageBuffer::<LumaA<u8>, Vec<u8>>::from_raw(n, n, px.o).context("layer o")?.save(base.with_extension("o.png"))?;
         }
+        // Normal (rg encoded xy, coverage in a): optional, like E and O.
+        if !px.n.is_empty() {
+            RgbaImage::from_raw(n, n, px.n).context("layer n")?.save(base.with_extension("n.png"))?;
+        }
     }
     GrayImage::from_raw(n, n, px.mask).context("mask")?.save(base.with_extension("mask.png"))?;
     Ok(())
@@ -338,6 +342,10 @@ fn read_layer_pngs(dir: &Path, n: u32, layer: &Layer) -> Result<(LayerId, LayerP
         }
         if base.with_extension("o.png").exists() {
             px.o = open_sized(&base.with_extension("o.png"), n, layer.id)?.to_luma_alpha8().into_raw();
+        }
+        // Older projects have no normal either: the layer keeps it empty.
+        if base.with_extension("n.png").exists() {
+            px.n = open_sized(&base.with_extension("n.png"), n, layer.id)?.to_rgba8().into_raw();
         }
     }
     Ok((layer.id, px))

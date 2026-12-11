@@ -8,11 +8,12 @@
 //! polygon fill runs with a textured brush (`brush_material_prepare` sets that up).
 
 use super::*;
+use crate::document::SourceKind;
 
 #[derive(Default)]
 pub struct BrushMatState {
-    /// A, B, H, E and O textures of the resolved brush material, at the layer resolution.
-    tex: Option<[Tex; 5]>,
+    /// A, B, H, E, O and N textures of the resolved brush material, at the layer resolution.
+    tex: Option<[Tex; 6]>,
     /// `sources_stamp` the textures were resolved with.
     stamp: Option<u64>,
     /// Whether the current stroke / fill reads the textures (false = flat brush).
@@ -47,10 +48,11 @@ impl Engine {
                     create_tex(&self.device, "brush_h", res, res, FMT_H, LAYER_USAGE),
                     create_tex(&self.device, "brush_e", res, res, FMT_E, LAYER_USAGE),
                     create_tex(&self.device, "brush_o", res, res, FMT_O, LAYER_USAGE),
+                    create_tex(&self.device, "brush_n", res, res, FMT_N, LAYER_USAGE),
                 ],
             };
             let mut enc = self.device.create_command_encoder(&Default::default());
-            self.record_resolve(&mut enc, &brush.material, &brush.sources, [&out[0], &out[1], &out[2], &out[3], &out[4]]);
+            self.record_resolve(&mut enc, &brush.material, &brush.sources, [&out[0], &out[1], &out[2], &out[3], &out[4], &out[5]]);
             self.queue.submit([enc.finish()]);
             self.brushmat.tex = Some(out);
             self.brushmat.stamp = Some(stamp);
@@ -60,12 +62,21 @@ impl Engine {
         true
     }
 
-    /// The A, B, H, E and O views the apply pass binds for the brush material: the resolved
+    /// The brush's normal uniform (`BrushUniform::normal`): enabled, the constant tilt (encoded
+    /// xy), and whether the textured brush supplies the normal (its normal image is present).
+    pub(super) fn brush_normal_uniform(&self, brush: &Brush) -> [f32; 4] {
+        let en = |b: bool| if b { 1.0 } else { 0.0 };
+        let textured = brush.sources.normal.kind == SourceKind::Image
+            && brush.sources.normal.image.is_some_and(|id| self.materials.images.contains_key(&id));
+        [en(brush.normal), brush.normal_tilt[0], brush.normal_tilt[1], en(brush.normal && textured)]
+    }
+
+    /// The A, B, H, E, O and N views the apply pass binds for the brush material: the resolved
     /// textures while a textured brush is active, otherwise placeholders the shader never reads.
-    pub(super) fn brush_mat_views(&self) -> [&wgpu::TextureView; 5] {
+    pub(super) fn brush_mat_views(&self) -> [&wgpu::TextureView; 6] {
         match (&self.brushmat.tex, self.brushmat.active) {
-            (Some(t), true) => [&t[0].view, &t[1].view, &t[2].view, &t[3].view, &t[4].view],
-            _ => [&self.dummy[0].view, &self.dummy[0].view, &self.dummy[0].view, &self.dummy[3].view, &self.dummy[4].view],
+            (Some(t), true) => [&t[0].view, &t[1].view, &t[2].view, &t[3].view, &t[4].view, &t[5].view],
+            _ => [&self.dummy[0].view, &self.dummy[0].view, &self.dummy[0].view, &self.dummy[3].view, &self.dummy[4].view, &self.dummy[5].view],
         }
     }
 }

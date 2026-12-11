@@ -39,6 +39,8 @@ struct OpsPipes {
     bake: wgpu::RenderPipeline,
     alpha: wgpu::RenderPipeline,
     rasterize: wgpu::RenderPipeline,
+    /// The normal channel of a rasterize (`fs_rasterize_n`), a pass of its own.
+    rasterize_n: wgpu::RenderPipeline,
 }
 
 /// Pipelines of this module, built on first use.
@@ -81,6 +83,7 @@ impl Engine {
             bake: pipe("mask_bake", "fs_mask_bake", &[target(FMT_MASK)]),
             alpha: pipe("mask_alpha", "fs_mask_alpha", &[target(FMT_MASK)]),
             rasterize: pipe("rasterize", "fs_rasterize", &[target(FMT_A), target(FMT_B), target(FMT_H), target(FMT_E), target(FMT_O)]),
+            rasterize_n: pipe("rasterize_n", "fs_rasterize_n", &[target(FMT_N)]),
         });
     }
 
@@ -148,6 +151,7 @@ impl Engine {
                         mask: resample(&px.mask, px.size, n, 1),
                         e: resample(&px.e, px.size, n, 4),
                         o: resample(&px.o, px.size, n, 2),
+                        n: resample(&px.n, px.size, n, 4),
                     }
                 };
                 self.write_layer(l.id, &px);
@@ -172,9 +176,9 @@ impl Engine {
         let res = self.res;
         self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&layer_uniform(layer)));
         let tmp = create_tex(&self.device, "mask_tmp", res, res, FMT_MASK, LAYER_USAGE);
-        let [a, b, h, e, o] = self.content_views(id, gpu);
+        let [a, b, h, e, o, n] = self.content_views(id, gpu);
         let d = &self.dummy[0].view;
-        let inp = super::layers::Inputs { prev: [d, d, d], a, b, h, e, o, mask: &gpu.mask.view };
+        let inp = super::layers::Inputs { prev: [d, d, d, d], a, b, h, e, o, n, mask: &gpu.mask.view };
         let bg = self.inputs_bind_group(&gpu.uniform, &inp);
         let bake_bg = self.gen_group(layer);
         let ops = self.ops.pipes.as_ref()?;
@@ -365,9 +369,9 @@ impl Engine {
             let src = self.layers.get(&id)?;
             let dst = self.layers.get(&paint.id)?;
             self.queue.write_buffer(&src.uniform, 0, bytemuck::bytes_of(&layer_uniform(&fill)));
-            let [a, b, h, e, o] = self.content_views(id, src);
+            let [a, b, h, e, o, n] = self.content_views(id, src);
             let d = &self.dummy[0].view;
-            let inp = super::layers::Inputs { prev: [d, d, d], a, b, h, e, o, mask: &src.mask.view };
+            let inp = super::layers::Inputs { prev: [d, d, d, d], a, b, h, e, o, n, mask: &src.mask.view };
             let bg = self.inputs_bind_group(&src.uniform, &inp);
             let bake_bg = self.gen_group(&fill);
             let pipe = &self.ops.pipes.as_ref()?.rasterize;
@@ -382,6 +386,13 @@ impl Engine {
                 ];
                 let mut p = begin_pass(&mut enc, "rasterize", &colors, None);
                 p.set_pipeline(pipe);
+                p.set_bind_group(0, &bg, &[]);
+                p.set_bind_group(1, &bake_bg, &[]);
+                p.draw(0..3, 0..1);
+            }
+            {
+                let mut p = begin_pass(&mut enc, "rasterize_normal", &[color_attachment(&dst.n.view, None)], None);
+                p.set_pipeline(&self.ops.pipes.as_ref()?.rasterize_n);
                 p.set_bind_group(0, &bg, &[]);
                 p.set_bind_group(1, &bake_bg, &[]);
                 p.draw(0..3, 0..1);

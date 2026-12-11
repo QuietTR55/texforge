@@ -51,7 +51,7 @@ fn paint_layer(engine: &mut Engine, doc: &mut Document, o: impl Fn(usize) -> u8,
         doc.layers.push(layer);
     }
     let id = doc.layers[0].id;
-    engine.write_layer(id, &LayerPixels { size: RES, a, b, h, mask: vec![255; n], e: em, o: op });
+    engine.write_layer(id, &LayerPixels { size: RES, a, b, h, mask: vec![255; n], e: em, o: op, ..Default::default() });
     engine.composite(doc);
 }
 

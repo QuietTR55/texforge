@@ -7,6 +7,7 @@ struct BrushUniform {
     mode: vec4<f32>,      // x: erase, y: textured brush material (see brush_material)
     emissive: vec4<f32>,  // rgb emissive, w = emissive enabled
     opacity: vec4<f32>,   // x = opacity, y = opacity enabled
+    normal: vec4<f32>,    // x = normal enabled, y, z = constant tilt (encoded xy), w = textured normal
 };
 
 @group(0) @binding(0) var<uniform> bu: BrushUniform;
@@ -25,6 +26,9 @@ struct BrushUniform {
 // The textured brush's emissive and opacity (brushmat.rs), read when mode.y is set.
 @group(0) @binding(10) var brush_e: texture_2d<f32>;
 @group(0) @binding(11) var brush_o: texture_2d<f32>;
+// Snapshot of the layer's normal (rg encoded, a coverage) and the textured brush's normal.
+@group(0) @binding(12) var base_n: texture_2d<f32>;
+@group(0) @binding(13) var brush_n: texture_2d<f32>;
 
 struct BrushSample {
     color: vec3<f32>,
@@ -49,6 +53,8 @@ fn brush_material(p: vec2<i32>) -> BrushSample {
     return m;
 }
 
+// The five color channels (A, B, H, E, O). The normal is a separate pass (fs_apply_normal):
+// six color targets would exceed the default 32 bytes per sample.
 struct ContentOut {
     @location(0) a: vec4<f32>,
     @location(1) b: vec4<f32>,
@@ -126,6 +132,26 @@ fn fs_apply_content(@builtin(position) frag: vec4<f32>) -> ContentOut {
         }
     }
     return o;
+}
+
+// The normal channel of a stroke: erase clears its coverage; otherwise the brush's tilt (constant,
+// or the textured brush's normal map) goes over the layer's by the stroke.
+@fragment
+fn fs_apply_normal(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(frag.xy);
+    let s = clamp(textureLoad(stroke, p, 0).r * bu.color.a, 0.0, 1.0);
+    let NR = textureLoad(base_n, p, 0);
+    if (bu.mode.x > 0.5) {
+        return vec4<f32>(NR.rg, NR.a * (1.0 - s), 0.0);
+    }
+    if (bu.normal.x > 0.5) {
+        var nt = bu.normal.yz;
+        if (bu.normal.w > 0.5) {
+            nt = textureLoad(brush_n, p, 0).rg;
+        }
+        return over_color(vec3<f32>(nt, 0.0), s, NR.rgb, NR.a);
+    }
+    return NR;
 }
 
 @fragment

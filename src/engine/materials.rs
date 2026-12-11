@@ -36,11 +36,14 @@ struct FillGpu {
     h: Tex,
     e: Tex,
     o: Tex,
+    n: Tex,
     stamp: u64,
 }
 
 pub(super) struct ResolveGpu {
     pipe: wgpu::RenderPipeline,
+    /// The normal channel (`fs_resolve_n`), a pass of its own.
+    pipe_n: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     mip_pipe: wgpu::RenderPipeline,
@@ -51,7 +54,7 @@ pub(super) struct ResolveGpu {
 
 #[derive(Default)]
 pub struct MaterialState {
-    images: BTreeMap<ImageId, ImageEntry>,
+    pub(super) images: BTreeMap<ImageId, ImageEntry>,
     next_image: ImageId,
     fills: HashMap<LayerId, FillGpu>,
     /// Bumped whenever the bake is redone (mesh or resolution change); triplanar fills depend on it.
@@ -79,7 +82,7 @@ pub(super) struct FillUniform {
     pcenter: [f32; 4],
     /// Object-space projections: per-axis stretch, xyz used (applied after the rotation).
     pstretch: [f32; 4],
-    /// Kinds of the emissive and opacity sources (x, y).
+    /// Kinds of the emissive and opacity sources (x, y); z = normal strength; w = the normal map is enabled.
     kinds2: [f32; 4],
     /// Procedural kind, scale, contrast, invert of the emissive and opacity sources.
     chan2: [[f32; 4]; 2],
@@ -245,6 +248,7 @@ impl Engine {
                 Bind::Sampler,
                 Bind::TexFilter,
                 Bind::TexFilter,
+                Bind::TexFilter,
             ],
         );
         let mip_layout = bgl(d, "image_mip", &[Bind::TexFilter, Bind::Sampler]);
@@ -258,6 +262,16 @@ impl Engine {
             fs: "fs_resolve",
             mesh: false,
             targets: &[target(FMT_A), target(FMT_B), target(FMT_H), target(FMT_E), target(FMT_O)],
+            depth: None,
+        });
+        let pipe_n = make_pipeline(d, PipeDesc {
+            label: "fill_resolve_normal",
+            layout: &layout(d, &layout_bgl),
+            module: &m_res,
+            vs: "vs_fullscreen",
+            fs: "fs_resolve_n",
+            mesh: false,
+            targets: &[target(FMT_N)],
             depth: None,
         });
         let mip_pipe = make_pipeline(d, PipeDesc {
@@ -290,7 +304,7 @@ impl Engine {
         });
         let dummy = create_tex(d, "fill_dummy", 1, 1, FMT_IMAGE, LAYER_USAGE);
         self.clear_tex(&dummy, 0.5);
-        self.materials.gpu = Some(ResolveGpu { pipe, layout: layout_bgl, sampler, mip_pipe, mip_layout, mip_sampler, dummy });
+        self.materials.gpu = Some(ResolveGpu { pipe, pipe_n, layout: layout_bgl, sampler, mip_pipe, mip_layout, mip_sampler, dummy });
     }
 
     /// Fingerprint of everything a resolved fill depends on.
@@ -305,9 +319,9 @@ impl Engine {
         h.finish()
     }
 
-    /// Records one resolve pass that evaluates `mat` / `src` into the five textures `out`
-    /// (A, B, H, E, O, sized like the layer resolution). Needs `ensure_resolve_gpu` first.
-    pub(super) fn record_resolve(&self, enc: &mut wgpu::CommandEncoder, mat: &Material, src: &FillSources, out: [&Tex; 5]) {
+    /// Records one resolve pass that evaluates `mat` / `src` into the six textures `out`
+    /// (A, B, H, E, O, N, sized like the layer resolution). Needs `ensure_resolve_gpu` first.
+    pub(super) fn record_resolve(&self, enc: &mut wgpu::CommandEncoder, mat: &Material, src: &FillSources, out: [&Tex; 6]) {
         let gpu = self.materials.gpu.as_ref().expect("resolve pipelines exist");
         let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fill_uniform"),
@@ -332,6 +346,7 @@ impl Engine {
             Res::Samp(&gpu.sampler),
             Res::View(img_view(4)),
             Res::View(img_view(5)),
+            Res::View(img_view(6)),
         ]);
         let mut pass = begin_pass(
             enc,
@@ -346,6 +361,11 @@ impl Engine {
             None,
         );
         pass.set_pipeline(&gpu.pipe);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        let mut pass = begin_pass(enc, "fill_resolve_normal", &[color_attachment(&out[5].view, None)], None);
+        pass.set_pipeline(&gpu.pipe_n);
         pass.set_bind_group(0, &bg, &[]);
         pass.draw(0..3, 0..1);
     }
@@ -371,34 +391,35 @@ impl Engine {
         let mut enc = self.device.create_command_encoder(&Default::default());
         for (layer, stamp) in todo {
             let reuse = self.materials.fills.remove(&layer.id).filter(|f| f.a.width == res);
-            let (a, b, h, e, o) = match reuse {
-                Some(f) => (f.a, f.b, f.h, f.e, f.o),
+            let (a, b, h, e, o, n) = match reuse {
+                Some(f) => (f.a, f.b, f.h, f.e, f.o, f.n),
                 None => (
                     create_tex(&self.device, "fill_a", res, res, FMT_A, LAYER_USAGE),
                     create_tex(&self.device, "fill_b", res, res, FMT_B, LAYER_USAGE),
                     create_tex(&self.device, "fill_h", res, res, FMT_H, LAYER_USAGE),
                     create_tex(&self.device, "fill_e", res, res, FMT_E, LAYER_USAGE),
                     create_tex(&self.device, "fill_o", res, res, FMT_O, LAYER_USAGE),
+                    create_tex(&self.device, "fill_n", res, res, FMT_N, LAYER_USAGE),
                 ),
             };
-            self.record_resolve(&mut enc, &layer.fill, &layer.sources, [&a, &b, &h, &e, &o]);
-            self.materials.fills.insert(layer.id, FillGpu { a, b, h, e, o, stamp });
+            self.record_resolve(&mut enc, &layer.fill, &layer.sources, [&a, &b, &h, &e, &o, &n]);
+            self.materials.fills.insert(layer.id, FillGpu { a, b, h, e, o, n, stamp });
         }
         self.queue.submit([enc.finish()]);
     }
 
     /// The textures `composite` should read as a layer's A / B / H / E / O channels: the
     /// resolved fill for image / procedural fills, the layer's own textures otherwise.
-    pub(super) fn content_views<'a>(&'a self, id: LayerId, gpu: &'a LayerGpu) -> [&'a wgpu::TextureView; 5] {
+    pub(super) fn content_views<'a>(&'a self, id: LayerId, gpu: &'a LayerGpu) -> [&'a wgpu::TextureView; 6] {
         match self.materials.fills.get(&id) {
-            Some(f) => [&f.a.view, &f.b.view, &f.h.view, &f.e.view, &f.o.view],
-            None => [&gpu.a.view, &gpu.b.view, &gpu.h.view, &gpu.e.view, &gpu.o.view],
+            Some(f) => [&f.a.view, &f.b.view, &f.h.view, &f.e.view, &f.o.view, &f.n.view],
+            None => [&gpu.a.view, &gpu.b.view, &gpu.h.view, &gpu.e.view, &gpu.o.view, &gpu.n.view],
         }
     }
 
     /// GPU memory of resolved fills and registered images, for diagnostics.
     pub fn material_bytes(&self) -> u64 {
-        let fills: u64 = self.materials.fills.values().map(|f| f.a.bytes() + f.b.bytes() + f.h.bytes() + f.e.bytes() + f.o.bytes()).sum();
+        let fills: u64 = self.materials.fills.values().map(|f| f.a.bytes() + f.b.bytes() + f.h.bytes() + f.e.bytes() + f.o.bytes() + f.n.bytes()).sum();
         let images: u64 = self.materials.images.values().map(|e| e.tex.bytes() * 4 / 3).sum();
         fills + images
     }
@@ -407,8 +428,9 @@ impl Engine {
 pub(super) fn fill_uniform(f: &Material, s: &FillSources, images: &BTreeMap<ImageId, ImageEntry>) -> FillUniform {
     let en = |b: bool| if b { 1.0 } else { 0.0 };
     let rot = s.rotation.to_radians();
-    let mut kinds = [0.0; 6];
-    let mut chan = [[0.0; 4]; 6];
+    let mut kinds = [0.0; 7];
+    let mut chan = [[0.0; 4]; 7];
+    // Six image channels can pick a component (the normal map keeps its xy).
     let mut chsel = [0.0; 8];
     for (i, c) in s.channels().enumerate() {
         chsel[i] = c.channel.min(4) as f32;
@@ -440,7 +462,7 @@ pub(super) fn fill_uniform(f: &Material, s: &FillSources, images: &BTreeMap<Imag
         pxf: euler_matrix(s.rotation3).map(|r| [r[0], r[1], r[2], 0.0]),
         pcenter: [s.center[0], s.center[1], s.center[2], 0.0],
         pstretch: [s.stretch[0].max(0.01), s.stretch[1].max(0.01), s.stretch[2].max(0.01), 0.0],
-        kinds2: [kinds[4], kinds[5], 0.0, 0.0],
+        kinds2: [kinds[4], kinds[5], s.normal.contrast, kinds[6]],
         chan2: [chan[4], chan[5]],
         chsel: [[chsel[0], chsel[1], chsel[2], chsel[3]], [chsel[4], chsel[5], 0.0, 0.0]],
     }

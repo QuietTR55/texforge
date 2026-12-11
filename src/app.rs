@@ -1418,6 +1418,14 @@ impl TexForgeApp {
                             layer.channel_blend.height = h;
                             layer.height_add = false;
                         }
+                        let mut nb = layer.channel_blend.normal;
+                        ui.label("Normal");
+                        egui::ComboBox::from_id_salt("ch_normal").selected_text(nb.label()).show_ui(ui, |ui| {
+                            for m in NormalBlend::ALL {
+                                ui.selectable_value(&mut nb, m, m.label());
+                            }
+                        });
+                        layer.channel_blend.normal = nb;
                     });
                 }
                 Self::stack_props(ui, layer, &folders);

@@ -32,6 +32,12 @@ pub const FMT_MAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 // a scalar. Composited into `mat2` (RGBA16F: rgb emissive, a opacity).
 pub const FMT_E: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub const FMT_O: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
+// Normal (paint layers and resolved fills): rg = tangent-space normal xy encoded 0..1 (OpenGL
+// convention, +Y up), a = coverage. b unused.
+pub const FMT_N: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+// Composited normal (`mat3`): the decoded xy in -1..1, Rg16F. Four bytes per sample keep the
+// composite's color attachments within the 32-byte default budget (3 x RGBA16F + this).
+const FMT_NRM: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 const FMT_BAKE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const FMT_NEAREST: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Uint;
 pub const FMT_VIEWPORT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -55,6 +61,7 @@ mod materials;
 mod brushmat;
 pub use materials::ImageEntry;
 mod layers;
+use layers::Accum;
 pub use layers::{MAX_FOLDER_DEPTH, THUMB_SIZE};
 pub mod idmask;
 mod uvtools;
@@ -96,6 +103,8 @@ struct BrushUniform {
     emissive: [f32; 4],
     /// Opacity: x = value, y = enabled.
     opacity: [f32; 4],
+    /// Normal: x = enabled, y, z = constant tilt (encoded xy), w = textured brush normal.
+    normal: [f32; 4],
 }
 
 #[repr(C)]
@@ -220,6 +229,8 @@ pub struct LayerGpu {
     /// Opacity (`FMT_O`).
     pub o: Tex,
     pub mask: Tex,
+    /// Normal (`FMT_N`).
+    pub n: Tex,
     uniform: wgpu::Buffer,
 }
 
@@ -232,7 +243,7 @@ impl Tex {
 
 impl LayerGpu {
     pub fn bytes(&self) -> u64 {
-        self.a.bytes() + self.b.bytes() + self.h.bytes() + self.e.bytes() + self.o.bytes() + self.mask.bytes()
+        self.a.bytes() + self.b.bytes() + self.h.bytes() + self.e.bytes() + self.o.bytes() + self.mask.bytes() + self.n.bytes()
     }
 }
 
@@ -252,6 +263,8 @@ pub struct LayerPixels {
     pub e: Vec<u8>,
     /// Rg8 opacity (opacity, coverage); empty when the layer has none.
     pub o: Vec<u8>,
+    /// Rgba8 normal (rg encoded xy, b unused, a coverage); empty when the layer has none.
+    pub n: Vec<u8>,
 }
 
 struct Snapshot {
@@ -464,10 +477,13 @@ struct Pipelines {
     bake: wgpu::RenderPipeline,
     dab: wgpu::RenderPipeline,
     apply_content: wgpu::RenderPipeline,
+    /// The normal channel of a stroke (`fs_apply_normal`), a pass of its own.
+    apply_normal: wgpu::RenderPipeline,
     apply_mask: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
     dilate: wgpu::RenderPipeline,
     mip: wgpu::RenderPipeline,
+    mip_n: wgpu::RenderPipeline,
     vp_mesh: wgpu::RenderPipeline,
     vp_wire: wgpu::RenderPipeline,
     vp_background: wgpu::RenderPipeline,
@@ -503,17 +519,19 @@ pub struct Engine {
     bake1: Tex,
     nearest: Tex,
     /// Ping-pong compositing accumulators: `accum[pair][k]`, k = 0 color, 1 rough/metal/height,
-    /// 2 emissive rgb + opacity a.
-    accum: [[Tex; 3]; 2],
+    /// 2 emissive rgb + opacity a, 3 normal xy (`mat3`).
+    accum: [[Tex; 4]; 2],
     pub mat0: Tex,
     pub mat1: Tex,
     /// Composited emissive (rgb) and opacity (a), RGBA16F with mips like `mat0`.
     pub mat2: Tex,
-    /// One single-level view per mip of `mat0` / `mat1` / `mat2`, to render the mip chain into.
-    mat_mips: [Vec<wgpu::TextureView>; 3],
+    /// Composited normal xy (Rg16F) with mips like `mat0`; decoded xy, see `FMT_NRM`.
+    pub mat3: Tex,
+    /// One single-level view per mip of `mat0` / `mat1` / `mat2` / `mat3`, to render the mip chain into.
+    mat_mips: [Vec<wgpu::TextureView>; 4],
     stroke_mask: Tex,
-    /// Placeholders: A, B, H, E, O (1×1).
-    dummy: [Tex; 5],
+    /// Placeholders: A, B, H, E, O, N (1×1).
+    dummy: [Tex; 6],
     /// R8 stamp with mips; 1×1 white when the brush has no alpha.
     brush_alpha: Tex,
     has_brush_alpha: bool,
@@ -767,8 +785,9 @@ impl Engine {
         let layouts = Layouts {
             empty: bgl(&device, "empty", &[]),
             dab: bgl(&device, "dab", &[Bind::Uniform, Bind::TexDepth, Bind::TexFilter, Bind::Sampler, Bind::TexFilter]),
-            // Uniform, stroke mask, snapshot A/B/H, textured brush A/B/H, snapshot E/O, textured brush E/O.
-            apply: bgl(&device, "apply", &[Bind::Uniform, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad]),
+            // Uniform, stroke mask, snapshot A/B/H, textured brush A/B/H, snapshot E/O, textured brush E/O,
+            // snapshot N, textured brush N.
+            apply: bgl(&device, "apply", &[Bind::Uniform, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad]),
             composite: bgl(
                 &device,
                 "composite",
@@ -786,14 +805,17 @@ impl Engine {
                     Bind::TexLoad,
                     Bind::TexLoad,
                     Bind::TexLoad,
+                    // prev3 (normal accumulator), layer N
+                    Bind::TexLoad,
+                    Bind::TexLoad,
                 ],
             ),
-            dilate: bgl(&device, "dilate", &[Bind::TexLoad, Bind::TexLoad, Bind::TexUint, Bind::TexLoad]),
+            dilate: bgl(&device, "dilate", &[Bind::TexLoad, Bind::TexLoad, Bind::TexUint, Bind::TexLoad, Bind::TexLoad]),
             mip: bgl(&device, "mip", &[Bind::TexLoad]),
             viewport: bgl(
                 &device,
                 "viewport",
-                &[Bind::Uniform, Bind::Sampler, Bind::TexFilter, Bind::TexFilter, Bind::TexFilter, Bind::TexFilter],
+                &[Bind::Uniform, Bind::Sampler, Bind::TexFilter, Bind::TexFilter, Bind::TexFilter, Bind::TexFilter, Bind::TexFilter],
             ),
             blit: bgl(&device, "blit", &[Bind::Uniform, Bind::TexFilter, Bind::Sampler]),
         };
@@ -875,6 +897,16 @@ impl Engine {
                 targets: &[target(FMT_A), target(FMT_B), target(FMT_H), target(FMT_E), target(FMT_O)],
                 depth: None,
             }),
+            apply_normal: make_pipeline(&device, PipeDesc {
+                label: "apply_normal",
+                layout: &l_apply,
+                module: &m_apply,
+                vs: "vs_fullscreen",
+                fs: "fs_apply_normal",
+                mesh: false,
+                targets: &[target(FMT_N)],
+                depth: None,
+            }),
             apply_mask: make_pipeline(&device, PipeDesc {
                 label: "apply_mask",
                 layout: &l_apply,
@@ -892,7 +924,7 @@ impl Engine {
                 vs: "vs_fullscreen",
                 fs: "fs_composite",
                 mesh: false,
-                targets: &[target(FMT_MAT), target(FMT_MAT), target(FMT_MAT)],
+                targets: &[target(FMT_MAT), target(FMT_MAT), target(FMT_MAT), target(FMT_NRM)],
                 depth: None,
             }),
             dilate: make_pipeline(&device, PipeDesc {
@@ -902,7 +934,7 @@ impl Engine {
                 vs: "vs_fullscreen",
                 fs: "fs_dilate",
                 mesh: false,
-                targets: &[target(FMT_MAT), target(FMT_MAT), target(FMT_MAT)],
+                targets: &[target(FMT_MAT), target(FMT_MAT), target(FMT_MAT), target(FMT_NRM)],
                 depth: None,
             }),
             mip: make_pipeline(&device, PipeDesc {
@@ -913,6 +945,16 @@ impl Engine {
                 fs: "fs_downsample",
                 mesh: false,
                 targets: &[target(FMT_MAT)],
+                depth: None,
+            }),
+            mip_n: make_pipeline(&device, PipeDesc {
+                label: "mip_n",
+                layout: &l_mip,
+                module: &m_mip,
+                vs: "vs_fullscreen",
+                fs: "fs_downsample",
+                mesh: false,
+                targets: &[target(FMT_NRM)],
                 depth: None,
             }),
             vp_mesh: make_pipeline(&device, PipeDesc {
@@ -1001,6 +1043,7 @@ impl Engine {
             create_tex(&device, "dummy_h", 1, 1, FMT_H, LAYER_USAGE),
             create_tex(&device, "dummy_e", 1, 1, FMT_E, LAYER_USAGE),
             create_tex(&device, "dummy_o", 1, 1, FMT_O, LAYER_USAGE),
+            create_tex(&device, "dummy_n", 1, 1, FMT_N, LAYER_USAGE),
         ];
 
         let brush_alpha = create_tex(&device, "brush_alpha", 1, 1, FMT_MASK, LAYER_USAGE);
@@ -1012,7 +1055,7 @@ impl Engine {
         );
         let mesh_gpu = Self::upload_mesh(&device, &mesh);
         let rt = Self::create_res_targets(&device, res);
-        let mat_mips = [mip_views(&rt.4), mip_views(&rt.5), mip_views(&rt.7)];
+        let mat_mips = [mip_views(&rt.4), mip_views(&rt.5), mip_views(&rt.7), mip_views(&rt.8)];
 
         let uv = uvview::UvState::new(&device);
         let lx = layers::LayerState::new(&device, &layouts.composite, &bakes.comp_layout);
@@ -1033,6 +1076,7 @@ impl Engine {
             mat0: rt.4,
             mat1: rt.5,
             mat2: rt.7,
+            mat3: rt.8,
             mat_mips,
             stroke_mask: rt.6,
             dummy,
@@ -1119,23 +1163,25 @@ impl Engine {
     }
 
     #[allow(clippy::type_complexity)]
-    fn create_res_targets(device: &wgpu::Device, res: u32) -> (Tex, Tex, Tex, [[Tex; 3]; 2], Tex, Tex, Tex, Tex) {
+    fn create_res_targets(device: &wgpu::Device, res: u32) -> (Tex, Tex, Tex, [[Tex; 4]; 2], Tex, Tex, Tex, Tex, Tex) {
         let rt = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let rt_rb = rt | wgpu::TextureUsages::COPY_SRC;
         let acc_usage = rt | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
         let acc = |l: &str| create_tex(device, l, res, res, FMT_MAT, acc_usage);
+        let acc_n = |l: &str| create_tex(device, l, res, res, FMT_NRM, acc_usage);
         (
             create_tex(device, "bake0", res, res, FMT_BAKE, rt_rb),
             create_tex(device, "bake1", res, res, FMT_BAKE, rt_rb | wgpu::TextureUsages::COPY_DST),
             create_tex(device, "nearest", res, res, FMT_NEAREST, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST),
             [
-                [acc("accum_a0"), acc("accum_a1"), acc("accum_a2")],
-                [acc("accum_b0"), acc("accum_b1"), acc("accum_b2")],
+                [acc("accum_a0"), acc("accum_a1"), acc("accum_a2"), acc_n("accum_a3")],
+                [acc("accum_b0"), acc("accum_b1"), acc("accum_b2"), acc_n("accum_b3")],
             ],
             create_mip_tex(device, "mat0", res, FMT_MAT, rt_rb),
             create_mip_tex(device, "mat1", res, FMT_MAT, rt_rb),
             create_tex(device, "stroke", res, res, FMT_STROKE, rt),
             create_mip_tex(device, "mat2", res, FMT_MAT, rt_rb),
+            create_mip_tex(device, "mat3", res, FMT_NRM, rt_rb),
         )
     }
 
@@ -1210,13 +1256,14 @@ impl Engine {
     pub fn add_layer(&mut self, layer: &Layer) {
         let (w, d) = (self.res, &self.device);
         // New textures start zeroed: no emissive, and no opacity coverage.
-        let (a, b, h, e, o) = match layer.kind {
+        let (a, b, h, e, o, n) = match layer.kind {
             LayerKind::Paint => (
                 create_tex(d, "layer_a", w, w, FMT_A, LAYER_USAGE),
                 create_tex(d, "layer_b", w, w, FMT_B, LAYER_USAGE),
                 create_tex(d, "layer_h", w, w, FMT_H, LAYER_USAGE),
                 create_tex(d, "layer_e", w, w, FMT_E, LAYER_USAGE),
                 create_tex(d, "layer_o", w, w, FMT_O, LAYER_USAGE),
+                create_tex(d, "layer_n", w, w, FMT_N, LAYER_USAGE),
             ),
             LayerKind::Fill | LayerKind::Adjustment | LayerKind::Filter | LayerKind::Folder => (
                 create_tex(d, "fill_a", 1, 1, FMT_A, LAYER_USAGE),
@@ -1224,6 +1271,7 @@ impl Engine {
                 create_tex(d, "fill_h", 1, 1, FMT_H, LAYER_USAGE),
                 create_tex(d, "fill_e", 1, 1, FMT_E, LAYER_USAGE),
                 create_tex(d, "fill_o", 1, 1, FMT_O, LAYER_USAGE),
+                create_tex(d, "fill_n", 1, 1, FMT_N, LAYER_USAGE),
             ),
         };
         let mask = create_tex(d, "layer_mask", w, w, FMT_MASK, LAYER_USAGE);
@@ -1234,7 +1282,7 @@ impl Engine {
             mapped_at_creation: false,
         });
         self.clear_tex(&mask, 1.0);
-        self.layers.insert(layer.id, LayerGpu { a, b, h, e, o, mask, uniform });
+        self.layers.insert(layer.id, LayerGpu { a, b, h, e, o, mask, n, uniform });
         self.composite_dirty = true;
     }
 
@@ -1320,7 +1368,7 @@ impl Engine {
 
     fn snapshot_textures(&self, enc: &mut wgpu::CommandEncoder, layer: &LayerGpu, target: PaintTarget) -> Vec<Tex> {
         let srcs: Vec<&Tex> = match target {
-            PaintTarget::Content => vec![&layer.a, &layer.b, &layer.h, &layer.e, &layer.o],
+            PaintTarget::Content => vec![&layer.a, &layer.b, &layer.h, &layer.e, &layer.o, &layer.n],
             PaintTarget::Mask => vec![&layer.mask],
         };
         srcs.into_iter()
@@ -1474,6 +1522,7 @@ impl Engine {
             mode: [en(tool == Tool::Erase), en(textured), 0.0, 0.0],
             emissive: [m.emissive[0], m.emissive[1], m.emissive[2], en(m.enabled_ext[0])],
             opacity: [m.opacity, en(m.enabled_ext[1]), 0.0, 0.0],
+            normal: self.brush_normal_uniform(brush),
         };
         self.queue.write_buffer(&self.brush_buf, 0, bytemuck::bytes_of(&bu));
 
@@ -1494,6 +1543,8 @@ impl Engine {
                     Res::View(&snap.textures[4].view),
                     Res::View(bm[3]),
                     Res::View(bm[4]),
+                    Res::View(&snap.textures[5].view),
+                    Res::View(bm[5]),
                 ]);
                 let mut pass = begin_pass(
                     &mut enc,
@@ -1508,6 +1559,11 @@ impl Engine {
                     None,
                 );
                 pass.set_pipeline(&self.pipes.apply_content);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..3, 0..1);
+                drop(pass);
+                let mut pass = begin_pass(&mut enc, "apply_normal", &[color_attachment(&layer.n.view, None)], None);
+                pass.set_pipeline(&self.pipes.apply_normal);
                 pass.set_bind_group(0, &bg, &[]);
                 pass.draw(0..3, 0..1);
             }
@@ -1525,6 +1581,8 @@ impl Engine {
                     Res::View(&self.dummy[4].view),
                     Res::View(bm[3]),
                     Res::View(bm[4]),
+                    Res::View(&self.dummy[5].view),
+                    Res::View(bm[5]),
                 ]);
                 let mut pass = begin_pass(&mut enc, "apply_mask", &[color_attachment(&layer.mask.view, None)], None);
                 pass.set_pipeline(&self.pipes.apply_mask);
@@ -1607,6 +1665,7 @@ impl Engine {
                 std::mem::swap(&mut layer.h, &mut snap.textures[2]);
                 std::mem::swap(&mut layer.e, &mut snap.textures[3]);
                 std::mem::swap(&mut layer.o, &mut snap.textures[4]);
+                std::mem::swap(&mut layer.n, &mut snap.textures[5]);
             }
             PaintTarget::Mask => std::mem::swap(&mut layer.mask, &mut snap.textures[0]),
         }
@@ -1734,6 +1793,7 @@ impl Engine {
             Res::View(&self.accum[cur][1].view),
             Res::View(&self.nearest.view),
             Res::View(&self.accum[cur][2].view),
+            Res::View(&self.accum[cur][3].view),
         ]);
         {
             let mut pass = begin_pass(
@@ -1743,6 +1803,7 @@ impl Engine {
                     color_attachment(&self.mat_mips[0][0], None),
                     color_attachment(&self.mat_mips[1][0], None),
                     color_attachment(&self.mat_mips[2][0], None),
+                    color_attachment(&self.mat_mips[3][0], None),
                 ],
                 None,
             );
@@ -1750,11 +1811,12 @@ impl Engine {
             pass.set_bind_group(0, &bg, &[]);
             pass.draw(0..3, 0..1);
         }
-        for views in &self.mat_mips {
+        for (k, views) in self.mat_mips.iter().enumerate() {
             for pair in views.windows(2) {
                 let bg = bind_group(&self.device, &self.layouts.mip, &[Res::View(&pair[0])]);
                 let mut pass = begin_pass(&mut enc, "mip", &[color_attachment(&pair[1], None)], None);
-                pass.set_pipeline(&self.pipes.mip);
+                // The normal accumulator is Rg16F: it has its own pipeline (`mip_n`).
+                pass.set_pipeline(if k == 3 { &self.pipes.mip_n } else { &self.pipes.mip });
                 pass.set_bind_group(0, &bg, &[]);
                 pass.draw(0..3, 0..1);
             }
@@ -1768,19 +1830,19 @@ impl Engine {
     pub(super) fn gen_group(&self, layer: &Layer) -> wgpu::BindGroup {
         let anchor = layer.anchor_target().and_then(|id| {
             let gpu = self.layers.get(&id)?;
-            let [a, _, h, _, _] = self.content_views(id, gpu);
-            Some([a, h])
+            let [a, _, h, _, _, _] = self.content_views(id, gpu);
+            Some(if bake::anchor_reads_height(layer) { h } else { a })
         });
-        self.bakes.composite_group(&self.device, layer, &self.ids.tex.view, anchor, [&self.dummy[0].view, &self.dummy[2].view])
+        self.bakes.composite_group(&self.device, layer, &self.ids.tex.view, anchor, &self.dummy[0].view)
     }
 
     /// One layer's compositing pass: blends it onto `src` (the material accumulated so far)
     /// and writes the result to `dst`.
-    fn composite_layer(&self, enc: &mut wgpu::CommandEncoder, layer: &Layer, gpu: &LayerGpu, src: [&wgpu::TextureView; 3], dst: [&wgpu::TextureView; 3]) {
+    fn composite_layer(&self, enc: &mut wgpu::CommandEncoder, layer: &Layer, gpu: &LayerGpu, src: Accum, dst: Accum) {
         let lu = layer_uniform(layer);
         self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&lu));
         // Image / procedural fills read their resolved textures (`engine/materials.rs`).
-        let [view_a, view_b, view_h, view_e, view_o] = self.content_views(layer.id, gpu);
+        let [view_a, view_b, view_h, view_e, view_o, view_n] = self.content_views(layer.id, gpu);
         let bg = bind_group(&self.device, &self.layouts.composite, &[
             Res::Buf(&gpu.uniform),
             Res::View(src[0]),
@@ -1794,12 +1856,14 @@ impl Engine {
             Res::View(src[2]),
             Res::View(view_e),
             Res::View(view_o),
+            Res::View(src[3]),
+            Res::View(view_n),
         ]);
         let bake_bg = self.gen_group(layer);
         let mut pass = begin_pass(
             enc,
             "composite",
-            &[color_attachment(dst[0], None), color_attachment(dst[1], None), color_attachment(dst[2], None)],
+            &[color_attachment(dst[0], None), color_attachment(dst[1], None), color_attachment(dst[2], None), color_attachment(dst[3], None)],
             None,
         );
         pass.set_pipeline(&self.pipes.composite);
@@ -1865,6 +1929,7 @@ impl Engine {
             Res::View(&self.mat1.view),
             Res::View(&self.bake1.view),
             Res::View(&self.mat2.view),
+            Res::View(&self.mat3.view),
         ]);
         self.draw_viewport(cam, settings, &bg);
         // Painting must not use a camera that changed mid-stroke.
@@ -1952,6 +2017,7 @@ impl Engine {
         l.h = self.resampled(&l.h, res);
         l.e = self.resampled(&l.e, res);
         l.o = self.resampled(&l.o, res);
+        l.n = self.resampled(&l.n, res);
         l.mask = self.resampled(&l.mask, res);
     }
 
@@ -2003,7 +2069,8 @@ impl Engine {
         self.mat0 = rt.4;
         self.mat1 = rt.5;
         self.mat2 = rt.7;
-        self.mat_mips = [mip_views(&self.mat0), mip_views(&self.mat1), mip_views(&self.mat2)];
+        self.mat3 = rt.8;
+        self.mat_mips = [mip_views(&self.mat0), mip_views(&self.mat1), mip_views(&self.mat2), mip_views(&self.mat3)];
         self.clear_emissive_opacity();
         self.stroke_mask = rt.6;
         self.lx.free_buffers();
@@ -2132,6 +2199,21 @@ impl Engine {
         bytemuck::cast_slice(&self.read_texture(&self.mat2)).to_vec()
     }
 
+    /// Final (dilated) normal: rg f16 per texel, the decoded tangent-space xy (-1..1) that the
+    /// layers' normal channel composes to. A flat stack reads as zeros.
+    pub fn read_material_normal(&self) -> Vec<half::f16> {
+        bytemuck::cast_slice(&self.read_texture(&self.mat3)).to_vec()
+    }
+
+    /// The composited normal xy (decoded) at a UV coordinate. Composite first if the layers changed.
+    pub fn sample_normal(&self, uv: [f32; 2]) -> [f32; 2] {
+        let n = self.res as f32;
+        let (x, y) = ((uv[0] * n).clamp(0.0, n - 1.0) as u32, (uv[1] * n).clamp(0.0, n - 1.0) as u32);
+        let c = self.read_texel(&self.mat3, x, y);
+        let c: &[half::f16] = bytemuck::cast_slice(&c);
+        [c[0].to_f32(), c[1].to_f32()]
+    }
+
     pub fn read_layer(&self, id: LayerId) -> Option<LayerPixels> {
         let l = self.layers.get(&id)?;
         let paint = l.a.width > 1;
@@ -2143,6 +2225,7 @@ impl Engine {
             mask: self.read_texture(&l.mask),
             e: if paint { self.read_texture(&l.e) } else { Vec::new() },
             o: if paint { self.read_texture(&l.o) } else { Vec::new() },
+            n: if paint { self.read_texture(&l.n) } else { Vec::new() },
         })
     }
 
@@ -2162,6 +2245,10 @@ impl Engine {
             }
             if px.o.len() == l.o.bytes() as usize {
                 self.write_tex(&l.o, &px.o);
+            }
+            // Older projects have no normal: those layers keep it empty.
+            if px.n.len() == l.n.bytes() as usize {
+                self.write_tex(&l.n, &px.n);
             }
         }
         if !px.mask.is_empty() {
@@ -2207,7 +2294,7 @@ fn layer_uniform(layer: &Layer) -> LayerUniform {
             layer.channel_blend.rough.index() as f32,
             layer.channel_blend.metal.index() as f32,
             layer.height_blend().index() as f32,
-            0.0,
+            layer.channel_blend.normal.index() as f32,
         ],
         ext: [f.emissive[0], f.emissive[1], f.emissive[2], en(f.enabled_ext[0])],
         ext2: [f.opacity, en(f.enabled_ext[1]), 0.0, 0.0],

@@ -14,7 +14,7 @@ struct CloneUniform {
     params: vec4<f32>,     // stroke opacity, _, _, _
     channels: vec4<f32>,   // enabled: color, roughness, metallic, height
     uv: vec4<f32>,         // 2D view: source offset in UV (x, y), _, _ (z = 1 in UV mode)
-    ext: vec4<f32>,        // emissive enabled, opacity enabled, _, _ (cloned with the color)
+    ext: vec4<f32>,        // emissive enabled, opacity enabled, normal enabled, _ (cloned with the color)
 };
 
 @group(0) @binding(0) var<uniform> cu: CloneUniform;
@@ -47,6 +47,19 @@ fn fs_uvmap(i: UvOut) -> @location(0) vec4<f32> {
 // Emissive (rgb, coverage) and opacity (opacity, coverage) of the pre-stroke layer.
 @group(0) @binding(8) var base_e: texture_2d<f32>;
 @group(0) @binding(9) var base_o: texture_2d<f32>;
+// Normal (rg encoded, a coverage) of the pre-stroke layer.
+@group(0) @binding(10) var base_n: texture_2d<f32>;
+
+// All six channels of a clone texel. The entry points below output one or the other: six color
+// targets would exceed the default 32 bytes per sample, so the normal is a pass of its own.
+struct CloneAll {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    h: vec4<f32>,
+    e: vec4<f32>,
+    o: vec4<f32>,
+    n: vec4<f32>,
+};
 
 struct CloneOut {
     @location(0) a: vec4<f32>,
@@ -58,13 +71,17 @@ struct CloneOut {
 
 // Blends the sampled source texels (SA/SB/SH/SE/SO) into the current texels (A/B/H/E/O) under
 // coverage cov. Emissive and opacity come along when the brush's flags are set.
-fn clone_blend(A: vec4<f32>, B: vec4<f32>, H: vec4<f32>, E: vec4<f32>, O: vec4<f32>, SA: vec4<f32>, SB: vec4<f32>, SH: vec4<f32>, SE: vec4<f32>, SO: vec4<f32>, cov: f32) -> CloneOut {
-    var o: CloneOut;
+fn clone_blend(A: vec4<f32>, B: vec4<f32>, H: vec4<f32>, E: vec4<f32>, O: vec4<f32>, N: vec4<f32>, SA: vec4<f32>, SB: vec4<f32>, SH: vec4<f32>, SE: vec4<f32>, SO: vec4<f32>, SN: vec4<f32>, cov: f32) -> CloneAll {
+    var o: CloneAll;
     o.a = A;
     o.b = B;
     o.h = vec4<f32>(H.rg, 0.0, 1.0);
     o.e = E;
     o.o = O;
+    o.n = N;
+    if (cu.ext.z > 0.5) {
+        o.n = over_color(SN.rgb, cov * SN.a, N.rgb, N.a);
+    }
     if (cu.channels.x > 0.5) {
         o.a = over_color(SA.rgb, cov * SA.a, A.rgb, A.a);
     }
@@ -93,20 +110,21 @@ fn clone_blend(A: vec4<f32>, B: vec4<f32>, H: vec4<f32>, E: vec4<f32>, O: vec4<f
     return o;
 }
 
-@fragment
-fn fs_clone(@builtin(position) frag: vec4<f32>) -> CloneOut {
+fn fs_clone_at(frag: vec4<f32>) -> CloneAll {
     let p = vec2<i32>(frag.xy);
     let A = textureLoad(base_a, p, 0);
     let B = textureLoad(base_b, p, 0);
     let H = textureLoad(base_h, p, 0);
     let E = textureLoad(base_e, p, 0);
     let O = textureLoad(base_o, p, 0);
-    var o: CloneOut;
+    let N = textureLoad(base_n, p, 0);
+    var o: CloneAll;
     o.a = A;
     o.b = B;
     o.h = vec4<f32>(H.rg, 0.0, 1.0);
     o.e = E;
     o.o = O;
+    o.n = N;
 
     let cov = clamp(textureLoad(stroke, p, 0).r * cu.params.x, 0.0, 1.0);
     if (cov <= 0.0) {
@@ -134,25 +152,27 @@ fn fs_clone(@builtin(position) frag: vec4<f32>) -> CloneOut {
     let SH = textureSampleLevel(base_h, samp, m.xy, 0.0);
     let SE = textureSampleLevel(base_e, samp, m.xy, 0.0);
     let SO = textureSampleLevel(base_o, samp, m.xy, 0.0);
-    return clone_blend(A, B, H, E, O, SA, SB, SH, SE, SO, cov);
+    let SN = textureSampleLevel(base_n, samp, m.xy, 0.0);
+    return clone_blend(A, B, H, E, O, N, SA, SB, SH, SE, SO, SN, cov);
 }
 
 // 2D view: the texel's UV is its center in the layer; the source is that UV plus the offset.
 // Sources outside the texture are skipped (the 3D path skips off-screen sources the same way).
-@fragment
-fn fs_clone_uv(@builtin(position) frag: vec4<f32>) -> CloneOut {
+fn fs_clone_uv_at(frag: vec4<f32>) -> CloneAll {
     let p = vec2<i32>(frag.xy);
     let A = textureLoad(base_a, p, 0);
     let B = textureLoad(base_b, p, 0);
     let H = textureLoad(base_h, p, 0);
     let E = textureLoad(base_e, p, 0);
     let O = textureLoad(base_o, p, 0);
-    var o: CloneOut;
+    let N = textureLoad(base_n, p, 0);
+    var o: CloneAll;
     o.a = A;
     o.b = B;
     o.h = vec4<f32>(H.rg, 0.0, 1.0);
     o.e = E;
     o.o = O;
+    o.n = N;
 
     let cov = clamp(textureLoad(stroke, p, 0).r * cu.params.x, 0.0, 1.0);
     if (cov <= 0.0) {
@@ -169,5 +189,40 @@ fn fs_clone_uv(@builtin(position) frag: vec4<f32>) -> CloneOut {
     let SH = textureSampleLevel(base_h, samp, src, 0.0);
     let SE = textureSampleLevel(base_e, samp, src, 0.0);
     let SO = textureSampleLevel(base_o, samp, src, 0.0);
-    return clone_blend(A, B, H, E, O, SA, SB, SH, SE, SO, cov);
+    let SN = textureSampleLevel(base_n, samp, src, 0.0);
+    return clone_blend(A, B, H, E, O, N, SA, SB, SH, SE, SO, SN, cov);
+}
+
+@fragment
+fn fs_clone(@builtin(position) frag: vec4<f32>) -> CloneOut {
+    let c = fs_clone_at(frag);
+    var o: CloneOut;
+    o.a = c.a;
+    o.b = c.b;
+    o.h = c.h;
+    o.e = c.e;
+    o.o = c.o;
+    return o;
+}
+
+@fragment
+fn fs_clone_n(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    return fs_clone_at(frag).n;
+}
+
+@fragment
+fn fs_clone_uv(@builtin(position) frag: vec4<f32>) -> CloneOut {
+    let c = fs_clone_uv_at(frag);
+    var o: CloneOut;
+    o.a = c.a;
+    o.b = c.b;
+    o.h = c.h;
+    o.e = c.e;
+    o.o = c.o;
+    return o;
+}
+
+@fragment
+fn fs_clone_uv_n(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    return fs_clone_uv_at(frag).n;
 }

@@ -10,8 +10,8 @@ use std::fmt::Write;
 
 #[derive(Default)]
 pub(super) struct CompCache {
-    /// Color, rough/metal/height and emissive/opacity of the accumulator before the item.
-    tex: Option<[Tex; 3]>,
+    /// Color, rough/metal/height, emissive/opacity and normal of the accumulator before the item.
+    tex: Option<[Tex; 4]>,
     /// The signature of the prefix `tex` holds.
     sig: Option<String>,
     /// Off: `composite` never builds or uses the cache.
@@ -50,6 +50,7 @@ impl Engine {
                 color_attachment(&self.accum[0][0].view, Some([0.5, 0.5, 0.5, 1.0])),
                 color_attachment(&self.accum[0][1].view, Some([0.5, 0.0, 0.5, 1.0])),
                 color_attachment(&self.accum[0][2].view, Some([0.0, 0.0, 0.0, 1.0])),
+                color_attachment(&self.accum[0][3].view, Some([0.0, 0.0, 0.0, 1.0])),
             ],
             None,
         );

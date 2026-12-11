@@ -14,10 +14,11 @@ pub const MAX_TRIANGLES: usize = 16_000_000;
 pub const DEFAULT_GPU_BUDGET: u64 = 6 << 30;
 
 /// Bytes per texel of one paint layer: A RGBA8 + B RGBA8 + H RG16F + E RGBA8 + O RG8 +
-/// mask R8 = 19.
-pub const LAYER_BYTES_PER_TEXEL: u64 = 19;
-/// Composite ping-pong targets (three RGBA16F materials, two buffers each) plus mips (+1/3).
-pub const COMPOSITE_BYTES_PER_TEXEL: u64 = 48 * 4 / 3;
+/// N RGBA8 + mask R8 = 23.
+pub const LAYER_BYTES_PER_TEXEL: u64 = 23;
+/// Composite ping-pong targets (two buffers of three RGBA16F materials and one RG16F normal)
+/// plus mips (+1/3).
+pub const COMPOSITE_BYTES_PER_TEXEL: u64 = 2 * (3 * 8 + 4) * 4 / 3;
 /// Baked mesh maps (AO, thickness, position, normal, curvature) and the stroke mask.
 pub const BAKE_BYTES_PER_TEXEL: u64 = 16;
 

@@ -5,8 +5,11 @@
 //   target 2 (H): height, height enabled
 //   target 3 (E): emissive rgb, emissive enabled (constant from the material)
 //   target 4 (O): opacity, opacity enabled (constant from the material)
+//   target 5 (N): normal xy as stored (rg, encoded like a paint layer's), coverage (a); the
+//                 normal map is an image only, and its tangent-space xy is taken as is
 // Channels 0..6 in `kind_of` / `chan_of` order: color, roughness, metallic, height, emissive
-// (rgb), opacity. Emissive and opacity can come from images or patterns too.
+// (rgb), opacity. Emissive and opacity can come from images or patterns too. Channel 6 is
+// the normal map (`kinds2.w` = 1 when it is enabled; it is always sampled as an image).
 
 struct FillUniform {
     color: vec4<f32>,   // constant sRGB color, color enabled
@@ -21,7 +24,7 @@ struct FillUniform {
     pxf: array<vec4<f32>, 3>, // object-space rotation matrix rows (xyz)
     pcenter: vec4<f32>, // object-space projection center (xyz)
     pstretch: vec4<f32>, // object-space per-axis stretch (xyz)
-    kinds2: vec4<f32>,  // emissive, opacity: kind as above (x, y)
+    kinds2: vec4<f32>,  // emissive, opacity: kind as above (x, y); normal: strength (z), enabled (w)
     chan2: array<vec4<f32>, 2>, // emissive, opacity: chan as above
     chsel: array<vec4<f32>, 2>, // image channel per source (0 luminance, 1..4 R G B A), six used
 };
@@ -36,6 +39,7 @@ struct FillUniform {
 @group(0) @binding(7) var samp: sampler;
 @group(0) @binding(8) var img4: texture_2d<f32>;
 @group(0) @binding(9) var img5: texture_2d<f32>;
+@group(0) @binding(10) var img6: texture_2d<f32>;
 
 // Object-space rotation of a vector (rotation only; no center, no stretch).
 fn xf(v: vec3<f32>) -> vec3<f32> {
@@ -92,7 +96,8 @@ fn sample_img(c: i32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32
         case 2: { return textureSampleGrad(img2, samp, uv, ddx, ddy); }
         case 3: { return textureSampleGrad(img3, samp, uv, ddx, ddy); }
         case 4: { return textureSampleGrad(img4, samp, uv, ddx, ddy); }
-        default: { return textureSampleGrad(img5, samp, uv, ddx, ddy); }
+        case 5: { return textureSampleGrad(img5, samp, uv, ddx, ddy); }
+        default: { return textureSampleGrad(img6, samp, uv, ddx, ddy); }
     }
 }
 
@@ -104,7 +109,8 @@ fn kind_of(c: i32) -> u32 {
         case 2: { k = fu.kinds.z; }
         case 3: { k = fu.kinds.w; }
         case 4: { k = fu.kinds2.x; }
-        default: { k = fu.kinds2.y; }
+        case 5: { k = fu.kinds2.y; }
+        default: { k = 1.0; }
     }
     return u32(k + 0.5);
 }
@@ -160,6 +166,15 @@ fn procedural(kind: u32, q: vec3<f32>) -> f32 {
     }
 }
 
+struct FillOut_all {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    h: vec4<f32>,
+    e: vec4<f32>,
+    o: vec4<f32>,
+    n: vec4<f32>,
+};
+
 struct FillOut {
     @location(0) a: vec4<f32>,
     @location(1) b: vec4<f32>,
@@ -168,8 +183,7 @@ struct FillOut {
     @location(4) o: vec4<f32>,
 };
 
-@fragment
-fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
+fn fs_resolve_at(frag: vec4<f32>) -> FillOut_all {
     let p = vec2<i32>(frag.xy);
     let res = vec2<f32>(textureDimensions(bake0));
     let uv = frag.xy / res;
@@ -242,8 +256,8 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
         pq = pos;
     }
 
-    var values = array<vec4<f32>, 6>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
-    for (var c = 0; c < 6; c = c + 1) {
+    var values = array<vec4<f32>, 7>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+    for (var c = 0; c < 7; c = c + 1) {
         let kind = kind_of(c);
         var v = vec4<f32>(0.0);
         if (kind == 1u) {
@@ -256,17 +270,18 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
             } else {
                 v = sample_img(c, uv_t, uv_dx, uv_dy);
             }
-            if (chan_of(c).w > 0.5) {
+            if (c < 6 && chan_of(c).w > 0.5) {
                 v = vec4<f32>(1.0 - v.rgb, v.a);
             }
-            // Luminance for the scalar channels, or one picked channel of a packed map.
+            // Luminance for the scalar channels, or one picked channel of a packed map (the normal
+            // map keeps its xy).
             var l = dot(v.rgb, vec3<f32>(0.299, 0.587, 0.114));
             let sel = chsel_of(c);
             if (sel > 0u) {
                 l = v[sel - 1u];
             }
             v = vec4<f32>(v.rgb, l);
-        } else if (kind == 2u) {
+        } else if (kind == 2u && c < 6) {
             var n = procedural(u32(chan_of(c).x + 0.5), pq * chan_of(c).y);
             if (chan_of(c).w > 0.5) {
                 n = 1.0 - n;
@@ -294,7 +309,7 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
         }
     }
 
-    var o: FillOut;
+    var o: FillOut_all;
     o.a = vec4<f32>(color, fu.color.w);
     o.b = vec4<f32>(s.x, s.y, fu.en.x, fu.en.y);
     o.h = vec4<f32>(s.z, fu.en.z, 0.0, 0.0);
@@ -316,5 +331,26 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
     }
     o.e = vec4<f32>(emis, fu.ext.w);
     o.o = vec4<f32>(opac, fu.ext2.y, 0.0, 0.0);
+    // Normal map: the image's xy (tangent space, as stored) with the enable flag as coverage.
+    // Strength scales the tilt (kinds2.z, the normal source's contrast field): 1 keeps the map.
+    let tilt = (values[6].rg * 2.0 - 1.0) * fu.kinds2.z;
+    o.n = vec4<f32>(tilt * 0.5 + 0.5, 0.0, fu.kinds2.w);
     return o;
+}
+
+@fragment
+fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
+    let c = fs_resolve_at(frag);
+    var o: FillOut;
+    o.a = c.a;
+    o.b = c.b;
+    o.h = c.h;
+    o.e = c.e;
+    o.o = c.o;
+    return o;
+}
+
+@fragment
+fn fs_resolve_n(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    return fs_resolve_at(frag).n;
 }

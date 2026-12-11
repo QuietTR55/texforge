@@ -214,12 +214,39 @@ impl ScalarBlend {
     }
 }
 
-/// Per-channel blend modes of a layer's roughness, metallic and height.
+/// How a layer's normal map combines with the normals below.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NormalBlend {
+    /// Plain interpolation towards the layer's normal by its coverage.
+    #[default]
+    Normal,
+    /// Detail-oriented (whiteout) combine: the layer's tilt is added to the tilt below.
+    Combine,
+}
+
+impl NormalBlend {
+    pub const ALL: [NormalBlend; 2] = [NormalBlend::Normal, NormalBlend::Combine];
+    pub fn label(self) -> &'static str {
+        match self {
+            NormalBlend::Normal => "Normal",
+            NormalBlend::Combine => "Combine",
+        }
+    }
+    /// Index in `ALL`; `composite.wgsl` reads it as `channel.w`.
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|b| *b == self).unwrap() as u32
+    }
+}
+
+/// Per-channel blend modes of a layer's roughness, metallic and height, and its normal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChannelBlend {
     pub rough: ScalarBlend,
     pub metal: ScalarBlend,
     pub height: ScalarBlend,
+    /// The normal channel (appended later; older files load as Normal).
+    pub normal: NormalBlend,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -812,6 +839,10 @@ pub struct FillSources {
     /// Emissive (0) and opacity (1) sources. Older project files don't have them.
     #[serde(default)]
     pub ext_channels: [ChannelSource; 2],
+    /// The tangent-space normal map (image only; `Procedural` is not offered). Older files
+    /// don't have it.
+    #[serde(default)]
+    pub normal: ChannelSource,
 }
 
 fn unit_stretch() -> [f32; 3] {
@@ -833,6 +864,7 @@ impl Default for FillSources {
             rotation3: [0.0; 3],
             stretch: [1.0; 3],
             ext_channels: [ChannelSource::default(); 2],
+            normal: ChannelSource::default(),
         }
     }
 }
@@ -844,21 +876,21 @@ impl FillSources {
     }
     /// All six sources in shader order: color, roughness, metallic, height, emissive, opacity.
     pub fn channels(&self) -> impl Iterator<Item = &ChannelSource> {
-        self.channels.iter().chain(self.ext_channels.iter())
+        self.channels.iter().chain(self.ext_channels.iter()).chain(std::iter::once(&self.normal))
     }
-    /// The source of channel `c` (0..6, see `channels`).
+    /// The source of channel `c` (0..7, see `channels`; 6 is the normal map).
     pub fn channel(&self, c: usize) -> &ChannelSource {
-        if c < 4 {
-            &self.channels[c]
-        } else {
-            &self.ext_channels[c - 4]
+        match c {
+            0..=3 => &self.channels[c],
+            4 | 5 => &self.ext_channels[c - 4],
+            _ => &self.normal,
         }
     }
     pub fn channel_mut(&mut self, c: usize) -> &mut ChannelSource {
-        if c < 4 {
-            &mut self.channels[c]
-        } else {
-            &mut self.ext_channels[c - 4]
+        match c {
+            0..=3 => &mut self.channels[c],
+            4 | 5 => &mut self.ext_channels[c - 4],
+            _ => &mut self.normal,
         }
     }
     /// Images referenced by the channels that use them.
@@ -1028,6 +1060,11 @@ pub struct Brush {
     /// Image / procedural sources of the brush material (see `engine::brushmat`). All
     /// `Constant` (the default) paints the flat `material` above.
     pub sources: FillSources,
+    /// Writes the normal channel. Constant strokes use `normal_tilt`; a textured brush uses
+    /// its normal source (`sources.normal`). Off by default.
+    pub normal: bool,
+    /// Constant normal of the brush, encoded like the N texture: xy in 0..1 (0.5 = flat).
+    pub normal_tilt: [f32; 2],
     /// Mirror planes and the radial axis pass through this point (object space).
     pub symmetry_center: [f32; 3],
     /// Radial symmetry copies around `radial_axis`: 0 or 1 = off, 2..=32 = copies.
@@ -1084,6 +1121,8 @@ impl Default for Brush {
             smudge_strength: 0.7,
             blur_radius: 6.0,
             sources: FillSources::default(),
+            normal: false,
+            normal_tilt: [0.5, 0.5],
             symmetry_center: [0.0; 3],
             radial: 0,
             radial_axis: 1,

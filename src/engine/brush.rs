@@ -142,6 +142,9 @@ struct CloneGpu {
     apply_pipe: wgpu::RenderPipeline,
     /// The 2D view's apply: the source is a UV offset, so no screen-to-UV map is needed.
     apply_pipe_uv: wgpu::RenderPipeline,
+    /// The normal channel of a clone stroke (`fs_clone_n` / `fs_clone_uv_n`), a pass of its own.
+    apply_normal: wgpu::RenderPipeline,
+    apply_normal_uv: wgpu::RenderPipeline,
     uvmap_layout: wgpu::BindGroupLayout,
     apply_layout: wgpu::BindGroupLayout,
     buf: wgpu::Buffer,
@@ -271,6 +274,7 @@ impl Engine {
                     Bind::Sampler,
                     Bind::TexFilter,
                     Bind::TexFilter,
+                    Bind::TexFilter,
                 ],
             );
             let depth = wgpu::DepthStencilState {
@@ -301,6 +305,18 @@ impl Engine {
                 targets: &[target(FMT_A), target(FMT_B), target(FMT_H), target(FMT_E), target(FMT_O)],
                 depth: None,
             });
+            let normal_pipe = |label: &str, fs: &str| make_pipeline(device, PipeDesc {
+                label,
+                layout: &apply_pl,
+                module: &module,
+                vs: "vs_fullscreen",
+                fs,
+                mesh: false,
+                targets: &[target(FMT_N)],
+                depth: None,
+            });
+            let apply_normal = normal_pipe("clone_apply_normal", "fs_clone_n");
+            let apply_normal_uv = normal_pipe("clone_apply_normal_uv", "fs_clone_uv_n");
             let apply_pipe_uv = make_pipeline(device, PipeDesc {
                 label: "clone_apply_uv",
                 layout: &apply_pl,
@@ -325,7 +341,7 @@ impl Engine {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             });
-            CloneGpu { uvmap_pipe, apply_pipe, apply_pipe_uv, uvmap_layout, apply_layout, buf, sampler, targets: None }
+            CloneGpu { uvmap_pipe, apply_pipe, apply_pipe_uv, apply_normal, apply_normal_uv, uvmap_layout, apply_layout, buf, sampler, targets: None }
         });
         if let (false, Some(view)) = (uv, view) {
             if gpu.targets.as_ref().is_none_or(|(t, _)| t.width != view.width || t.height != view.height) {
@@ -367,7 +383,7 @@ impl Engine {
         u.params = [brush.opacity, 0.0, 0.0, 0.0];
         u.channels = [en(m.enabled[0]), en(m.enabled[1]), en(m.enabled[2]), en(m.enabled[3])];
         u.uv = [offset[0], offset[1], en(uv), 0.0];
-        u.ext = [en(m.enabled_ext[0]), en(m.enabled_ext[1]), 0.0, 0.0];
+        u.ext = [en(m.enabled_ext[0]), en(m.enabled_ext[1]), en(brush.normal), 0.0];
         self.queue.write_buffer(&gpu.buf, 0, bytemuck::bytes_of(&u));
 
         let uvmap = match (&gpu.targets, uv) {
@@ -391,8 +407,14 @@ impl Engine {
                     Res::Samp(&gpu.sampler),
                     Res::View(&snap.textures[3].view),
                     Res::View(&snap.textures[4].view),
+                    Res::View(&snap.textures[5].view),
                 ]);
                 pass.set_pipeline(&gpu.apply_pipe_uv);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..3, 0..1);
+                drop(pass);
+                let mut pass = begin_pass(enc, "clone_apply_normal_uv", &[color_attachment(&layer.n.view, None)], None);
+                pass.set_pipeline(&gpu.apply_normal_uv);
                 pass.set_bind_group(0, &bg, &[]);
                 pass.draw(0..3, 0..1);
                 return;
@@ -430,15 +452,21 @@ impl Engine {
             Res::Samp(&gpu.sampler),
             Res::View(&snap.textures[3].view),
             Res::View(&snap.textures[4].view),
+            Res::View(&snap.textures[5].view),
         ]);
         let mut pass = begin_pass(enc, "clone_apply", &clone_targets(layer), None);
         pass.set_pipeline(&gpu.apply_pipe);
         pass.set_bind_group(0, &bg, &[]);
         pass.draw(0..3, 0..1);
+        drop(pass);
+        let mut pass = begin_pass(enc, "clone_apply_normal", &[color_attachment(&layer.n.view, None)], None);
+        pass.set_pipeline(&gpu.apply_normal);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
     }
 }
 
-/// The five color attachments of a clone pass: A, B, H, E, O of the layer.
+/// The five color attachments of a clone pass: A, B, H, E, O of the layer (the normal is its own pass).
 fn clone_targets(layer: &LayerGpu) -> [Option<wgpu::RenderPassColorAttachment<'_>>; 5] {
     [
         color_attachment(&layer.a.view, None),

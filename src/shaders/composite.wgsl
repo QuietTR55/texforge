@@ -1,6 +1,7 @@
 // Blends one layer onto the accumulated material (ping-pong, one pass per layer).
 // accum0 = base color (sRGB) ; accum1 = roughness, metallic, height ; accum2 = emissive rgb,
-// opacity (a). Bottom of the stack: emissive black, opacity 1.
+// opacity (a) ; accum3 = tangent-space normal xy (Rg16F, decoded -1..1, z rebuilt from xy).
+// Bottom of the stack: emissive black, opacity 1, normal flat (0, 0).
 
 struct LayerUniform {
     fill_color: vec4<f32>,  // sRGB rgb, a = color enabled
@@ -20,7 +21,7 @@ struct LayerUniform {
     post: vec4<f32>,        // posterize levels (0 off), threshold on, threshold level, _
     invert: vec4<f32>,      // invert color, roughness, metallic, height (1 = invert)
     fx: vec4<f32>,          // filters: noise grain, warp feature size (texels), monochrome, angle (rad)
-    channel: vec4<f32>,     // ScalarBlend of roughness, metallic, height (x, y, z), _
+    channel: vec4<f32>,     // ScalarBlend of roughness, metallic, height (x, y, z), NormalBlend (w)
     ext: vec4<f32>,         // fill: emissive rgb, emissive enabled
     ext2: vec4<f32>,        // fill: opacity, opacity enabled, _, _
 };
@@ -148,6 +149,38 @@ fn color_post(c: vec3<f32>) -> vec3<f32> {
 @group(0) @binding(9) var prev2: texture_2d<f32>;
 @group(0) @binding(10) var layer_e: texture_2d<f32>;
 @group(0) @binding(11) var layer_o: texture_2d<f32>;
+// Normal: the accumulator (prev3, xy decoded) and the layer's N texture (rg encoded, a coverage).
+@group(0) @binding(12) var prev3: texture_2d<f32>;
+@group(0) @binding(13) var layer_n: texture_2d<f32>;
+
+// The layer's own normal at p, before the mask: xy decoded to -1..1 and the coverage in z.
+// Only paint layers and image fills have one; plain fills contribute none (coverage 0).
+fn layer_normal(p: vec2<i32>) -> vec3<f32> {
+    if (lu.params.x < 0.5 || lu.fill_vals.w > 0.5) {
+        let N = textureLoad(layer_n, p, 0);
+        return vec3<f32>(N.rg * 2.0 - 1.0, N.a);
+    }
+    return vec3<f32>(0.0, 0.0, 0.0);
+}
+
+// z of a unit tangent-space normal whose xy is v.
+fn tilt_z(v: vec2<f32>) -> f32 {
+    return sqrt(max(0.0, 1.0 - dot(v, v)));
+}
+
+// The normal of layer `b` combined with the accumulated `a` (both xy). Normal mode gives b;
+// Combine is the detail-oriented (whiteout) blend: n = normalize(a.xy + b.xy, a.z * b.z).
+fn normal_mix(a: vec2<f32>, b: vec2<f32>, mode: u32) -> vec2<f32> {
+    if (mode == 0u) {
+        return b;
+    }
+    let s = vec3<f32>(a + b, tilt_z(a) * tilt_z(b));
+    let l = length(s);
+    if (l <= 1e-6) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    return s.xy / l;
+}
 
 struct ExtSample {
     e: vec3<f32>,   // emissive
@@ -325,9 +358,9 @@ struct GenUniform {
 @group(1) @binding(1) var<uniform> gx: GenUniform;
 // Color ID map (engine/idmask.rs): rgb = id color, a = 0 where there is no id.
 @group(1) @binding(2) var id_map: texture_2d<f32>;
-// The anchor layer's color+alpha (A) and height (H), read by the Anchor mode.
-@group(1) @binding(3) var anchor_a: texture_2d<f32>;
-@group(1) @binding(4) var anchor_h: texture_2d<f32>;
+// The anchor layer's texture read by the Anchor mode: its H (rg, height in x) when the layer's
+// anchor source is height, else its A (color rgb, alpha a). See `anchor_reads_height` (bake.rs).
+@group(1) @binding(3) var anchor_src: texture_2d<f32>;
 
 // Color selection: 1 where the id color is one of the selected colors (within the tolerance,
 // with a soft falloff), 0 elsewhere and on texels without an id.
@@ -400,7 +433,7 @@ fn world_curvature(p: vec2<i32>, b0: vec4<f32>, n: vec3<f32>, width: f32) -> f32
 }
 
 // One generator evaluated with the given parameters (the primary generator of the layer, or
-// one entry of its mask stack). `anc_ok` / `anc_src`: the Anchor mode reads anchor_a / anchor_h
+// one entry of its mask stack). `anc_ok` / `anc_src`: the Anchor mode reads anchor_src
 // when the layer's anchor is valid for this entry.
 fn generator_eval(p: vec2<i32>, mode: u32, level: f32, contrast: f32, noise_scale: f32, noise_amount: f32, invert: bool, axis: vec4<f32>, light: vec4<f32>, params: vec4<f32>, anc_ok: bool, anc_src: u32) -> f32 {
     if (mode == 0u) {
@@ -413,13 +446,12 @@ fn generator_eval(p: vec2<i32>, mode: u32, level: f32, contrast: f32, noise_scal
         if (!anc_ok) {
             return 0.0;
         }
-        let a = textureLoad(anchor_a, p, 0);
-        let h = textureLoad(anchor_h, p, 0);
-        var v = a.a;
+        let s = textureLoad(anchor_src, p, 0);
+        var v = s.a;
         if (anc_src == 1u) {
-            v = h.x;
+            v = s.x;
         } else if (anc_src == 2u) {
-            v = dot(a.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            v = dot(s.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
         }
         let c = clamp(v, 0.0, 1.0);
         return select(c, 1.0 - c, invert);
@@ -510,6 +542,7 @@ struct CompOut {
     @location(0) o0: vec4<f32>,
     @location(1) o1: vec4<f32>,
     @location(2) o2: vec4<f32>,
+    @location(3) o3: vec4<f32>,
 };
 
 @fragment
@@ -518,6 +551,7 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> CompOut {
     let c0 = textureLoad(prev0, p, 0);
     let c1 = textureLoad(prev1, p, 0);
     let c2 = textureLoad(prev2, p, 0);
+    let c3 = textureLoad(prev3, p, 0);
     var mask = textureLoad(layer_mask, p, 0).r * lu.params.z;
 
     var col = lu.fill_color.rgb;
@@ -580,6 +614,7 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> CompOut {
         if (lu.invert.w > 0.5) { ah = 1.0 - ah; }
         o.o1 = vec4<f32>(mix(c1.x, ar, mask), mix(c1.y, am, mask), mix(c1.z, ah, mask), 1.0);
         o.o2 = c2;
+        o.o3 = c3;
         return o;
     }
     let blended = blend_color(u32(lu.params.y + 0.5), c0.rgb, col);
@@ -593,5 +628,10 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> CompOut {
     let ecov = ex.ea * mask;
     let eblend = blend_color(u32(lu.params.y + 0.5), c2.rgb, ex.e);
     o.o2 = vec4<f32>(mix(c2.rgb, eblend, ecov), mix(c2.a, ex.op, ex.opa * mask));
+    // Normal: the layer's tilt goes over the accumulated one by its coverage and mask.
+    let nl = layer_normal(p);
+    let ncov = nl.z * mask;
+    let nxy = normal_mix(c3.xy, nl.xy, u32(lu.channel.w + 0.5));
+    o.o3 = vec4<f32>(mix(c3.xy, nxy, ncov), 0.0, 0.0);
     return o;
 }

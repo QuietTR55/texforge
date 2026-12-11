@@ -22,7 +22,10 @@ struct LayerPipes {
     merge_ab: wgpu::RenderPipeline,
     merge_eo: wgpu::RenderPipeline,
     merge_h: wgpu::RenderPipeline,
+    merge_n: wgpu::RenderPipeline,
     flatten: wgpu::RenderPipeline,
+    /// The normal channel of a flatten (`fs_flatten_n`), a pass of its own.
+    flatten_n: wgpu::RenderPipeline,
     thumb_color: wgpu::RenderPipeline,
     thumb_mask: wgpu::RenderPipeline,
 }
@@ -36,9 +39,9 @@ struct Thumb {
 pub(super) struct LayerState {
     pipes: LayerPipes,
     /// Scratch pairs for the members of folders, one level per folder depth (`group[d]` holds
-    /// the members of the folders at depth `d`), each pair with its 3 accumulators (see
+    /// the members of the folders at depth `d`), each pair with its 4 accumulators (see
     /// `Engine::accum`). Allocated as deep as the document needs.
-    group: Vec<[[Tex; 3]; 2]>,
+    group: Vec<[[Tex; 4]; 2]>,
     /// Intermediate of the separable blur (Blur and Sharpen), allocated with the first filter layer.
     scratch: Option<[Tex; 2]>,
     locked: HashSet<LayerId>,
@@ -56,7 +59,7 @@ impl LayerState {
         let pipe = |label: &str, fs: &str, targets: &[Option<wgpu::ColorTargetState>]| {
             make_pipeline(device, PipeDesc { label, layout: &l, module: &module, vs: "vs_fullscreen", fs, mesh: false, targets, depth: None })
         };
-        let mat3 = [target(FMT_MAT), target(FMT_MAT), target(FMT_MAT)];
+        let mat3 = [target(FMT_MAT), target(FMT_MAT), target(FMT_MAT), target(FMT_NRM)];
         let pipes = LayerPipes {
             group_begin: pipe("group_begin", "fs_group_begin", &mat3),
             group_end: pipe("group_end", "fs_group_end", &mat3),
@@ -68,7 +71,9 @@ impl LayerState {
             merge_ab: pipe("merge_ab", "fs_merge_ab", &[target(FMT_A), target(FMT_B)]),
             merge_eo: pipe("merge_eo", "fs_merge_eo", &[target(FMT_E), target(FMT_O)]),
             merge_h: pipe("merge_h", "fs_merge_h", &[target(FMT_H)]),
+            merge_n: pipe("merge_n", "fs_merge_n", &[target(FMT_N)]),
             flatten: pipe("flatten", "fs_flatten", &[target(FMT_A), target(FMT_B), target(FMT_H), target(FMT_E), target(FMT_O)]),
+            flatten_n: pipe("flatten_n", "fs_flatten_n", &[target(FMT_N)]),
             thumb_color: pipe("thumb_color", "fs_thumb_color", &[target(FMT_A)]),
             thumb_mask: pipe("thumb_mask", "fs_thumb_mask", &[target(FMT_A)]),
         };
@@ -113,21 +118,24 @@ impl LayerState {
 
 /// What a layer's pass reads, in the order of the composite bind group layout.
 pub(super) struct Inputs<'a> {
-    /// The accumulators below: color, rough/metal/height, emissive/opacity.
-    pub(super) prev: Mat3<'a>,
+    /// The accumulators below: color, rough/metal/height, emissive/opacity, normal.
+    pub(super) prev: Accum<'a>,
     pub(super) a: &'a wgpu::TextureView,
     pub(super) b: &'a wgpu::TextureView,
     pub(super) h: &'a wgpu::TextureView,
     pub(super) e: &'a wgpu::TextureView,
     pub(super) o: &'a wgpu::TextureView,
+    /// The layer's normal texture (or the group's normal accumulator, see `fs_group_end`).
+    pub(super) n: &'a wgpu::TextureView,
     pub(super) mask: &'a wgpu::TextureView,
 }
 
-/// The three accumulator views of a compositing pair (color, rough/metal/height, emissive/opacity).
-pub(super) type Mat3<'a> = [&'a wgpu::TextureView; 3];
+/// The four accumulator views of a compositing pair (color, rough/metal/height, emissive/opacity,
+/// normal).
+pub(super) type Accum<'a> = [&'a wgpu::TextureView; 4];
 
-fn accum_views(pair: &[Tex; 3]) -> Mat3<'_> {
-    [&pair[0].view, &pair[1].view, &pair[2].view]
+fn accum_views(pair: &[Tex; 4]) -> Accum<'_> {
+    [&pair[0].view, &pair[1].view, &pair[2].view, &pair[3].view]
 }
 
 impl Engine {
@@ -172,7 +180,9 @@ impl Engine {
         while self.lx.group.len() < need {
             let k = self.lx.group.len();
             let t = |label: &str| create_tex(d, &format!("{label}{k}"), res, res, FMT_MAT, usage);
-            self.lx.group.push([[t("group_a"), t("group_b"), t("group_e")], [t("group_c"), t("group_d"), t("group_f")]]);
+            // The fourth accumulator of each pair is the normal xy (FMT_NRM), like `mat3`.
+            let n = |label: &str| create_tex(d, &format!("{label}{k}"), res, res, FMT_NRM, usage);
+            self.lx.group.push([[t("group_a"), t("group_b"), t("group_e"), n("group_n")], [t("group_c"), t("group_d"), t("group_f"), n("group_k")]]);
         }
         if has(LayerKind::Filter) && self.lx.scratch.as_ref().is_none_or(|s| s[0].width != res) {
             self.lx.scratch = Some([create_tex(d, "blur_0", res, res, FMT_MAT, usage), create_tex(d, "blur_1", res, res, FMT_MAT, usage)]);
@@ -193,6 +203,8 @@ impl Engine {
             Res::View(i.prev[2]),
             Res::View(i.e),
             Res::View(i.o),
+            Res::View(i.prev[3]),
+            Res::View(i.n),
         ])
     }
 
@@ -236,9 +248,9 @@ impl Engine {
     }
 
     /// The three views of ping-pong pair `g` at folder depth `depth`.
-    fn group_pair(&self, depth: usize, g: usize) -> Mat3<'_> {
+    fn group_pair(&self, depth: usize, g: usize) -> Accum<'_> {
         let p = &self.lx.group[depth][g];
-        [&p[0].view, &p[1].view, &p[2].view]
+        [&p[0].view, &p[1].view, &p[2].view, &p[3].view]
     }
 
     /// Composites one top-level layer (or folder) from `accum[cur]` into the other pair and
@@ -276,8 +288,8 @@ impl Engine {
         doc: &Document,
         folder: &Layer,
         depth: usize,
-        below: Mat3,
-        out: Mat3,
+        below: Accum,
+        out: Accum,
     ) -> bool {
         let Some(gpu) = self.layers.get(&folder.id) else { return false };
         if depth >= self.lx.group.len() {
@@ -289,14 +301,14 @@ impl Engine {
         }
         self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&self.layer_uniform_for(folder)));
         let (a, b) = (&self.dummy[0].view, &self.dummy[1].view);
-        let (e, o) = (&self.dummy[3].view, &self.dummy[4].view);
-        let none = Inputs { prev: below, a, b, h: a, e, o, mask: &gpu.mask.view };
+        let (e, o, n) = (&self.dummy[3].view, &self.dummy[4].view, &self.dummy[5].view);
+        let none = Inputs { prev: below, a, b, h: a, e, o, n, mask: &gpu.mask.view };
         let bg = self.inputs_bind_group(&gpu.uniform, &none);
         self.full_pass(enc, "group_begin", &self.lx.pipes.group_begin, &bg, folder, &self.group_pair(depth, 0));
         let mut g = 0usize;
         self.composite_members(enc, doc, folder, depth, &mut g);
-        let [ga, gb, gc] = self.group_pair(depth, g);
-        let end = Inputs { prev: below, a: ga, b: gb, h: a, e: gc, o, mask: &gpu.mask.view };
+        let [ga, gb, gc, gn] = self.group_pair(depth, g);
+        let end = Inputs { prev: below, a: ga, b: gb, h: a, e: gc, o, n: gn, mask: &gpu.mask.view };
         let bg = self.inputs_bind_group(&gpu.uniform, &end);
         self.full_pass(enc, "group_end", &self.lx.pipes.group_end, &bg, folder, &out);
         true
@@ -335,10 +347,11 @@ impl Engine {
     }
 
     /// Blur / sharpen of `src` into `dst`.
-    fn filter_pass(&self, enc: &mut wgpu::CommandEncoder, layer: &Layer, gpu: &LayerGpu, src: Mat3, dst: Mat3) {
+    fn filter_pass(&self, enc: &mut wgpu::CommandEncoder, layer: &Layer, gpu: &LayerGpu, src: Accum, dst: Accum) {
         self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&self.layer_uniform_for(layer)));
         let (d, o) = (&self.dummy[3].view, &self.dummy[4].view);
-        let h = Inputs { prev: src, a: src[0], b: src[1], h: src[0], e: d, o, mask: &gpu.mask.view };
+        let n = &self.dummy[5].view;
+        let h = Inputs { prev: src, a: src[0], b: src[1], h: src[0], e: d, o, n, mask: &gpu.mask.view };
         let bg = self.inputs_bind_group(&gpu.uniform, &h);
         // Noise, warp and directional blur read the stack below in one pass.
         let single = match layer.filter.kind {
@@ -353,7 +366,7 @@ impl Engine {
         }
         let Some(scratch) = &self.lx.scratch else { return };
         self.full_pass(enc, "blur_h", &self.lx.pipes.blur_h, &bg, layer, &[&scratch[0].view, &scratch[1].view]);
-        let v = Inputs { prev: src, a: &scratch[0].view, b: &scratch[1].view, h: src[0], e: d, o, mask: &gpu.mask.view };
+        let v = Inputs { prev: src, a: &scratch[0].view, b: &scratch[1].view, h: src[0], e: d, o, n, mask: &gpu.mask.view };
         let bg = self.inputs_bind_group(&gpu.uniform, &v);
         self.full_pass(enc, "blur_v", &self.lx.pipes.blur_v, &bg, layer, &dst);
     }
@@ -379,8 +392,8 @@ impl Engine {
             let (Some(gpu), Some(th)) = (self.layers.get(&l.id), self.lx.thumbs.get(&l.id)) else { continue };
             self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&self.layer_uniform_for(l)));
             let d = &self.dummy[0].view;
-            let [a, b, h, e, o] = self.content_views(l.id, gpu);
-            let inp = Inputs { prev: [d, d, d], a, b, h, e, o, mask: &gpu.mask.view };
+            let [a, b, h, e, o, n] = self.content_views(l.id, gpu);
+            let inp = Inputs { prev: [d, d, d, d], a, b, h, e, o, n, mask: &gpu.mask.view };
             let bg = self.inputs_bind_group(&gpu.uniform, &inp);
             if matches!(l.kind, LayerKind::Paint | LayerKind::Fill) {
                 self.full_pass(&mut enc, "thumb_color", &self.lx.pipes.thumb_color, &bg, l, &[&th.color.view]);
@@ -471,16 +484,19 @@ impl Engine {
             self.queue.write_buffer(&ng.uniform, 0, bytemuck::bytes_of(&lu));
             let mut enc = self.device.create_command_encoder(&Default::default());
             // An image / procedural fill merges its resolved textures (`engine/materials.rs`).
-            let [sa, sb, sh, se, so] = self.content_views(s.id, sg);
-            let ab = Inputs { prev: [&bg_.a.view, &bg_.b.view, dummy], a: sa, b: sb, h: &bg_.mask.view, e: se, o: so, mask: &sg.mask.view };
+            let [sa, sb, sh, se, so, sn] = self.content_views(s.id, sg);
+            let ab = Inputs { prev: [&bg_.a.view, &bg_.b.view, dummy, dummy], a: sa, b: sb, h: &bg_.mask.view, e: se, o: so, n: sn, mask: &sg.mask.view };
             let bind = self.inputs_bind_group(&ng.uniform, &ab);
             self.full_pass(&mut enc, "merge_ab", &self.lx.pipes.merge_ab, &bind, &su, &[&ng.a.view, &ng.b.view]);
-            let eo = Inputs { prev: [&bg_.e.view, &bg_.o.view, dummy], a: sa, b: sb, h: &bg_.mask.view, e: se, o: so, mask: &sg.mask.view };
+            let eo = Inputs { prev: [&bg_.e.view, &bg_.o.view, dummy, dummy], a: sa, b: sb, h: &bg_.mask.view, e: se, o: so, n: sn, mask: &sg.mask.view };
             let bind = self.inputs_bind_group(&ng.uniform, &eo);
             self.full_pass(&mut enc, "merge_eo", &self.lx.pipes.merge_eo, &bind, &su, &[&ng.e.view, &ng.o.view]);
-            let h = Inputs { prev: [&bg_.h.view, &bg_.h.view, dummy], a: sh, b: sh, h: &bg_.mask.view, e: se, o: so, mask: &sg.mask.view };
+            let h = Inputs { prev: [&bg_.h.view, &bg_.h.view, dummy, dummy], a: sh, b: sh, h: &bg_.mask.view, e: se, o: so, n: sn, mask: &sg.mask.view };
             let bind = self.inputs_bind_group(&ng.uniform, &h);
             self.full_pass(&mut enc, "merge_h", &self.lx.pipes.merge_h, &bind, &su, &[&ng.h.view]);
+            let nm = Inputs { prev: [&bg_.n.view, dummy, dummy, dummy], a: sa, b: sb, h: &bg_.mask.view, e: se, o: so, n: sn, mask: &sg.mask.view };
+            let bind = self.inputs_bind_group(&ng.uniform, &nm);
+            self.full_pass(&mut enc, "merge_n", &self.lx.pipes.merge_n, &bind, &su, &[&ng.n.view]);
             self.queue.submit([enc.finish()]);
         }
         let new_id = merged.id;
@@ -516,17 +532,19 @@ impl Engine {
             // The read-only slots must not alias the render targets, so bind placeholders.
             let d = &self.dummy;
             let inp = Inputs {
-                prev: [&self.mat0.view, &self.mat1.view, &self.mat2.view],
+                prev: [&self.mat0.view, &self.mat1.view, &self.mat2.view, &self.mat3.view],
                 a: &d[0].view,
                 b: &d[1].view,
                 h: &d[2].view,
                 e: &d[3].view,
                 o: &d[4].view,
+                n: &d[5].view,
                 mask: &ng.mask.view,
             };
             let bind = self.inputs_bind_group(&ng.uniform, &inp);
-            let outs = [&ng.a.view, &ng.b.view, &ng.h.view, &ng.e.view, &ng.o.view];
-            self.full_pass(&mut enc, "flatten", &self.lx.pipes.flatten, &bind, &flat, &outs);
+            let outs = [&ng.a.view, &ng.b.view, &ng.h.view, &ng.e.view, &ng.o.view, &ng.n.view];
+            self.full_pass(&mut enc, "flatten", &self.lx.pipes.flatten, &bind, &flat, &outs[..5]);
+            self.full_pass(&mut enc, "flatten_normal", &self.lx.pipes.flatten_n, &bind, &flat, &outs[5..]);
             self.queue.submit([enc.finish()]);
         }
         let new_id = flat.id;

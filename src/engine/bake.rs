@@ -23,7 +23,7 @@ use super::{
     begin_pass, bgl, bind_group, color_attachment, create_tex, shader, target, vertex_layout, Bind, Engine, Res, Tex,
     FMT_DEPTH, LAYER_USAGE,
 };
-use crate::document::{GeneratorParams, Layer, MaskGenerator, MaskOp, WorldGenParams, COLOR_SELECT_MAX, MASK_STACK_MAX};
+use crate::document::{AnchorSource, GeneratorParams, Layer, MaskGenerator, MaskOp, WorldGenParams, COLOR_SELECT_MAX, MASK_STACK_MAX};
 use crate::wgpu;
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -167,6 +167,18 @@ fn entry_rows(g: &GeneratorParams, w: &WorldGenParams, op: MaskOp, opacity: f32,
     ]
 }
 
+/// Whether the layer's anchor is read through the height (H) texture. Only one anchor texture is
+/// bound per layer (the fragment stage has 16 sampled textures by default), so it is the first
+/// Anchor-mode generator's source (the primary, then the mask stack): height, or else the
+/// alpha / luminance of the color (A). Mask-stack Anchor entries with the other kind read nothing.
+pub(super) fn anchor_reads_height(layer: &Layer) -> bool {
+    let target = layer.anchor_target();
+    std::iter::once((&layer.generator, &layer.world))
+        .chain(layer.mask_stack.iter().map(|e| (&e.generator, &e.world)))
+        .find(|(g, w)| g.mode == MaskGenerator::Anchor && target.is_some() && w.anchor_layer == target)
+        .is_some_and(|(_, w)| w.anchor_source == AnchorSource::Height)
+}
+
 impl GenUniform {
     /// `anchor_ok`: the layer's anchor layer exists and has textures to read.
     fn new(layer: &Layer, anchor_ok: bool) -> Self {
@@ -180,8 +192,13 @@ impl GenUniform {
         // Only the layer's one anchor layer is bound, so entries that name another one are
         // invalid.
         let target = layer.anchor_target();
+        let height_bound = anchor_reads_height(layer);
         let ok = |g: &GeneratorParams, w: &WorldGenParams| {
-            anchor_ok && target.is_some() && g.mode == MaskGenerator::Anchor && w.anchor_layer == target
+            anchor_ok
+                && target.is_some()
+                && g.mode == MaskGenerator::Anchor
+                && w.anchor_layer == target
+                && (w.anchor_source == AnchorSource::Height) == height_bound
         };
         let mut ents = [[[0.0; 4]; ENT_ROWS]; MASK_STACK_MAX];
         for (dst, e) in ents.iter_mut().zip(&layer.mask_stack) {
@@ -253,7 +270,7 @@ fn flags_buf(device: &wgpu::Device, f: [f32; 4]) -> wgpu::Buffer {
 
 impl Bakes {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, res: u32) -> Bakes {
-        let comp_layout = bgl(device, "bake_maps_comp", &[Bind::TexFilter, Bind::Uniform, Bind::TexLoad, Bind::TexLoad, Bind::TexLoad]);
+        let comp_layout = bgl(device, "bake_maps_comp", &[Bind::TexFilter, Bind::Uniform, Bind::TexLoad, Bind::TexLoad]);
         let vp_layout = bgl(device, "bake_maps_vp", &[Bind::TexFilter, Bind::TexLoad, Bind::TexFilter, Bind::TexLoad]);
         let maps = Self::create_maps(device, queue, res);
         Bakes { maps, ao_valid: false, th_valid: false, settings: BakeSettings::default(), job: None, pipes: None, comp_layout, vp_layout }
@@ -292,15 +309,15 @@ impl Bakes {
     }
 
     /// `@group(1)` for one layer's composite pass: the baked maps, the layer's generator
-    /// parameters (primary and mask stack), the color ID map, and the anchor layer's color
-    /// (`anchor` = [A, H] views) or `dummy` = [A, H] placeholders when there is no anchor.
+    /// parameters (primary and mask stack), the color ID map, and the anchor texture: the anchor
+    /// layer's H when `anchor_reads_height`, else its A (`anchor`), or `dummy` with no anchor.
     pub(super) fn composite_group(
         &self,
         device: &wgpu::Device,
         layer: &Layer,
         id_view: &wgpu::TextureView,
-        anchor: Option<[&wgpu::TextureView; 2]>,
-        dummy: [&wgpu::TextureView; 2],
+        anchor: Option<&wgpu::TextureView>,
+        dummy: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         let u = GenUniform::new(layer, anchor.is_some());
         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -308,12 +325,7 @@ impl Bakes {
             contents: bytemuck::bytes_of(&u),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let [anchor_a, anchor_h] = anchor.unwrap_or(dummy);
-        bind_group(
-            device,
-            &self.comp_layout,
-            &[Res::View(&self.maps.view), Res::Buf(&buf), Res::View(id_view), Res::View(anchor_a), Res::View(anchor_h)],
-        )
+        bind_group(device, &self.comp_layout, &[Res::View(&self.maps.view), Res::Buf(&buf), Res::View(id_view), Res::View(anchor.unwrap_or(dummy))])
     }
 
     fn ensure_pipes(&mut self, device: &wgpu::Device) {
