@@ -206,9 +206,15 @@ behind the model or the camera are skipped.
 2. The image floats over the 3D view, half transparent. Drag to move it, Shift+drag or the
    mouse wheel to scale, Ctrl+drag to rotate, or type **Width**, **Height** and **Angle**.
    Orbit the camera to choose the angle it projects from.
-3. Press Enter or **Apply decal**. The image's colors go into the layer, with roughness,
-   metallic and height from the brush material, as one undo step. On a mask target, or
-   on a fill layer, only the image's alpha is used.
+3. Choose the **Channels** it writes: **Color (from the image)**, **Roughness** and
+   **Metallic** (values from the brush material), **Height** (**Off**, **From brush**, or
+   **From image luminance** with an amount and **Invert**) and **Emissive (image color ×)**
+   an intensity. Channels left off keep what the layer had.
+4. Press Enter or **Apply decal**: one undo step. On a mask target, or on a fill layer,
+   only the image's alpha is used.
+
+**Fit to view** resets the placement; **Flip H** and **Flip V** mirror the image. The
+image is filtered smoothly when scaled up or down. Decals don't follow brush symmetry.
 
 Only surfaces facing the camera and not hidden behind others take the decal, and the
 geometry mask applies. **Remove** drops the image.
@@ -270,7 +276,9 @@ stamp), **Pen pressure**, and the **Alpha** and **Stencil** sections.
 **Variation** shows a preview of a stroke with the current brush, and varies the paint from
 stroke to stroke: **Hue**, **Saturation** and **Value** shift the color, **Roughness** and
 **Metallic** shift the material, each by a random amount up to the slider (0 to 1). Each
-stroke is uniform; the next one gets new values. **Seed** picks a different random
+stroke is uniform; the next one gets new values. Tick **Per dab** to give every stamp its
+own values instead (paint strokes on content only; smudge, clone, erase and textured
+brushes vary per stroke). **Seed** picks a different random
 sequence. Presets save these settings.
 
 #### Target: content or mask
@@ -492,6 +500,11 @@ The drop-down lists these generators (labels as shown in the editor):
 - **Light (directional)**: controls **Direction** (a vector) and **Wrap**.
 - **Color selection (ID)**: uses the color ID map (see [Color ID maps](#color-id-maps)).
 - **Anchor (paint layer)**: uses an anchor layer (see [Anchors](#anchors)).
+- **Height blend (stack below)**: shows the layer where its own height rises above the
+  height of the layers below it, so a material settles into cracks and joints or sits on
+  raised parts. **Height offset** (-1 to 1) moves the threshold, **Sharpness** narrows
+  the transition, **Invert** shows the layer where it is lower. Inside a folder, "below"
+  means below it inside the folder. The **Dirt in the joints** smart material uses it.
 - **Pattern (procedural)**: any procedural pattern (bricks, tiles, scratches, grunge, leaks,
   checker, …) as a mask, with **Scale** and **Object** (triplanar, no seams) or **UV**
   projection. Use it to put a second material in the mortar of bricks, rust in streaks, or
@@ -853,7 +866,8 @@ Under **Camera** (and the **View** menu):
 - **Opacity** (the drop-down next to the view mode): **Cutout** drops texels below half
   opacity, **Blend** shows them see-through, with what's behind showing through and the
   inside of the mesh visible, and **Ignore** draws everything opaque. Painting always hits
-  the frontmost surface, even a transparent one.
+  the frontmost surface, even a transparent one. Transparent parts glow with bloom by
+  their opacity, and only texels at least half opaque cast shadows.
 - **Projection**: **Orthographic (5)** or perspective. Painting works in both.
 - **Field of view**: 10° to 100°, in perspective.
 - **Frame mesh (F)** fits the mesh to the view.

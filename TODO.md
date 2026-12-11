@@ -107,6 +107,12 @@ import, mipmapped viewport sampling, export presets dialog, 21 tests.
       preview
 - [x] Decal tool and pixel-accurate lasso (screen-space projection through the paint camera)
 
+2026-12-11, tenth batch (4 feature branches, 475 tests):
+- [x] Per-dab brush variation (recolor pass after apply)
+- [x] Height blend mask generator; Dirt in the joints (checked in a render)
+- [x] Decal channels, filtered decals, antialiased pixel lasso
+- [x] Transparent bloom, shadows skip transparent texels, glass sorted back to front
+
 ## Needs a human
 
 Nobody has clicked through any of the new UI. Engine-side behavior is covered by tests; the
@@ -155,6 +161,8 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
       .gpl files from GIMP/Krita; Auto unwrap on a real game mesh (chart count, packing);
       GIF turntable size and look; vertex-color meshes from Blender; the new patterns in
       triplanar and the six new smart materials on real models.
+- [ ] Tenth batch: Per dab checkbox; Height blend sliders on a real model; decal channel
+      toggles and Flip/Fit buttons; Blend opacity with bloom and shadows.
 - [ ] Ninth batch: Decal tool feel (drag, Shift/Ctrl+drag, wheel, Enter) and its placement
       vs. the result; pixel-accurate lasso; Blend opacity on a glass-like model; mask effect
       live preview; brush Variation and its preview.
@@ -176,18 +184,18 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
 - Emissive is stored as 8-bit 0–1; the HDR intensity is one value for the viewport and one
   for export, not per layer. Folder emissive mixes by the folder
   mask without a blend mode. Blended opacity sorts per draw (back faces, then front faces),
-  not per triangle, so overlapping transparent shells can mis-order; transparent texels
-  still cast full shadows and emit no bloom.
-- Brush variation is per stroke only; per-dab variation needs a stroke color texture that
-  the apply pass (at the 16-texture limit) can't take without a separate pass.
+  and per triangle by centroid (re-sorted when the camera moves 2%; not above 300k
+  triangles or with hidden parts), so intersecting transparent shells can mis-order.
+  Shadows use a 0.5 opacity threshold, not partial shadows.
+- Per-dab variation works on content paint strokes only, with hard offsets between stamps
+  (the coverage softens them).
 - The memory warning is an estimate (wgpu reports no VRAM size) and only guards resolution
   changes. A second editor running at once doesn't autosave.
 - Turntable GIFs use a fixed palette per frame (no video formats).
 - The auto unwrap packs bounding rectangles (about 52% coverage on a torus, 69% on a
   sphere) with uniform texel density; it doesn't straighten charts.
-- Decals sample the image nearest-neighbour and take roughness/metallic/height from the
-  brush (no per-channel toggles, no height from luminance). The pixel-accurate lasso has no
-  antialiased edge.
+- Decals don't follow brush symmetry (a mirrored projection would need its own depth view);
+  height from luminance is a mix toward 0.5, not a calibrated depth.
 - Thickness bake is approximate for meshes with holes; the Light generator casts no shadows.
 - FBX: 7.x only (FBX 6 ASCII is refused); only the XYZ rotation order is tested. "Reload mesh" re-reads the project's own copy
   once saved.

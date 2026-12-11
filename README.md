@@ -72,8 +72,9 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   smooth curve along them as one stroke, open or closed, with taper. Good for seams and
   stitches.
 - **Decals** (`K`): place an image over the 3D view, move, scale and rotate it, and project
-  it onto the model in one step (visible surfaces only). The lasso fill can also paint
-  pixel-accurately instead of by faces.
+  it onto the model in one step (visible surfaces only), with color, roughness, metallic,
+  height (from the brush or the image's brightness) and emissive as separate options. The
+  lasso fill can also paint pixel-accurately, with a smooth edge, instead of by faces.
 - **Geometry mask:** limit painting to selected mesh parts, UV islands or materials, and hide
   or isolate parts (Alt+I, Alt+H) to reach the ones behind.
 - **Colors:** recent colors, palettes with GIMP `.gpl` import/export, a built-in PBR
@@ -126,7 +127,8 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
 - **Mask generators** (fill, adjustment, filter layers and folders): Edges (wear), Cavity
   (dirt), Top (dust), Noise, Gradient (height), AO dirt, Thickness, World-space gradient,
   Edge wear with a width in world units, a directional Light, Color selection (pick colors
-  from the ID map, with tolerance and softness), **Pattern** (any procedural pattern, in UV
+  from the ID map, with tolerance and softness), **Height blend** (show a layer where its
+  height rises above the stack below: dirt in joints, moss in cracks), **Pattern** (any procedural pattern, in UV
   or triplanar, as a mask) and **Anchor** (reuse the painted alpha, height or luminance of
   another layer). Each has level, contrast, noise breakup and
   invert, and a layer can stack up to three more generators (multiply, add, subtract, max,

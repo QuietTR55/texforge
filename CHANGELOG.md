@@ -35,7 +35,10 @@ All notable changes to TexForge are listed here. The format follows
   projects and exports.
 - Symmetry guides in the 3D and 2D views.
 - Lasso and polygon lasso for polygon fill, in the 3D and 2D views.
-- Decal tool (`K`): project an image onto the model once; pixel-accurate lasso painting.
+- Decal tool (`K`): project an image onto the model once, with per-channel options (height
+  from the image's brightness, emissive); pixel-accurate lasso painting with a smooth edge.
+- Transparent surfaces glow with bloom, cast shadows only where mostly opaque, and are drawn
+  back to front.
 - Path tool (`P`): paint along a curve through points placed on the model or in the 2D view.
 - Geometry mask: paint only on selected mesh parts, UV islands or materials; hide and isolate
   parts (Alt+I / Alt+H).
@@ -70,7 +73,8 @@ All notable changes to TexForge are listed here. The format follows
   (noise, cells, fractal noise).
 - Material browser with rendered sphere thumbnails.
 - Brush variation: hue, saturation, value, roughness and metallic change randomly from
-  stroke to stroke; the brush panel shows a stroke preview.
+  stroke to stroke, or from stamp to stamp; the brush panel shows a stroke preview.
+- Height blend mask generator and the "Dirt in the joints" smart material.
 - Mask effects have a live preview and stay inside UV islands.
 - Blended opacity in the viewport is see-through: back faces and what's behind show, and
   painting still hits the front surface.
