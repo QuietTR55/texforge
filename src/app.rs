@@ -25,6 +25,7 @@ mod export;
 mod autouv;
 mod layers;
 mod layerops;
+mod maskfx;
 mod adjust2;
 mod bake;
 mod idmask;
@@ -169,6 +170,7 @@ pub struct TexForgeApp {
     materials: materials::MaterialsUi,
     /// The History window (undo steps by name).
     history_ui: history::HistoryUi,
+    mask_fx_ui: maskfx::MaskFxUi,
     /// Texture set import chooser.
     texset: matimport::TexsetUi,
     /// Layer thumbnails registered with egui.
@@ -267,6 +269,7 @@ impl TexForgeApp {
             uv: Default::default(),
             materials: Default::default(),
             history_ui: Default::default(),
+            mask_fx_ui: Default::default(),
             texset: Default::default(),
             thumb_tex: Default::default(),
             bake_ui: bake::BakeUi::default(),
@@ -1959,6 +1962,7 @@ impl eframe::App for TexForgeApp {
         self.unwrap_window(&ctx);
         self.materials_window(&ctx);
         self.history_window(&ctx);
+        self.mask_fx_window(&ctx);
         self.texset_window(&ctx);
         self.bake_window(&ctx);
         self.bake_tick(&ctx);
