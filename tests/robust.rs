@@ -287,7 +287,9 @@ fn panic_marker_and_lock_drive_the_previous_session_state() {
     let first = robust::begin_session(&dir);
     assert!(!first.unclean_exit);
     assert!(first.panic_message.is_none());
-    // The app died without end_session: the lock is still there, and a panic left a marker.
+    // The app died without end_session: its lock is still there but its heartbeat has gone
+    // stale (a live editor would keep refreshing it), and a panic left a marker.
+    std::fs::write(dir.join(robust::SESSION_LOCK), "4000000 1").unwrap();
     robust::write_panic_marker(&dir, "panic: test message");
     let second = robust::begin_session(&dir);
     assert!(second.unclean_exit);

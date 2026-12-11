@@ -4,7 +4,7 @@
 
 use super::*;
 use texforge::camera::{blend, CameraBookmark};
-use texforge::turntable::{frame_file_name, turntable_camera, turntable_settings};
+use texforge::turntable::{frame_file_name, gif_estimate_bytes, turntable_camera, turntable_settings, GifWriter, TurntableFormat, GIF_WARN_BYTES};
 
 /// Length of a bookmark move, in seconds.
 const TWEEN_SECS: f64 = 0.3;
@@ -30,7 +30,7 @@ impl Default for CamState {
             rename: None,
             tween: None,
             meta_dirty: false,
-            turntable: TurntableUi { open: false, frames: 72, size: 1024, rotate_env: false, job: None },
+            turntable: TurntableUi { open: false, frames: 72, size: 1024, rotate_env: false, format: TurntableFormat::Png, fps: 24, dither: true, transparent: false, job: None },
             beauty: BeautyUi { open: false, size: 4096, transparent: false },
         }
     }
@@ -41,6 +41,10 @@ struct TurntableUi {
     frames: u32,
     size: u32,
     rotate_env: bool,
+    format: TurntableFormat,
+    fps: u32,
+    dither: bool,
+    transparent: bool,
     job: Option<TurntableJob>,
 }
 
@@ -51,8 +55,12 @@ struct TurntableJob {
     rotate_env: bool,
     frames: u32,
     size: u32,
-    dir: PathBuf,
+    /// Frame folder (PNG) or the GIF file.
+    out: PathBuf,
     next: u32,
+    /// The open GIF, when the output is a GIF.
+    gif: Option<GifWriter>,
+    transparent: bool,
 }
 
 struct BeautyUi {
@@ -175,13 +183,21 @@ impl TexForgeApp {
         let Some(mut job) = self.cams.turntable.job.take() else { return };
         for _ in 0..FRAMES_PER_TICK {
             if job.next >= job.frames {
-                self.status = format!("Rendered {} turntable frames to {}", job.frames, job.dir.display());
+                let done = job.gif.take().map(|g| g.finish()).unwrap_or(Ok(()));
+                self.status = match done {
+                    Ok(()) => format!("Rendered {} turntable frames to {}", job.frames, job.out.display()),
+                    Err(e) => format!("Turntable GIF failed: {e}"),
+                };
                 return;
             }
             let cam = turntable_camera(&job.base, job.next, job.frames);
             let settings = turntable_settings(&job.settings, job.next, job.frames, job.rotate_env);
-            let image = self.engine.render_viewport_image(&cam, job.size, job.size, &settings);
-            if let Err(e) = image.save(job.dir.join(frame_file_name(job.next))) {
+            let image = self.engine.render_viewport_image_with(&cam, job.size, job.size, &settings, job.transparent);
+            let written = match &mut job.gif {
+                Some(gif) => gif.push(&image).map_err(|e| e.to_string()),
+                None => image.save(job.out.join(frame_file_name(job.next))).map_err(|e| e.to_string()),
+            };
+            if let Err(e) = written {
                 self.status = format!("Turntable stopped: {e}");
                 return;
             }
@@ -218,28 +234,96 @@ impl TexForgeApp {
                 ui.checkbox(&mut t.rotate_env, "Turn the environment too");
                 ui.end_row();
             });
-            ui.label(RichText::new("Orbits the current view through one full turn. Frames are PNG files.").small().weak());
-            if ui.button("Choose folder and render…").clicked() {
+            egui::Grid::new("turntable_format").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                ui.label("Output");
+                egui::ComboBox::from_id_salt("turntable_format_combo")
+                    .selected_text(match t.format {
+                        TurntableFormat::Png => "PNG frames",
+                        TurntableFormat::Gif => "Animated GIF",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut t.format, TurntableFormat::Png, "PNG frames");
+                        ui.selectable_value(&mut t.format, TurntableFormat::Gif, "Animated GIF");
+                    });
+                ui.end_row();
+                if t.format == TurntableFormat::Gif {
+                    ui.label("FPS");
+                    ui.add(egui::Slider::new(&mut t.fps, 5..=60));
+                    ui.end_row();
+                    ui.label("Dither");
+                    ui.checkbox(&mut t.dither, "Ordered dither (less banding)");
+                    ui.end_row();
+                    ui.label("Background");
+                    ui.checkbox(&mut t.transparent, "Transparent").on_hover_text(
+                        "GIF alpha is 1-bit: pixels are either fully transparent or opaque (half opacity is the cut). \
+                         Some viewers show a white or black background instead.",
+                    );
+                    ui.end_row();
+                }
+            });
+            if t.format == TurntableFormat::Gif {
+                let bytes = gif_estimate_bytes(t.size, t.size, t.frames);
+                ui.label(RichText::new(format!("Estimated GIF size: up to {} MB", bytes >> 20)).small());
+                if bytes > GIF_WARN_BYTES {
+                    ui.colored_label(egui::Color32::from_rgb(230, 170, 60), "This GIF will be huge. Use fewer frames or a smaller size, or choose PNG frames.");
+                }
+            }
+            let hint = match t.format {
+                TurntableFormat::Png => "Orbits the current view through one full turn. Frames are PNG files.",
+                TurntableFormat::Gif => "Orbits the current view through one full turn into one looping GIF.",
+            };
+            ui.label(RichText::new(hint).small().weak());
+            let button = match t.format {
+                TurntableFormat::Png => "Choose folder and render…",
+                TurntableFormat::Gif => "Choose file and render…",
+            };
+            if ui.button(button).clicked() {
                 start = true;
             }
         });
         if cancel {
-            self.cams.turntable.job = None;
+            // A cancelled GIF is incomplete, so its file goes too.
+            if let Some(job) = self.cams.turntable.job.take() {
+                if job.gif.is_some() {
+                    let _ = std::fs::remove_file(&job.out);
+                }
+            }
             self.status = "Turntable render cancelled".into();
         }
         if start {
-            if let Some(dir) = rfd::FileDialog::new().set_title("Folder for the turntable frames").pick_folder() {
-                let t = &self.cams.turntable;
-                self.cams.turntable.job = Some(TurntableJob {
-                    base: self.cam,
-                    settings: self.view,
-                    rotate_env: t.rotate_env,
-                    frames: t.frames,
-                    size: t.size,
-                    dir,
-                    next: 0,
-                });
-                self.status = "Rendering turntable…".into();
+            let t = &self.cams.turntable;
+            let (format, fps, dither, transparent) = (t.format, t.fps, t.dither, t.transparent);
+            let out = match format {
+                TurntableFormat::Png => rfd::FileDialog::new().set_title("Folder for the turntable frames").pick_folder(),
+                TurntableFormat::Gif => rfd::FileDialog::new()
+                    .set_title("Save turntable GIF")
+                    .set_file_name("turntable.gif")
+                    .add_filter("GIF image", &["gif"])
+                    .save_file(),
+            };
+            if let Some(out) = out {
+                let gif = match format {
+                    TurntableFormat::Png => Ok(None),
+                    TurntableFormat::Gif => GifWriter::create(&out, fps, dither).map(Some),
+                };
+                match gif {
+                    Ok(gif) => {
+                        let t = &self.cams.turntable;
+                        self.cams.turntable.job = Some(TurntableJob {
+                            base: self.cam,
+                            settings: self.view,
+                            rotate_env: t.rotate_env,
+                            frames: t.frames,
+                            size: t.size,
+                            out,
+                            next: 0,
+                            gif,
+                            transparent: transparent && format == TurntableFormat::Gif,
+                        });
+                        self.status = "Rendering turntable…".into();
+                    }
+                    Err(e) => self.status = format!("Turntable could not start: {e}"),
+                }
             }
         }
         self.cams.turntable.open = open;

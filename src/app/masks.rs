@@ -3,6 +3,7 @@
 
 use super::TexForgeApp;
 use eframe::egui::{self, RichText};
+use texforge::anchor_rules::{allowed_anchor_sources, anchor_mismatch, AnchorCtx, AnchorSlot};
 use texforge::document::{AnchorSource, Document, GeneratorParams, LayerId, LayerKind, MaskEffect, MaskGenerator, MaskOp, WorldGenParams, MASK_STACK_MAX};
 use texforge::engine::bake::BakeStatus;
 
@@ -26,6 +27,7 @@ pub(super) fn generator_editor(
     w: &mut WorldGenParams,
     status: &BakeStatus,
     anchors: &[(LayerId, String)],
+    anchor: AnchorCtx,
 ) -> bool {
     let mut open_window = false;
     egui::ComboBox::from_id_salt(format!("{salt}_mode")).selected_text(g.mode.label()).show_ui(ui, |ui| {
@@ -59,7 +61,7 @@ pub(super) fn generator_editor(
         ui.end_row();
     });
     if g.mode == MaskGenerator::Anchor {
-        anchor_controls(ui, salt, w, anchors);
+        anchor_controls(ui, salt, w, anchors, anchor);
     }
     if TexForgeApp::bake_generator_ui(ui, g.mode, w, status) {
         open_window = true;
@@ -68,7 +70,7 @@ pub(super) fn generator_editor(
 }
 
 /// The anchor layer combo and the channel combo of an `Anchor` generator.
-fn anchor_controls(ui: &mut egui::Ui, salt: &str, w: &mut WorldGenParams, anchors: &[(LayerId, String)]) {
+fn anchor_controls(ui: &mut egui::Ui, salt: &str, w: &mut WorldGenParams, anchors: &[(LayerId, String)], anchor: AnchorCtx) {
     let current = match w.anchor_layer {
         None => "None".to_string(),
         Some(id) => anchors.iter().find(|(a, _)| *a == id).map(|(_, n)| n.clone()).unwrap_or_else(|| "(missing layer)".into()),
@@ -84,12 +86,15 @@ fn anchor_controls(ui: &mut egui::Ui, salt: &str, w: &mut WorldGenParams, anchor
         ui.end_row();
         ui.label("Read");
         egui::ComboBox::from_id_salt(format!("{salt}_anchor_src")).selected_text(w.anchor_source.label()).show_ui(ui, |ui| {
-            for s in AnchorSource::ALL {
+            for s in allowed_anchor_sources(anchor.lead, anchor.slot) {
                 ui.selectable_value(&mut w.anchor_source, s, s.label());
             }
         });
         ui.end_row();
     });
+    if let Some(msg) = anchor_mismatch(anchor.lead, anchor.slot, w.anchor_source) {
+        ui.label(RichText::new(format!("Warning: {msg}")).color(egui::Color32::from_rgb(230, 170, 60)));
+    }
     if anchors.is_empty() {
         ui.label(RichText::new("No anchor layers yet: tick Anchor on a paint layer.").small().weak());
     } else {
@@ -99,7 +104,13 @@ fn anchor_controls(ui: &mut egui::Ui, salt: &str, w: &mut WorldGenParams, anchor
 
 /// The effects of a layer's mask stack: each one's enable, op, opacity and generator, plus
 /// add, remove and reorder. Returns true if the user wants the bake window.
-pub(super) fn effects_editor(ui: &mut egui::Ui, stack: &mut Vec<MaskEffect>, status: &BakeStatus, anchors: &[(LayerId, String)]) -> bool {
+pub(super) fn effects_editor(
+    ui: &mut egui::Ui,
+    stack: &mut Vec<MaskEffect>,
+    status: &BakeStatus,
+    anchors: &[(LayerId, String)],
+    lead: Option<(AnchorSlot, AnchorSource)>,
+) -> bool {
     let mut open_window = false;
     let n = stack.len();
     let mut remove = None;
@@ -128,7 +139,8 @@ pub(super) fn effects_editor(ui: &mut egui::Ui, stack: &mut Vec<MaskEffect>, sta
                     remove = Some(i);
                 }
             });
-            if generator_editor(ui, &format!("mask_fx_gen{i}"), &mut e.generator, &mut e.world, status, anchors) {
+            let anchor = AnchorCtx { slot: AnchorSlot::Stack(i), lead };
+            if generator_editor(ui, &format!("mask_fx_gen{i}"), &mut e.generator, &mut e.world, status, anchors, anchor) {
                 open_window = true;
             }
         });

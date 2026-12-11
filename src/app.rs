@@ -147,6 +147,10 @@ pub struct TexForgeApp {
     autosaved: (u64, std::time::Instant),
     /// An autosave from a session that didn't close cleanly, waiting for the user's choice.
     recovery_offer: Option<PathBuf>,
+    /// Another editor holds the session lock: this window doesn't autosave or clear recovery.
+    other_instance: Option<u32>,
+    /// When the session lock's heartbeat was last refreshed.
+    heartbeat_at: std::time::Instant,
     robust: RobustState,
     /// Most recent first.
     recent: Vec<PathBuf>,
@@ -244,6 +248,8 @@ impl TexForgeApp {
             allow_close: false,
             window_title: String::new(),
             autosaved: (0, std::time::Instant::now()),
+            other_instance: prev.other_instance,
+            heartbeat_at: std::time::Instant::now(),
             recovery_offer: recovery_dir()
                 .filter(|d| is_project_dir(d))
                 .filter(|_| texforge::robust::should_offer_recovery(true, prev.unclean_exit, prev.panic_message.is_some())),
@@ -276,6 +282,9 @@ impl TexForgeApp {
         app.restore_display_prefs(cc.storage);
         app.default_layers();
         app.mark_saved();
+        if let Some(note) = prev.other_instance_note() {
+            app.status = note;
+        }
         Ok(app)
     }
 
@@ -593,6 +602,10 @@ impl TexForgeApp {
     /// Writes the autosave now (see `autosave` for when it runs).
     fn write_autosave(&mut self) {
         self.autosaved = (self.engine.revision, std::time::Instant::now());
+        // Another live editor owns recovery.tfproj; writing it would overwrite its autosave.
+        if self.other_instance.is_some() {
+            return;
+        }
         let Some(dir) = recovery_dir() else { return };
         if !self.is_dirty() {
             return;
@@ -1531,11 +1544,13 @@ impl TexForgeApp {
                     }
                     ui.separator();
                     ui.label("Mask generator");
-                    if masks::generator_editor(ui, "gen", &mut layer.generator, &mut layer.world, &bake_status, &anchors) {
+                    let lead = texforge::anchor_rules::leading_anchor(layer);
+                    let primary = texforge::anchor_rules::AnchorCtx { slot: texforge::anchor_rules::AnchorSlot::Primary, lead };
+                    if masks::generator_editor(ui, "gen", &mut layer.generator, &mut layer.world, &bake_status, &anchors, primary) {
                         self.bake_ui.show = true;
                     }
                     ui.separator();
-                    if masks::effects_editor(ui, &mut layer.mask_stack, &bake_status, &anchors) {
+                    if masks::effects_editor(ui, &mut layer.mask_stack, &bake_status, &anchors, lead) {
                         self.bake_ui.show = true;
                     }
                     if layer.generator.mode == MaskGenerator::ColorSelect {
@@ -1843,7 +1858,9 @@ impl TexForgeApp {
 impl eframe::App for TexForgeApp {
     fn on_exit(&mut self) {
         // Closing normally: either everything was saved or the user chose to discard it.
-        Self::clear_recovery();
+        if self.other_instance.is_none() {
+            Self::clear_recovery();
+        }
         if let Some(d) = eframe::storage_dir("TexForge") {
             texforge::robust::end_session(&d);
         }
@@ -1938,6 +1955,12 @@ impl eframe::App for TexForgeApp {
         self.recovery_window(&ctx);
         self.memory_window(&ctx);
         self.autosave();
+        if self.heartbeat_at.elapsed() >= std::time::Duration::from_secs(texforge::robust::HEARTBEAT_INTERVAL_SECS) {
+            self.heartbeat_at = std::time::Instant::now();
+            if let Some(d) = eframe::storage_dir("TexForge") {
+                texforge::robust::heartbeat(&d);
+            }
+        }
         self.drop_overlay(&ctx);
         // A property edit ends when the mouse is up and no text field has focus, so one
         // slider drag or one rename is one undo step.
