@@ -83,8 +83,31 @@ impl LayerState {
 
     /// Remembers which layers are locked (`Engine` consults this when a stroke or mask
     /// operation starts).
+    /// A layer counts as locked when it or any folder above it is locked (cycle-safe, as
+    /// `Document::ancestors`).
     pub(super) fn sync_locks(&mut self, layers: &[Layer]) {
-        self.locked = layers.iter().filter(|l| l.locked).map(|l| l.id).collect();
+        let by_id: HashMap<LayerId, &Layer> = layers.iter().map(|l| (l.id, l)).collect();
+        self.locked = layers
+            .iter()
+            .filter(|l| {
+                let mut cur = *l;
+                let mut seen = HashSet::new();
+                loop {
+                    if cur.locked {
+                        return true;
+                    }
+                    let Some(p) = cur.parent else { return false };
+                    if p == cur.id || !seen.insert(p) {
+                        return false;
+                    }
+                    match by_id.get(&p) {
+                        Some(f) if f.kind == LayerKind::Folder => cur = f,
+                        _ => return false,
+                    }
+                }
+            })
+            .map(|l| l.id)
+            .collect();
     }
 }
 
@@ -395,13 +418,14 @@ impl Engine {
     }
 
     /// Whether `merge_down` can merge layer `id` into the one below. The upper layer must be
-    /// a paint, fill or adjustment layer, the lower one a paint layer, and neither locked.
+    /// a paint, fill or adjustment layer, the lower one a paint or fill layer (a fill is
+    /// rasterized first), and neither locked.
     pub fn can_merge_down(doc: &Document, id: LayerId) -> bool {
         let Some(idx) = doc.index_of(id) else { return false };
         let Some(j) = Self::merge_target(doc, id) else { return false };
         let (s, b) = (&doc.layers[idx], &doc.layers[j]);
         matches!(s.kind, LayerKind::Paint | LayerKind::Fill | LayerKind::Adjustment)
-            && b.kind == LayerKind::Paint
+            && matches!(b.kind, LayerKind::Paint | LayerKind::Fill)
             && !s.locked
             && !b.locked
     }
@@ -417,9 +441,17 @@ impl Engine {
         }
         let si = doc.index_of(id)?;
         let bi = Self::merge_target(doc, id)?;
-        let (s, b) = (doc.layers[si].clone(), doc.layers[bi].clone());
+        if self.is_locked(id) || self.is_locked(doc.layers[bi].id) {
+            return None;
+        }
         let before = doc.layers.clone();
         let selected = doc.selected;
+        // A fill below is rasterized in place first (same undo step; its GPU layer moves
+        // into the step with the rest, since `before` still holds it).
+        if doc.layers[bi].kind == LayerKind::Fill {
+            self.rasterize_fill_raw(doc, doc.layers[bi].id)?;
+        }
+        let (s, b) = (doc.layers[si].clone(), doc.layers[bi].clone());
 
         let mut merged = doc.new_layer(LayerKind::Paint);
         merged.name = b.name.clone();

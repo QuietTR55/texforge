@@ -54,7 +54,7 @@ mod materials;
 mod brushmat;
 pub use materials::ImageEntry;
 mod layers;
-pub use layers::THUMB_SIZE;
+pub use layers::{MAX_FOLDER_DEPTH, THUMB_SIZE};
 pub mod idmask;
 mod uvtools;
 mod viewport;

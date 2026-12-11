@@ -10,19 +10,30 @@ pub(super) type ThumbTextures = HashMap<LayerId, (egui::TextureId, egui::Texture
 const THUMB_PX: f32 = 24.0;
 
 /// A padlock the user can click. Returns true if it was clicked.
-fn lock_toggle(ui: &mut egui::Ui, locked: bool) -> egui::Response {
+/// The padlock of a layer row. `inherited`: the layer is locked by a folder above it, so the
+/// padlock is drawn dimmed (the layer's own flag is off).
+fn lock_toggle(ui: &mut egui::Ui, locked: bool, inherited: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::click());
-    let resp = resp.on_hover_text(if locked {
-        "Locked: no painting, mask changes or deletion. Locking a folder does not lock the layers inside it"
+    let resp = resp.on_hover_text(if inherited {
+        "Locked by a folder above it: no painting, mask changes or deletion"
+    } else if locked {
+        "Locked: no painting, mask changes or deletion (for a folder, also of the layers inside it)"
     } else {
-        "Lock layer (locking a folder does not lock its members)"
+        "Lock layer (locking a folder also locks the layers inside it)"
     });
-    let col = if locked { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color().gamma_multiply(0.6) };
+    let shown = locked || inherited;
+    let col = if inherited {
+        ui.visuals().weak_text_color().gamma_multiply(0.9)
+    } else if locked {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().weak_text_color().gamma_multiply(0.6)
+    };
     let p = ui.painter();
     let body = egui::Rect::from_min_max(rect.left_top() + Vec2::new(1.0, 7.0), rect.right_bottom() - Vec2::new(1.0, 1.0));
     let (l, r, top) = (body.left() + 2.5, body.right() - 2.5, rect.top() + 1.5);
     let stroke = Stroke::new(1.5, col);
-    if locked {
+    if shown {
         p.rect_filled(body, 2.0, col);
         p.line_segment([Pos2::new(l, body.top()), Pos2::new(l, top + 2.0)], stroke);
         p.line_segment([Pos2::new(l, top + 2.0), Pos2::new(l + 1.5, top)], stroke);
@@ -66,9 +77,10 @@ impl TexForgeApp {
         depth: usize,
         thumbs: Option<(egui::TextureId, egui::TextureId)>,
         i: usize,
+        inherited: bool,
         collapse: &mut Option<usize>,
     ) {
-        if lock_toggle(ui, l.locked).clicked() {
+        if lock_toggle(ui, l.locked, inherited).clicked() {
             l.locked = !l.locked;
         }
         // Indent by folder depth.

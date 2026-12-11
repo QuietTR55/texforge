@@ -155,11 +155,13 @@ fn merge_down_refuses_bad_targets() {
     push(&mut engine, &mut doc, f);
     let p = doc.new_layer(LayerKind::Paint);
     let p = push(&mut engine, &mut doc, p);
-    assert!(!Engine::can_merge_down(&doc, p), "a fill layer below can't take paint");
+    // A fill below is rasterized and then merged into (see tests/limits.rs).
+    assert!(Engine::can_merge_down(&doc, p), "a fill layer below takes paint");
     let bottom = doc.layers[0].id;
     assert!(!Engine::can_merge_down(&doc, bottom), "nothing below");
-    assert!(engine.merge_down(&mut doc, p).is_none());
-    assert_eq!(doc.layers.len(), 2);
+    assert!(engine.merge_down(&mut doc, bottom).is_none());
+    assert!(engine.merge_down(&mut doc, p).is_some());
+    assert_eq!(doc.layers.len(), 1);
 }
 
 #[test]

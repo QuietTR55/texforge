@@ -385,8 +385,8 @@ With a layer selected, the panel shows:
 - **Folder** (layers inside a folder): a drop-down with **None** and the folder names.
 - **Anchor** (paint layers only): see [Anchors](#anchors).
 - **Lock**: a padlock button in the layer row. A locked layer can't be painted, have its
-  mask changed or be deleted. The tooltip reads "Locked: no painting, mask changes or deletion.
-  Locking a folder does not lock the layers inside it".
+  mask changed or be deleted. Locking a folder also locks every layer inside it; those
+  layers show a dimmed padlock.
 
 Adjustment, fill and filter layers have their own sections (see below).
 
@@ -498,9 +498,10 @@ or drag it into the folder's rows.
 
 - The members of a folder are composited together, then blended into the stack with the
   folder's own **Color blend**, **Opacity**, mask and generator.
-- Folders can be nested inside other folders. Folders deeper than 8 levels are drawn flat.
+- Folders can be nested inside other folders, up to 8 levels deep (the status line says
+  "Folders nest at most 8 levels deep" when you try to go further).
 - A folder can't be moved into itself. The status line says "A folder can't be moved into itself".
-- Locking a folder does not lock its members.
+- Locking a folder locks its members too.
 
 ### Undo
 
