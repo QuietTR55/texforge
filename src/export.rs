@@ -136,6 +136,15 @@ pub struct ExportSettings {
     pub pattern: String,
     /// A custom template. When set it replaces `maps`, `depths` and `pattern`.
     pub template: Option<ExportTemplate>,
+    /// Write the composited opacity into the alpha of a base color file that is RGB or RGBA
+    /// (Opacity channel). Off keeps the base color file as it was.
+    pub opacity_in_base_alpha: bool,
+    /// Multiplier on the emissive light, 0..=16. EXR Emissive files keep the scaled values;
+    /// 8-bit files clamp to 0..1 after scaling. The glTF export writes it as
+    /// KHR_materials_emissive_strength.
+    pub emissive_intensity: f32,
+    /// glTF: positions in the units of the source file (on) or the normalized mesh (off).
+    pub gltf_original_scale: bool,
 }
 
 impl Default for ExportSettings {
@@ -150,6 +159,9 @@ impl Default for ExportSettings {
             padding: Padding::ENGINE,
             pattern: "$project_$map".into(),
             template: None,
+            opacity_in_base_alpha: false,
+            emissive_intensity: 1.0,
+            gltf_original_scale: true,
         };
         Preset::AllMaps.apply(&mut s);
         s
@@ -159,14 +171,25 @@ impl Default for ExportSettings {
 impl ExportSettings {
     /// The template that will be exported: the custom one, or one built from `maps`.
     pub fn active_template(&self) -> ExportTemplate {
-        match &self.template {
+        let mut t = match &self.template {
             Some(t) => t.clone(),
             None => {
                 let mut t = ExportTemplate::from_maps("Maps", &self.maps, self.directx_normal, &self.depths);
                 t.pattern = self.pattern.clone();
                 t
             }
+        };
+        if self.opacity_in_base_alpha {
+            // A base color file (RGB or RGBA) takes the opacity as its alpha. Gray files and
+            // files of other channels are left alone.
+            for f in t.files.iter_mut().filter(|f| f.layout != Layout::Gray) {
+                if f.r.channel == Channel::BaseR && f.g.channel == Channel::BaseG && f.b.channel == Channel::BaseB {
+                    f.layout = Layout::Rgba;
+                    f.a = ChannelSource::new(Channel::Opacity);
+                }
+            }
         }
+        t
     }
 
     /// Depth of a built-in map (`Auto` when not overridden).
@@ -220,12 +243,16 @@ struct Material {
     ao: Option<Vec<f32>>,
     /// Emissive rgb and opacity per texel (4 values), when a file or the material needs them.
     ext: Option<Vec<f16>>,
+    /// Multiplier on the emissive rgb (`ExportSettings::emissive_intensity`).
+    emissive_scale: f32,
+    /// The file being packed is floating point (EXR): emissive is not clamped to 1.
+    emissive_hdr: bool,
 }
 
 impl Material {
     /// `hp`: the high-poly baked normal (encoded 0..1), blended into the height normal.
     fn new(n: usize, m0: Vec<f16>, m1: Vec<f16>, directx: bool, strength: f32, need_normal: bool, hp: Option<&[[f32; 3]]>) -> Self {
-        let mut m = Material { n, m0, m1, normal: None, ao: None, ext: None };
+        let mut m = Material { n, m0, m1, normal: None, ao: None, ext: None, emissive_scale: 1.0, emissive_hdr: false };
         if need_normal {
             let h = |x: i64, y: i64| -> f32 {
                 let x = x.clamp(0, n as i64 - 1) as usize;
@@ -281,7 +308,9 @@ impl Material {
                     Channel::EmissiveG => 1,
                     _ => 2,
                 };
-                self.ext.as_ref().map_or(0.0, |e| e[i * 4 + c].to_f32().clamp(0.0, 1.0))
+                // The intensity scales the light; 8-bit files clamp, EXR keeps values above 1.
+                let max = if self.emissive_hdr { f32::MAX } else { 1.0 };
+                self.ext.as_ref().map_or(0.0, |e| (e[i * 4 + c].to_f32() * self.emissive_scale).clamp(0.0, max))
             }
             // Nothing covers: fully opaque.
             Channel::Opacity => self.ext.as_ref().map_or(1.0, |e| e[i * 4 + 3].to_f32()),
@@ -384,6 +413,7 @@ fn material_for(engine: &Engine, t: &ExportTemplate, s: &ExportSettings) -> (Mat
     let (m0, m1) = engine.read_material_padded(s.padding);
     let hp = engine.read_baked_normal();
     let mut mat = Material::new(n, m0, m1, t.directx_normal, s.normal_strength, t.uses_normal(), hp.as_deref());
+    mat.emissive_scale = s.emissive_intensity.clamp(0.0, 16.0);
     // The bake resolve already pads AO past the islands, so it needs no extra dilation.
     if t.uses_ao() && engine.bake_status().ao {
         let ao = engine.read_bake_images().ao;
@@ -432,12 +462,13 @@ pub fn export_template(engine: &Engine, dir: &Path, name: &str, t: &ExportTempla
     }
     let nu = engine.res;
     let out_size = s.size.unwrap_or(nu);
-    let (mat, extra) = material_for(engine, t, s);
+    let (mut mat, extra) = material_for(engine, t, s);
     let mesh = engine.mesh.name.replace(' ', "_");
 
     let mut out = Vec::new();
     for f in t.files.iter().chain(extra.iter()) {
         let bits = resolve_bits(s.format, f.depth);
+        mat.emissive_hdr = matches!(bits, Bits::F16 | Bits::F32);
         let img = pack(&mat, f, bits);
         let img = if out_size != nu { img.resize_exact(out_size, out_size, image::imageops::FilterType::Lanczos3) } else { img };
         let vars = [

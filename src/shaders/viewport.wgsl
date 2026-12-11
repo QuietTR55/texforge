@@ -40,7 +40,7 @@ struct Fx {
     bg: vec4<f32>,         // rgb: background color (linear), w: environment opacity
     bg2: vec4<f32>,        // x: mode (0 gradient, 1 color, 2 environment), y: lod, z: last specular mip, w: 1 = transparent background
     ground: vec4<f32>,     // x: ground height, yz: center (world xz), w: half extent (0 = no ground drawn)
-    ground2: vec4<f32>,    // x: shadow opacity on the ground, y: grid on, z: grid spacing
+    ground2: vec4<f32>,    // x: shadow opacity on the ground, y: grid on, z: grid spacing, w: emissive intensity
 };
 
 @group(1) @binding(0) var<uniform> fx: Fx;
@@ -351,7 +351,7 @@ fn mesh_color(i: VOut, glow: ptr<function, vec3<f32>>) -> vec4<f32> {
     let diffuse = base * (1.0 - metal) * irr * ao;
     let specular = env_specular(r, rough) * env_brdf(f0, rough, nv) * spec_occlusion(nv, ao, rough) * spec_vis;
     // Emissive is light the surface gives off: added to the lit color, before tone mapping.
-    let emissive = srgb_to_linear(s2.rgb);
+    let emissive = srgb_to_linear(s2.rgb) * fx.ground2.w;
     *glow = emissive;
     let color = (diffuse + specular + emissive) * cam.params.w;
     return vec4<f32>(tonemap(color), select(1.0, opacity, omode == 1u));

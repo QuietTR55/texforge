@@ -57,9 +57,10 @@ fn axes3(p: vec3<f32>, axis: u32) -> vec3<f32> {
 }
 
 // UV of the planar (2), spherical (3) and cylindrical (4) projections for an object-space
-// point p (already transformed). Spherical maps longitude / latitude onto the image's
-// width / height times `tiling`; cylindrical maps longitude times tiling.x and height times
-// the repeat scale and tiling.y. Planar lays the image over the two in-plane axes times the repeat scale.
+// point p (already transformed by the stretch and rotation). Spherical maps longitude / latitude
+// onto the image's width / height times `tiling`; cylindrical maps longitude times tiling.x and
+// height times the repeat scale and tiling.y. Planar lays the image over the two in-plane axes
+// times the repeat scale, turned by the 2D rotation about the image middle.
 fn nonuv_uv(p: vec3<f32>, mode: u32, axis: u32) -> vec2<f32> {
     let q = axes3(p, axis);
     let off = fu.xform.zw;
@@ -68,7 +69,8 @@ fn nonuv_uv(p: vec3<f32>, mode: u32, axis: u32) -> vec2<f32> {
     let lon = atan2(q.z, q.y) / 6.2831853 + 0.5;
     let lat = acos(clamp(q.x / max(length(p), 1e-5), -1.0, 1.0)) / 3.1415927;
     switch mode {
-        case 2u: { return q.yz * s + off; }
+        // The 2D rotation turns the plane about its middle, like the UV projection.
+        case 2u: { return rot2(q.yz * s - 0.5) + 0.5 + off; }
         case 3u: { return vec2<f32>(lon * til.x, lat * til.y) + off; }
         default: { return vec2<f32>(lon * til.x, q.x * s * til.y) + off; }
     }
@@ -224,6 +226,13 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
         nuv = nonuv_uv(pos, mode, axis);
         nuv_dx = wrap_step(nonuv_uv(pos + dpx, mode, axis) - nuv);
         nuv_dy = wrap_step(nonuv_uv(pos + dpy, mode, axis) - nuv);
+        // Near a spherical pole the longitude changes arbitrarily fast, so the finite steps
+        // blow up. Capping them at one image width picks the coarsest mip there: the pole
+        // blurs to its average color instead of shimmering.
+        if (mode == 3u) {
+            if (length(nuv_dx) > 1.0) { nuv_dx = nuv_dx / length(nuv_dx); }
+            if (length(nuv_dy) > 1.0) { nuv_dy = nuv_dy / length(nuv_dy); }
+        }
     }
 
     // Procedural pattern coordinates: UV space, or object space in the 3D projections (no

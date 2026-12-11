@@ -122,7 +122,7 @@ struct FxUniform {
     bg2: [f32; 4],
     /// x: ground height, yz: ground center (world xz), w: half extent (0 when no ground).
     ground: [f32; 4],
-    /// x: shadow opacity on the ground, y: grid on, z: grid spacing.
+    /// x: shadow opacity on the ground, y: grid on, z: grid spacing, w: emissive intensity.
     ground2: [f32; 4],
 }
 
@@ -837,7 +837,7 @@ impl Engine {
             bg: [bg_color[0], bg_color[1], bg_color[2], settings.bg_opacity.clamp(0.0, 1.0)],
             bg2: [settings.background as u32 as f32, bg_lod, (env.spec_levels - 1) as f32, fx.transparent_bg as u32 as f32],
             ground: [ground_y, center.x, center.z, if settings.ground { radius * 4.0 } else { 0.0 }],
-            ground2: [settings.ground_shadow_opacity.clamp(0.0, 1.0), settings.ground_grid as u32 as f32, 0.25, 0.0],
+            ground2: [settings.ground_shadow_opacity.clamp(0.0, 1.0), settings.ground_grid as u32 as f32, 0.25, settings.emissive_intensity.clamp(0.0, 16.0)],
         };
         self.queue.write_buffer(&fx.fx_buf, 0, bytemuck::bytes_of(&fxu));
         self.queue.write_buffer(&fx.shadow_buf, 0, bytemuck::bytes_of(&ShadowUniform { light_vp: light_vp.to_cols_array_2d() }));

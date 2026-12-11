@@ -24,9 +24,40 @@ impl Default for GltfOptions {
     }
 }
 
+/// The glTF `alphaMode` of a material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlphaMode {
+    Opaque,
+    /// Hard cutout: every texel is fully transparent or fully opaque; cutoff 0.5.
+    Mask,
+    Blend,
+}
+
+impl AlphaMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            AlphaMode::Opaque => "OPAQUE",
+            AlphaMode::Mask => "MASK",
+            AlphaMode::Blend => "BLEND",
+        }
+    }
+}
+
+/// The alpha mode for the opacities of the covered texels: OPAQUE when all are at least 0.999;
+/// MASK when all are at most 0.01 or at least 0.99 (a cutout); else BLEND.
+pub fn alpha_mode_of(opacity: &[f32]) -> AlphaMode {
+    if opacity.iter().all(|&o| o >= 0.999) {
+        AlphaMode::Opaque
+    } else if opacity.iter().all(|&o| o <= 0.01 || o >= 0.99) {
+        AlphaMode::Mask
+    } else {
+        AlphaMode::Blend
+    }
+}
+
 /// The glTF textures: all PNG bytes, already packed by the export template.
 pub struct PbrImages {
-    /// RGBA: base color + alpha.
+    /// RGBA: base color + alpha (the composited opacity).
     pub base_color: Vec<u8>,
     /// RGB: R = occlusion (baked AO, white when unbaked), G = roughness, B = metallic.
     pub orm: Vec<u8>,
@@ -34,8 +65,10 @@ pub struct PbrImages {
     pub normal: Vec<u8>,
     /// Emissive rgb, only when the project has emissive anywhere.
     pub emissive: Option<Vec<u8>>,
-    /// Some base alpha is below 1: the material is BLEND (partial alpha kept), else OPAQUE.
-    pub alpha_blend: bool,
+    /// From the opacity of the covered texels (see `alpha_mode_of`).
+    pub alpha_mode: AlphaMode,
+    /// Emissive multiplier, written as KHR_materials_emissive_strength when it isn't 1.
+    pub emissive_strength: f32,
 }
 
 /// The built-in glTF template with the base color file carrying alpha (the other files are
@@ -48,7 +81,7 @@ pub fn gltf_template() -> ExportTemplate {
         r: ChannelSource::new(Channel::BaseR),
         g: ChannelSource::new(Channel::BaseG),
         b: ChannelSource::new(Channel::BaseB),
-        a: ChannelSource::new(Channel::BaseA),
+        a: ChannelSource::new(Channel::Opacity),
         depth: BitDepth::Auto,
     };
     t
@@ -64,12 +97,14 @@ pub fn pbr_images(engine: &Engine, s: &ExportSettings) -> Result<PbrImages> {
     let base_color = next()?;
     let orm = next()?;
     let normal = next()?;
-    // Only texels inside the UV islands count: the gaps between islands are always empty.
-    let (m0, _) = engine.read_material_padded(s.padding);
+    // Only texels inside the UV islands decide the alpha mode: the gaps between islands are
+    // always empty (padding copies the nearest island texel, so they are not judged).
+    let ext = engine.read_material_ext_padded(s.padding);
     let covered = engine.coverage_mask();
-    let alpha_blend = m0.chunks(4).zip(covered).any(|(c, cov)| cov && c[3].to_f32() < 0.999);
-    let emissive = encode_emissive(&engine.read_material_ext_padded(s.padding), engine.res)?;
-    Ok(PbrImages { base_color, orm, normal, emissive, alpha_blend })
+    let opacity: Vec<f32> = covered.iter().zip(ext.chunks(4)).filter(|(cov, _)| **cov).map(|(_, e)| e[3].to_f32()).collect();
+    let alpha_mode = alpha_mode_of(&opacity);
+    let emissive = encode_emissive(&ext, engine.res)?;
+    Ok(PbrImages { base_color, orm, normal, emissive, alpha_mode, emissive_strength: s.emissive_intensity.clamp(0.0, 16.0) })
 }
 
 /// 8-bit RGB PNG of the emissive rgb, or None when it is black everywhere.
@@ -193,6 +228,7 @@ fn document(mesh: &Mesh, opts: &GltfOptions, images: &PbrImages, embed: bool, st
     }
 
     let mut textures = vec![json!({ "source": 0 }), json!({ "source": 1 }), json!({ "source": 2 })];
+    let mut extensions_used = Vec::new();
     let mut material = json!({
         "name": mesh.name,
         "pbrMetallicRoughness": {
@@ -203,20 +239,27 @@ fn document(mesh: &Mesh, opts: &GltfOptions, images: &PbrImages, embed: bool, st
         },
         "normalTexture": { "index": 2 },
         "occlusionTexture": { "index": 1 },
-        "alphaMode": if images.alpha_blend { "BLEND" } else { "OPAQUE" },
+        "alphaMode": images.alpha_mode.label(),
         "doubleSided": false
     });
+    if images.alpha_mode == AlphaMode::Mask {
+        material["alphaCutoff"] = json!(0.5);
+    }
     if images.emissive.is_some() {
         textures.push(json!({ "source": 3 }));
         material["emissiveTexture"] = json!({ "index": 3 });
         material["emissiveFactor"] = json!([1.0, 1.0, 1.0]);
+        if (images.emissive_strength - 1.0).abs() > 1e-6 {
+            material["extensions"] = json!({ "KHR_materials_emissive_strength": { "emissiveStrength": images.emissive_strength } });
+            extensions_used.push("KHR_materials_emissive_strength");
+        }
     }
 
     let mut buffer = json!({ "byteLength": bin.data.len() });
     if !embed {
         buffer["uri"] = json!(format!("{stem}.bin"));
     }
-    let json = json!({
+    let mut json = json!({
         "asset": { "version": "2.0", "generator": "TexForge" },
         "scene": 0,
         "scenes": [{ "nodes": [0] }],
@@ -238,6 +281,9 @@ fn document(mesh: &Mesh, opts: &GltfOptions, images: &PbrImages, embed: bool, st
         "bufferViews": bin.views,
         "buffers": [buffer]
     });
+    if !extensions_used.is_empty() {
+        json["extensionsUsed"] = json!(extensions_used);
+    }
     Ok(Document { json, bin: bin.data, files })
 }
 
