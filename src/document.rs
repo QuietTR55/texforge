@@ -1064,6 +1064,8 @@ pub enum Tool {
     /// Places points on the model or the 2D view and paints a smooth stroke along them
     /// (`app::pathtool`, `path_curve`).
     Path,
+    /// Places an image over the 3D view and projects it once (`app::decal`, `engine::screenproj`).
+    Decal,
 }
 
 impl Tool {
@@ -1076,6 +1078,7 @@ impl Tool {
             Tool::Smudge => "Smudge",
             Tool::Blur => "Blur",
             Tool::Path => "Path",
+            Tool::Decal => "Decal",
         }
     }
 }

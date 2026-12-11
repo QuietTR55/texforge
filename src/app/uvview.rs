@@ -47,6 +47,13 @@ pub struct UvPanel {
     clone_offset: Option<[f32; 2]>,
 }
 
+impl UvPanel {
+    /// True when only the 2D view is shown (the 3D view is hidden).
+    pub(super) fn layout_is_two_d(&self) -> bool {
+        self.layout == ViewLayout::TwoD
+    }
+}
+
 impl Default for UvPanel {
     fn default() -> Self {
         UvPanel {
@@ -352,6 +359,7 @@ impl TexForgeApp {
                     Tool::Smudge => Color32::from_rgb(160, 255, 160),
                     Tool::Blur => Color32::from_rgb(255, 220, 120),
                     Tool::Path => Color32::from_rgb(255, 160, 255),
+                    Tool::Decal => Color32::from_rgb(255, 200, 120),
                 };
                 let r = self.brush.radius * self.uv.view.texel_px(res) / ppp;
                 painter.circle_stroke(p, r, Stroke::new(1.2, col));

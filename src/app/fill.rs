@@ -45,6 +45,8 @@ pub struct FillUi {
     outline: Vec<Pos2>,
     /// True while the freehand lasso button is held.
     lasso_drawing: bool,
+    /// Lasso in the 3D view projects the outline pixel for pixel (`engine::screenproj`).
+    pub pixel_accurate: bool,
 }
 
 impl Default for FillUi {
@@ -59,6 +61,7 @@ impl Default for FillUi {
             shown: None,
             outline: Vec::new(),
             lasso_drawing: false,
+            pixel_accurate: false,
         }
     }
 }
@@ -96,6 +99,12 @@ impl TexForgeApp {
                     }
                 });
             });
+            if self.fill.shape != FillShape::Rect {
+                let two_d = self.uv.layout_is_two_d();
+                ui.add_enabled(!two_d, egui::Checkbox::new(&mut self.fill.pixel_accurate, "Pixel accurate"))
+                    .on_hover_text("Paint exactly the outline's pixels on the model, not whole faces")
+                    .on_disabled_hover_text("The 2D view keeps the face-based lasso; pixel accurate works in the 3D view");
+            }
             ui.checkbox(&mut self.fill.visible_only, "Skip hidden faces");
         }
     }
@@ -292,6 +301,13 @@ impl TexForgeApp {
     /// Selects the faces inside a closed outline (points) and fills them.
     fn lasso_close(&mut self, outline: Vec<Pos2>, rect: egui::Rect, size: (u32, u32), ppp: f32) {
         let poly: Vec<[f32; 2]> = outline.iter().map(|p| [(p.x - rect.min.x) * ppp, (p.y - rect.min.y) * ppp]).collect();
+        if self.fill.pixel_accurate {
+            let coverage = texforge::engine::screenproj::rasterize_outline(size.0, size.1, &poly);
+            if let Some(mask) = texforge::engine::screenproj::ScreenMask::from_coverage(size.0, size.1, &coverage) {
+                self.fill_project(&mask);
+            }
+            return;
+        }
         let (w, h) = (size.0 as f32, size.1 as f32);
         let hit = self.engine.mesh.faces_in_screen_polygon(self.cam.view_proj(w / h), self.cam.eye(), [w, h], &poly, self.fill.visible_only);
         let faces = self.lasso_units(&hit);
@@ -358,6 +374,24 @@ impl TexForgeApp {
             let faces = self.engine.mesh.fill_faces(self.fill.mode, face);
             self.engine.set_highlight(Some(&faces));
             self.fill.shown = Some(key);
+        }
+    }
+
+    /// Projects a screen mask (pixel-accurate lasso) with the brush onto the selected layer.
+    fn fill_project(&mut self, mask: &texforge::engine::screenproj::ScreenMask) {
+        let Some(id) = self.doc.selected else {
+            self.status = "Select or add a layer first".into();
+            return;
+        };
+        let is_fill = self.doc.layer(id).is_some_and(Layer::is_mask_only);
+        let target = if is_fill { PaintTarget::Mask } else { self.target };
+        self.commit_layer_edit();
+        let erase = self.tool == Tool::Erase;
+        if self.engine.project_screen_mask(id, target, mask, &self.brush, erase) {
+            self.status = format!("{} pixels", if erase { "Cleared" } else { "Filled" });
+            self.note_painted_color();
+        } else {
+            self.status = "Lasso not applied: the layer is locked or the 3D view is not rendered".into();
         }
     }
 

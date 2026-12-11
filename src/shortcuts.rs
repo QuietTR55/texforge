@@ -69,6 +69,7 @@ pub enum Action {
     GeoIsolate,
     GeoUnhide,
     PathTool,
+    DecalTool,
 }
 
 const CMD: u8 = 1;
@@ -77,7 +78,7 @@ const ALT: u8 = 4;
 
 impl Action {
     /// All actions, in the order the editor lists them.
-    pub const ALL: [Action; 57] = [
+    pub const ALL: [Action; 58] = [
         Action::ToolPaint,
         Action::ToolErase,
         Action::ToolClone,
@@ -135,6 +136,7 @@ impl Action {
         Action::GeoIsolate,
         Action::GeoUnhide,
         Action::PathTool,
+        Action::DecalTool,
     ];
 
     /// The (id, description, default key name, default modifiers) of the action. The id is
@@ -198,6 +200,7 @@ impl Action {
             Action::GeoIsolate => ("geo_isolate", "Geometry mask: isolate selected parts (hide the rest)", "I", ALT),
             Action::GeoUnhide => ("geo_unhide", "Geometry mask: unhide all parts", "H", ALT),
             Action::PathTool => ("tool_path", "Path tool (Enter paints the path)", "P", 0),
+            Action::DecalTool => ("tool_decal", "Decal tool (Enter applies the decal)", "K", 0),
         }
     }
 
