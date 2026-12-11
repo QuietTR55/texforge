@@ -80,6 +80,7 @@ fn is_mesh_file(p: &std::path::Path) -> bool {
 mod brush;
 use brush::BrushUi;
 mod pathtool;
+mod decal;
 use pathtool::PathUi;
 
 pub struct TexForgeApp {
@@ -167,6 +168,8 @@ pub struct TexForgeApp {
     uvt: uvtools::UvToolsUi,
     /// The 2D texture view and the view layout.
     uv: uvview::UvPanel,
+    /// The decal tool: image, placement and apply (`app/decal.rs`).
+    decal: decal::DecalUi,
     /// Material browser window and its state.
     materials: materials::MaterialsUi,
     /// The History window (undo steps by name).
@@ -268,6 +271,7 @@ impl TexForgeApp {
             geo: Default::default(),
             uvt: Default::default(),
             uv: Default::default(),
+            decal: Default::default(),
             materials: Default::default(),
             history_ui: Default::default(),
             mask_fx_ui: Default::default(),
@@ -818,6 +822,10 @@ impl TexForgeApp {
                     self.tool = Tool::Path;
                     self.picking = false;
                 }
+                Action::DecalTool => {
+                    self.tool = Tool::Decal;
+                    self.picking = false;
+                }
                 Action::ToggleMask => {
                     self.target = match self.target {
                         PaintTarget::Content => PaintTarget::Mask,
@@ -1167,6 +1175,8 @@ impl TexForgeApp {
                 .on_hover_text("Softens the layer's existing content under the stroke");
             ui.selectable_value(&mut self.tool, Tool::Path, "Path (P)")
                 .on_hover_text("Click points on the model or in the UV view, then Enter paints a smooth stroke along them");
+            ui.selectable_value(&mut self.tool, Tool::Decal, "Decal (K)")
+                .on_hover_text("Place an image over the 3D view and project it once");
             ui.toggle_value(&mut self.picking, "Eyedropper (I)")
                 .on_hover_text("Click the model to copy its color, roughness and metallic into the brush");
         });
@@ -1184,6 +1194,7 @@ impl TexForgeApp {
                 });
             }
             Tool::Path => self.path_panel(ui),
+            Tool::Decal => self.decal_panel(ui),
             _ => {}
         }
         self.fill_panel(ui);
@@ -1656,12 +1667,13 @@ impl TexForgeApp {
         self.uv_island_hover_3d(hover_pos.map(to_px).map(|p| [p.x, p.y]), (px_w, px_h));
         let geo_active = id_picking || self.geo_input(&ctx, &resp, rect, hover_pos, (px_w, px_h));
         let fill_active = geo_active || self.fill_input(&ctx, &resp, rect, hover_pos, (px_w, px_h));
+        let decal_active = !fill_active && self.decal_input(&ctx, &resp, hover_pos, (px_w, px_h), ppp);
         let path_mode = self.tool == Tool::Path && !stencil_edit && !geo_active;
         if path_mode {
             let hover_px = hover_pos.map(to_px).map(|p| [p.x, p.y]);
             self.path_viewport_input(&resp, &pointer, hover_px, alt, [px_w as f32, px_h as f32], ppp);
         }
-        let press_pos = press_pos.filter(|_| !fill_active && !path_mode);
+        let press_pos = press_pos.filter(|_| !fill_active && !path_mode && !decal_active);
         let press_pos = self.clone_source_click(press_pos, ctx.input(|i| i.modifiers.command), rect, ppp);
         if let (true, Some(p)) = (self.pick_sym_center, press_pos) {
             self.pick_symmetry_center(to_px(p), px_w as f32, px_h as f32);
@@ -1748,6 +1760,7 @@ impl TexForgeApp {
         }
 
         self.fill_overlay(&painter);
+        self.decal_overlay(&painter, rect, ppp);
         self.stencil_overlay(&painter, rect, false);
         self.symmetry_overlay(&painter, rect);
         if self.tool == Tool::Path {
@@ -1781,6 +1794,7 @@ impl TexForgeApp {
                     Tool::Smudge => Color32::from_rgb(160, 255, 160),
                     Tool::Blur => Color32::from_rgb(255, 220, 120),
                     Tool::Path => Color32::from_rgb(255, 160, 255),
+                    Tool::Decal => Color32::from_rgb(255, 200, 120),
                 };
                 painter.circle_stroke(p, self.brush.radius, Stroke::new(1.2, col));
                 painter.circle_stroke(p, self.brush.radius * self.brush.hardness.max(0.02), Stroke::new(1.0, col.gamma_multiply(0.4)));

@@ -164,7 +164,7 @@ impl Engine {
     }
 
     /// `project_screen_mask` with the name of its undo step.
-    pub(super) fn project_screen_named(&mut self, id: LayerId, target: PaintTarget, mask: &ScreenMask, brush: &Brush, erase: bool, label: &'static str) -> bool {
+    pub fn project_screen_named(&mut self, id: LayerId, target: PaintTarget, mask: &ScreenMask, brush: &Brush, erase: bool, label: &'static str) -> bool {
         let Some(view) = self.paint_view else { return false };
         if self.is_stroking() || self.uv.stroke_uv || !mask.valid() || mask.width != view.width || mask.height != view.height {
             return false;
