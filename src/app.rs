@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use texforge::alpha::{BrushAlpha, Rng, BUILTIN};
 use texforge::camera::OrbitCamera;
 use texforge::document::*;
-use texforge::engine::{Dab, Engine, ViewSettings};
+use texforge::engine::{Dab, Engine, ViewSettings, MAX_FOLDER_DEPTH};
 use texforge::export::{ExportSettings, Preset};
 use texforge::prefs::{AppPrefs, ExportChoice, ThemeChoice, RESOLUTIONS};
 use texforge::project::{import_map, load_project, save_project_full, ImportChannel, MeshSource};
@@ -382,6 +382,9 @@ impl TexForgeApp {
             Some(l) => self.doc.folder_of(l),
             None => None,
         };
+        if self.nesting_refused(layer.parent) {
+            return;
+        }
         self.engine.add_layer(&layer);
         let idx = self.doc.selected.and_then(|id| self.doc.index_of(id)).map(|i| i + 1).unwrap_or(self.doc.layers.len());
         self.doc.selected = Some(layer.id);
@@ -1214,13 +1217,16 @@ impl TexForgeApp {
                     let row = ui.horizontal(|ui| {
                         let depth = self.doc.depth(self.doc.layers[i].id);
                         let thumbs = self.thumb_tex.get(&self.doc.layers[i].id).copied();
+                        // Locked through a folder above it (its own lock is off).
+                        let inherited = !self.doc.layers[i].locked
+                            && self.doc.ancestors(self.doc.layers[i].id).iter().any(|a| self.doc.layer(*a).is_some_and(|f| f.locked));
                         let l = &mut self.doc.layers[i];
                         let eye = ui.checkbox(&mut l.visible, "").on_hover_text("Visible (Alt+click: solo)");
                         if eye.clicked() && ui.input(|inp| inp.modifiers.alt) {
                             l.visible = !l.visible; // undo the plain toggle; solo decides
                             solo = Some(i);
                         }
-                        Self::layer_row_prefix(ui, l, depth, thumbs, i, &mut collapse);
+                        Self::layer_row_prefix(ui, l, depth, thumbs, i, inherited, &mut collapse);
                         let tag = match l.kind {
                             LayerKind::Paint if l.anchor => "paint · anchor",
                             LayerKind::Paint => "paint",
@@ -1297,6 +1303,8 @@ impl TexForgeApp {
                 let inside_itself = parent.is_some_and(|p| p == moved || self.doc.is_descendant(p, moved));
                 if inside_itself {
                     self.status = "A folder can't be moved into itself".into();
+                } else if self.nesting_refused(parent) {
+                    // The status says why.
                 } else {
                     let mut layer = self.doc.layers.remove(from);
                     layer.parent = parent;

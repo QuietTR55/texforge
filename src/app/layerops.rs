@@ -201,8 +201,11 @@ impl TexForgeApp {
     /// layer's current folder, as one undo step. The folder is selected.
     fn new_folder_around(&mut self, id: LayerId) {
         let Some(idx) = self.doc.index_of(id) else { return };
-        let (before, sel) = self.layers_before();
         let container = self.doc.folder_of(&self.doc.layers[idx]);
+        if self.nesting_refused(container) {
+            return;
+        }
+        let (before, sel) = self.layers_before();
         let mut folder = self.doc.new_layer(LayerKind::Folder);
         folder.parent = container;
         let fid = folder.id;
@@ -211,5 +214,15 @@ impl TexForgeApp {
         self.doc.layers.insert(idx, folder);
         self.doc.selected = Some(fid);
         self.engine.record_layers(&self.doc, before, sel);
+    }
+
+    /// Refuses a layer or folder placed inside `parent` when that would go deeper than
+    /// `MAX_FOLDER_DEPTH` levels (a member sits one level below its folder). Sets the status.
+    pub(super) fn nesting_refused(&mut self, parent: Option<LayerId>) -> bool {
+        if parent.is_some_and(|p| self.doc.depth(p) + 1 >= MAX_FOLDER_DEPTH) {
+            self.status = format!("Folders nest at most {MAX_FOLDER_DEPTH} levels deep");
+            return true;
+        }
+        false
     }
 }

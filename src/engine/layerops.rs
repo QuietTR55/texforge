@@ -334,6 +334,15 @@ impl Engine {
     /// blend mode, opacity, visibility, folder and height mode. One undo step. Returns the
     /// new layer's id (now selected).
     pub fn rasterize_fill(&mut self, doc: &mut Document, id: LayerId) -> Option<LayerId> {
+        let before = doc.layers.clone();
+        let selected = doc.selected;
+        let new_id = self.rasterize_fill_raw(doc, id)?;
+        self.record_layers(doc, before, selected);
+        Some(new_id)
+    }
+
+    /// `rasterize_fill` without the undo record: the caller records the step.
+    pub(super) fn rasterize_fill_raw(&mut self, doc: &mut Document, id: LayerId) -> Option<LayerId> {
         if !self.writable(doc, id) {
             return None;
         }
@@ -344,8 +353,6 @@ impl Engine {
         self.ensure_ops_pipes();
         self.resolve_fills(doc);
         let idx = doc.index_of(id)?;
-        let before = doc.layers.clone();
-        let selected = doc.selected;
         let mut paint = doc.new_layer(LayerKind::Paint);
         paint.name = fill.name.clone();
         paint.visible = fill.visible;
@@ -382,7 +389,6 @@ impl Engine {
         let new_id = paint.id;
         doc.layers[idx] = paint;
         doc.selected = Some(new_id);
-        self.record_layers(doc, before, selected);
         Some(new_id)
     }
 }

@@ -408,10 +408,6 @@ fn generator_eval(p: vec2<i32>, mode: u32, level: f32, contrast: f32, noise_scal
     }
     let b0 = textureLoad(bake0, p, 0);
     let b1 = textureLoad(bake1, p, 0);
-    if (mode == 11u) {
-        let sel = color_select_mask(p);
-        return select(sel, 1.0 - sel, invert);
-    }
     // Anchor: the anchor paint layer's alpha, height or luminance at this texel, unfiltered.
     if (mode == 12u) {
         if (!anc_ok) {
@@ -451,6 +447,8 @@ fn generator_eval(p: vec2<i32>, mode: u32, level: f32, contrast: f32, noise_scal
             let c = world_curvature(p, b0, n, params.y) * params.y;
             feature = clamp(c, 0.0, 1.0) * mix(1.0, maps.x * maps.x, params.z);
         }
+        // Color selection: the selected id colors, then level/contrast/noise like the others
+        case 11u: { feature = color_select_mask(p); }
         // Directional light, N . L with optional wrap
         case 10u: {
             let nl = dot(normalize(b1.xyz), normalize(light.xyz));
