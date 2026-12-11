@@ -689,15 +689,59 @@ pub enum Projection {
     /// In object space along the three axes, blended by the surface normal. Seamless across
     /// UV islands.
     Triplanar,
+    /// Object space projected along one axis (`FillSources::axis`): the image is laid flat
+    /// over the other two.
+    Planar,
+    /// Wrapped around the axis (`FillSources::axis` is the pole): longitude across the image's
+    /// width, latitude down its height.
+    Spherical,
+    /// Wrapped around the axis (`FillSources::axis`): around the axis across the width, along
+    /// it down the height.
+    Cylindrical,
 }
 
 impl Projection {
-    pub const ALL: [Projection; 2] = [Projection::Uv, Projection::Triplanar];
+    pub const ALL: [Projection; 5] = [Projection::Uv, Projection::Triplanar, Projection::Planar, Projection::Spherical, Projection::Cylindrical];
     pub fn label(self) -> &'static str {
         match self {
             Projection::Uv => "UV",
             Projection::Triplanar => "Triplanar",
+            Projection::Planar => "Planar",
+            Projection::Spherical => "Spherical",
+            Projection::Cylindrical => "Cylindrical",
         }
+    }
+    /// Index in `ALL`; the fill shader switches on it.
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|b| *b == self).unwrap() as u32
+    }
+    /// Modes that map through the object-space transform (center, rotation, stretch) rather
+    /// than the UV layout.
+    pub fn uses_object_space(self) -> bool {
+        self != Projection::Uv
+    }
+}
+
+/// An object-space axis, for the planar, spherical and cylindrical projections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProjAxis {
+    X,
+    Y,
+    #[default]
+    Z,
+}
+
+impl ProjAxis {
+    pub const ALL: [ProjAxis; 3] = [ProjAxis::X, ProjAxis::Y, ProjAxis::Z];
+    pub fn label(self) -> &'static str {
+        match self {
+            ProjAxis::X => "X",
+            ProjAxis::Y => "Y",
+            ProjAxis::Z => "Z",
+        }
+    }
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|b| *b == self).unwrap() as u32
     }
 }
 
@@ -740,6 +784,23 @@ pub struct FillSources {
     pub triplanar_scale: f32,
     /// Triplanar projection: how sharply the three projections blend (higher = sharper).
     pub sharpness: f32,
+    /// Planar, spherical and cylindrical: the object-space axis.
+    #[serde(default)]
+    pub axis: ProjAxis,
+    /// Object-space projections: the point the projection is centered on (mesh units).
+    #[serde(default)]
+    pub center: [f32; 3],
+    /// Object-space projections: rotation about X, Y and Z, in degrees (applied Z·Y·X).
+    #[serde(default)]
+    pub rotation3: [f32; 3],
+    /// Object-space projections: stretch along each axis of the projector, applied to the
+    /// coordinates (1 = unchanged). Larger values repeat the image more often per unit.
+    #[serde(default = "unit_stretch")]
+    pub stretch: [f32; 3],
+}
+
+fn unit_stretch() -> [f32; 3] {
+    [1.0; 3]
 }
 
 impl Default for FillSources {
@@ -752,6 +813,10 @@ impl Default for FillSources {
             rotation: 0.0,
             triplanar_scale: 1.0,
             sharpness: 4.0,
+            axis: ProjAxis::Z,
+            center: [0.0; 3],
+            rotation3: [0.0; 3],
+            stretch: [1.0; 3],
         }
     }
 }

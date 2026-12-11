@@ -64,6 +64,25 @@ enum Action {
     PaintFile(PathBuf),
 }
 
+/// Center and uniform stretch that fit the mesh's bounding box: the projection then covers
+/// the mesh once per unit of scale.
+fn mesh_fit(mesh: &texforge::mesh::Mesh) -> ([f32; 3], f32) {
+    let mut lo = [f32::MAX; 3];
+    let mut hi = [f32::MIN; 3];
+    for v in &mesh.vertices {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v.pos[k]);
+            hi[k] = hi[k].max(v.pos[k]);
+        }
+    }
+    if mesh.vertices.is_empty() {
+        return ([0.0; 3], 1.0);
+    }
+    let center = [0, 1, 2].map(|k| 0.5 * (lo[k] + hi[k]));
+    let half = [0, 1, 2].map(|k| 0.5 * (hi[k] - lo[k])).into_iter().fold(0.0f32, f32::max);
+    (center, 1.0 / half.max(1e-4))
+}
+
 fn color32(c: [f32; 3]) -> Color32 {
     Color32::from_rgb((c[0].clamp(0.0, 1.0) * 255.0) as u8, (c[1].clamp(0.0, 1.0) * 255.0) as u8, (c[2].clamp(0.0, 1.0) * 255.0) as u8)
 }
@@ -331,20 +350,33 @@ impl TexForgeApp {
                     }
                 });
             });
+            let mode = s.projection;
             egui::Grid::new("src_proj_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                if s.projection == Projection::Uv {
+                if matches!(mode, Projection::Uv | Projection::Spherical | Projection::Cylindrical) {
                     ui.label("Tiling");
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut s.tiling[0]).speed(0.05).range(0.01..=64.0));
                         ui.add(egui::DragValue::new(&mut s.tiling[1]).speed(0.05).range(0.01..=64.0));
                     });
                     ui.end_row();
-                } else {
+                }
+                if matches!(mode, Projection::Triplanar | Projection::Planar | Projection::Cylindrical) {
                     ui.label("Scale");
                     ui.add(egui::Slider::new(&mut s.triplanar_scale, 0.1..=16.0).logarithmic(true));
                     ui.end_row();
+                }
+                if mode == Projection::Triplanar {
                     ui.label("Blend sharpness");
                     ui.add(egui::Slider::new(&mut s.sharpness, 1.0..=16.0));
+                    ui.end_row();
+                }
+                if matches!(mode, Projection::Planar | Projection::Spherical | Projection::Cylindrical) {
+                    ui.label("Axis");
+                    egui::ComboBox::from_id_salt("src_axis").selected_text(s.axis.label()).show_ui(ui, |ui| {
+                        for a in ProjAxis::ALL {
+                            ui.selectable_value(&mut s.axis, a, a.label());
+                        }
+                    });
                     ui.end_row();
                 }
                 ui.label("Offset");
@@ -353,10 +385,44 @@ impl TexForgeApp {
                     ui.add(egui::DragValue::new(&mut s.offset[1]).speed(0.01));
                 });
                 ui.end_row();
-                ui.label("Rotation");
-                ui.add(egui::Slider::new(&mut s.rotation, -180.0..=180.0).suffix("°"));
-                ui.end_row();
+                if matches!(mode, Projection::Uv | Projection::Triplanar) {
+                    ui.label("Rotation");
+                    ui.add(egui::Slider::new(&mut s.rotation, -180.0..=180.0).suffix("°"));
+                    ui.end_row();
+                }
             });
+            if mode.uses_object_space() {
+                egui::Grid::new("src_obj_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                    ui.label("Center");
+                    ui.horizontal(|ui| {
+                        for v in s.center.iter_mut() {
+                            ui.add(egui::DragValue::new(v).speed(0.01));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Rotation");
+                    ui.horizontal(|ui| {
+                        for v in s.rotation3.iter_mut() {
+                            ui.add(egui::DragValue::new(v).speed(0.5).range(-360.0..=360.0).suffix("°"));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Stretch");
+                    ui.horizontal(|ui| {
+                        for v in s.stretch.iter_mut() {
+                            ui.add(egui::DragValue::new(v).speed(0.01).range(0.01..=64.0));
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Fit to mesh").on_hover_text("Center on the mesh's bounds and stretch to its largest half-extent").clicked() {
+                        let (center, stretch) = mesh_fit(&engine.mesh);
+                        s.center = center;
+                        s.stretch = [stretch; 3];
+                    }
+                });
+            }
             for (c, name) in ["Color", "Roughness", "Metallic", "Height"].into_iter().enumerate() {
                 ui.separator();
                 let ch = &mut s.channels[c];
@@ -428,7 +494,7 @@ impl TexForgeApp {
                             ui.label(RichText::new("The pattern darkens the fill color.").small().weak());
                         }
                         if s.projection == Projection::Uv {
-                            ui.label(RichText::new("Patterns in UV mode show seams; Triplanar is seamless.").small().weak());
+                            ui.label(RichText::new("Patterns in UV mode show seams; the other projections are seamless.").small().weak());
                         }
                     }
                 }
