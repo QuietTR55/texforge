@@ -8,7 +8,7 @@
 //! 1×1 placeholders, and the composite shader reads them like painted pixels.
 
 use super::*;
-use crate::document::{FillSources, ImageId, Material, Projection, SourceKind};
+use crate::document::{FillSources, ImageId, Material, SourceKind};
 use anyhow::{anyhow, Context, Result};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -73,6 +73,32 @@ pub(super) struct FillUniform {
     ext: [f32; 4],
     /// Constant opacity x, y = enabled (`Material::enabled_ext[1]`).
     ext2: [f32; 4],
+    /// Object-space projections: rows of the rotation matrix (Z·Y·X), xyz used.
+    pxf: [[f32; 4]; 3],
+    /// Object-space projections: center, xyz used.
+    pcenter: [f32; 4],
+    /// Object-space projections: per-axis stretch, xyz used (applied after the rotation).
+    pstretch: [f32; 4],
+}
+
+/// Rotation matrix for Euler angles in degrees, applied as Z·Y·X to column vectors.
+fn euler_matrix(deg: [f32; 3]) -> [[f32; 3]; 3] {
+    let (sx, cx) = deg[0].to_radians().sin_cos();
+    let (sy, cy) = deg[1].to_radians().sin_cos();
+    let (sz, cz) = deg[2].to_radians().sin_cos();
+    let rx = [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]];
+    let ry = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];
+    let rz = [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]];
+    let mul = |a: [[f32; 3]; 3], b: [[f32; 3]; 3]| {
+        let mut m = [[0.0; 3]; 3];
+        for (i, row) in m.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = (0..3).map(|k| a[i][k] * b[k][j]).sum();
+            }
+        }
+        m
+    };
+    mul(rz, mul(ry, rx))
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -390,13 +416,16 @@ pub(super) fn fill_uniform(f: &Material, s: &FillSources, images: &BTreeMap<Imag
     }
     FillUniform {
         color: [f.color[0], f.color[1], f.color[2], en(f.enabled[0])],
-        vals: [f.roughness, f.metallic, f.height, if s.projection == Projection::Triplanar { 1.0 } else { 0.0 }],
+        vals: [f.roughness, f.metallic, f.height, s.projection.index() as f32],
         en: [en(f.enabled[1]), en(f.enabled[2]), en(f.enabled[3]), s.sharpness.max(0.1)],
         xform: [s.tiling[0], s.tiling[1], s.offset[0], s.offset[1]],
-        xform2: [rot.cos(), rot.sin(), s.triplanar_scale, 0.0],
+        xform2: [rot.cos(), rot.sin(), s.triplanar_scale, s.axis.index() as f32],
         kinds,
         chan,
         ext: [f.emissive[0], f.emissive[1], f.emissive[2], en(f.enabled_ext[0])],
         ext2: [f.opacity, en(f.enabled_ext[1]), 0.0, 0.0],
+        pxf: euler_matrix(s.rotation3).map(|r| [r[0], r[1], r[2], 0.0]),
+        pcenter: [s.center[0], s.center[1], s.center[2], 0.0],
+        pstretch: [s.stretch[0].max(0.01), s.stretch[1].max(0.01), s.stretch[2].max(0.01), 0.0],
     }
 }

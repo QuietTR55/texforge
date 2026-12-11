@@ -8,14 +8,17 @@
 
 struct FillUniform {
     color: vec4<f32>,   // constant sRGB color, color enabled
-    vals: vec4<f32>,    // constant roughness, metallic, height, projection (0 UV, 1 triplanar)
+    vals: vec4<f32>,    // constant roughness, metallic, height, projection (0 UV, 1 triplanar, 2 planar, 3 spherical, 4 cylindrical)
     en: vec4<f32>,      // roughness, metallic, height enabled, triplanar sharpness
     xform: vec4<f32>,   // tiling x, y, offset x, y
-    xform2: vec4<f32>,  // cos(rotation), sin(rotation), triplanar scale, _
+    xform2: vec4<f32>,  // cos(rotation), sin(rotation), triplanar scale, projection axis (0 X, 1 Y, 2 Z)
     kinds: vec4<f32>,   // per channel (color, roughness, metallic, height): 0 constant, 1 image, 2 procedural
     chan: array<vec4<f32>, 4>, // per channel: procedural kind, procedural scale, contrast, invert
     ext: vec4<f32>,     // constant emissive rgb, emissive enabled
     ext2: vec4<f32>,    // constant opacity, opacity enabled, _, _
+    pxf: array<vec4<f32>, 3>, // object-space rotation matrix rows (xyz)
+    pcenter: vec4<f32>, // object-space projection center (xyz)
+    pstretch: vec4<f32>, // object-space per-axis stretch (xyz)
 };
 
 @group(0) @binding(0) var<uniform> fu: FillUniform;
@@ -26,6 +29,48 @@ struct FillUniform {
 @group(0) @binding(5) var img2: texture_2d<f32>;
 @group(0) @binding(6) var img3: texture_2d<f32>;
 @group(0) @binding(7) var samp: sampler;
+
+// Object-space rotation of a vector (rotation only; no center, no stretch).
+fn xf(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(fu.pxf[0].xyz, v), dot(fu.pxf[1].xyz, v), dot(fu.pxf[2].xyz, v));
+}
+
+// Object-space transform of a position or a derivative: rotated, then stretched per axis.
+fn tf(v: vec3<f32>) -> vec3<f32> {
+    return fu.pstretch.xyz * xf(v);
+}
+
+// The projector's (pole, a, b) axes: the projection axis first, then the two in-plane axes.
+fn axes3(p: vec3<f32>, axis: u32) -> vec3<f32> {
+    switch axis {
+        case 0u: { return vec3<f32>(p.x, p.y, p.z); }
+        case 1u: { return vec3<f32>(p.y, p.z, p.x); }
+        default: { return vec3<f32>(p.z, p.x, p.y); }
+    }
+}
+
+// UV of the planar (2), spherical (3) and cylindrical (4) projections for an object-space
+// point p (already transformed). Spherical maps longitude / latitude onto the image's
+// width / height times `tiling`; cylindrical maps longitude times tiling.x and height times
+// the repeat scale and tiling.y. Planar lays the image over the two in-plane axes times the repeat scale.
+fn nonuv_uv(p: vec3<f32>, mode: u32, axis: u32) -> vec2<f32> {
+    let q = axes3(p, axis);
+    let off = fu.xform.zw;
+    let til = fu.xform.xy;
+    let s = fu.xform2.z;
+    let lon = atan2(q.z, q.y) / 6.2831853 + 0.5;
+    let lat = acos(clamp(q.x / max(length(p), 1e-5), -1.0, 1.0)) / 3.1415927;
+    switch mode {
+        case 2u: { return q.yz * s + off; }
+        case 3u: { return vec2<f32>(lon * til.x, lat * til.y) + off; }
+        default: { return vec2<f32>(lon * til.x, q.x * s * til.y) + off; }
+    }
+}
+
+// A UV step across a seam wraps around to a small difference again.
+fn wrap_step(d: vec2<f32>) -> vec2<f32> {
+    return d - round(d);
+}
 
 fn rot2(v: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(fu.xform2.x * v.x - fu.xform2.y * v.y, fu.xform2.y * v.x + fu.xform2.x * v.y);
@@ -83,17 +128,25 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
     let p = vec2<i32>(frag.xy);
     let res = vec2<f32>(textureDimensions(bake0));
     let uv = frag.xy / res;
-    let pos = textureLoad(bake0, p, 0).xyz;
-    let nrm = textureLoad(bake1, p, 0).xyz;
+    let pos_raw = textureLoad(bake0, p, 0).xyz;
+    let nrm_raw = textureLoad(bake1, p, 0).xyz;
     // Derivatives of the object-space position (per texel), for mip selection. Taken before
     // any branching. Texels at UV seams see a jump: the cap keeps that to a mild blur.
-    var dpx = dpdx(pos);
-    var dpy = dpdy(pos);
+    var dpx = dpdx(pos_raw);
+    var dpy = dpdy(pos_raw);
     let cap = 12.0 / res.x;
     if (length(dpx) > cap) { dpx = dpx * (cap / length(dpx)); }
     if (length(dpy) > cap) { dpy = dpy * (cap / length(dpy)); }
 
-    let tri = fu.vals.w > 0.5;
+    // Object-space projections work on the transformed position, normal and derivatives.
+    let mode = u32(fu.vals.w + 0.5);
+    let axis = u32(fu.xform2.w + 0.5);
+    let tri = mode == 1u;
+    let nonuv = mode >= 2u;
+    let pos = tf(pos_raw - fu.pcenter.xyz);
+    let nrm = xf(nrm_raw);
+    dpx = tf(dpx);
+    dpy = tf(dpy);
     let tiling = fu.xform.xy;
     let offset = fu.xform.zw;
     let tscale = fu.xform2.z;
@@ -119,10 +172,21 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
     let gy = vec4<f32>(dpx.x * sg.y, dpx.z, dpy.x * sg.y, dpy.z) * tscale;
     let gz = vec4<f32>(dpx.x * sg.z, dpx.y, dpy.x * sg.z, dpy.y) * tscale;
 
-    // Procedural pattern coordinates: UV space, or object space in triplanar mode (3D, so it
-    // has no seams).
+    // Planar, spherical and cylindrical coordinates and their per-texel steps. The steps come
+    // from finite differences of the mapping, with seam wrap-around removed.
+    var nuv = vec2<f32>(0.0);
+    var nuv_dx = vec2<f32>(0.0);
+    var nuv_dy = vec2<f32>(0.0);
+    if (nonuv) {
+        nuv = nonuv_uv(pos, mode, axis);
+        nuv_dx = wrap_step(nonuv_uv(pos + dpx, mode, axis) - nuv);
+        nuv_dy = wrap_step(nonuv_uv(pos + dpy, mode, axis) - nuv);
+    }
+
+    // Procedural pattern coordinates: UV space, or object space in the 3D projections (no
+    // seams).
     var pq = vec3<f32>(rot2(uv - 0.5) + 0.5 + offset, 0.31);
-    if (tri) {
+    if (mode >= 1u) {
         pq = pos;
     }
 
@@ -135,6 +199,8 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> FillOut {
                 v = sample_img(c, xx, rot2(gx.xy), rot2(gx.zw)) * w.x
                   + sample_img(c, xy, rot2(gy.xy), rot2(gy.zw)) * w.y
                   + sample_img(c, xz, rot2(gz.xy), rot2(gz.zw)) * w.z;
+            } else if (nonuv) {
+                v = sample_img(c, nuv, nuv_dx, nuv_dy);
             } else {
                 v = sample_img(c, uv_t, uv_dx, uv_dy);
             }
