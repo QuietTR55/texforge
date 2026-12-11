@@ -6,6 +6,7 @@ struct MeshIn {
     @location(2) uv: vec2<f32>,
     @location(3) tangent: vec4<f32>,
     @location(4) curvature: f32,
+    @location(5) color: vec3<f32>,
 };
 
 // Maps a UV coordinate to clip space so the mesh rasterizes into texture space.

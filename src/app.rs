@@ -1054,7 +1054,11 @@ impl TexForgeApp {
             ui.label("View:");
             egui::ComboBox::from_id_salt("viewmode").selected_text(self.view.mode.label()).show_ui(ui, |ui| {
                 for m in ViewMode::ALL {
-                    ui.selectable_value(&mut self.view.mode, m, m.label());
+                    // Vertex colors only show for a mesh that has them.
+                    let enabled = m != ViewMode::VertexColor || self.engine.mesh.has_colors();
+                    ui.add_enabled_ui(enabled, |ui| ui.selectable_value(&mut self.view.mode, m, m.label()))
+                        .response
+                        .on_disabled_hover_text("The mesh has no vertex colors");
                 }
             });
             egui::ComboBox::from_id_salt("opacitymode").selected_text(format!("Opacity: {}", self.view.opacity_mode.label())).show_ui(ui, |ui| {

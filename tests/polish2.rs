@@ -151,6 +151,7 @@ fn flat_quad() -> Mesh {
             normal: [0.0, 0.0, 1.0],
             uv: [(x + 1.0) * 0.5, (y + 1.0) * 0.5],
             tangent: [1.0, 0.0, 0.0, 1.0],
+            color: [0.0; 3],
             curvature: 0.5,
         })
         .collect();

@@ -22,6 +22,7 @@ fn grid(res: usize, height: impl Fn(f32, f32) -> (f32, Vec3)) -> Mesh {
                 normal: n.normalize().into(),
                 uv: [(x + 1.0) * 0.5, 1.0 - (y + 1.0) * 0.5],
                 tangent: [1.0, 0.0, 0.0, -1.0],
+                color: [0.0; 3],
                 curvature: 0.5,
             });
         }

@@ -205,6 +205,9 @@ pub fn mesh_from_tree(root: &Node) -> Result<Mesh> {
     let mut indices: Vec<u32> = Vec::new();
     let mut missing_normals = false;
     let mut missing_uvs = false;
+    // Vertex colors (sRGB as stored in the file), one per vertex; `None` for vertices of
+    // geometry without a color layer.
+    let mut colors: Vec<Option<[f32; 3]>> = Vec::new();
     // Deterministic order: by geometry id.
     let mut ids: Vec<i64> = geometries.keys().copied().collect();
     ids.sort_unstable();
@@ -220,7 +223,7 @@ pub fn mesh_from_tree(root: &Node) -> Result<Mesh> {
             // Geometric transform first (geometry only), then the model's world transform.
             let world = up * world_matrix(&models, owner) * models[&owner].geo;
             let nmat = Mat3::from_mat4(world).inverse().transpose();
-            let mut cache: HashMap<(u32, i64, i64), u32> = HashMap::new();
+            let mut cache: HashMap<(u32, i64, i64, i64), u32> = HashMap::new();
             if geo.normals.is_none() {
                 missing_normals = true;
             }
@@ -231,7 +234,7 @@ pub fn mesh_from_tree(root: &Node) -> Result<Mesh> {
             for tri in &geo.triangles {
                 let mut ids = [0u32; 3];
                 for (k, corner) in tri.iter().enumerate() {
-                    let key = (geo.cp[corner.pv], geo.normal_key(corner), geo.uv_key(corner));
+                    let key = (geo.cp[corner.pv], geo.normal_key(corner), geo.uv_key(corner), geo.color_key(corner));
                     ids[k] = *cache.entry(key).or_insert_with(|| {
                         let p = Vec3::from(geo.positions[geo.cp[corner.pv] as usize]);
                         let n = geo.normal(corner).map(Vec3::from).unwrap_or(Vec3::Y);
@@ -243,6 +246,7 @@ pub fn mesh_from_tree(root: &Node) -> Result<Mesh> {
                             uv: [uv[0], 1.0 - uv[1]],
                             ..Default::default()
                         });
+                        colors.push(geo.color(corner));
                         vertices.len() as u32 - 1
                     });
                 }
@@ -259,9 +263,13 @@ pub fn mesh_from_tree(root: &Node) -> Result<Mesh> {
     if missing_uvs {
         bail!("the FBX mesh has no UVs. Unwrap the mesh before painting.");
     }
+    let any_colors = colors.iter().any(Option::is_some);
     let mut m = Mesh::new(String::new(), vertices, indices);
     if missing_normals {
         m.compute_smooth_normals();
+    }
+    if any_colors {
+        m.set_colors(colors.into_iter().map(|c| c.unwrap_or([1.0; 3])).collect());
     }
     Ok(m)
 }
@@ -428,9 +436,18 @@ struct Geo {
     triangles: Vec<[Corner; 3]>,
     normals: Option<Layer>,
     uvs: Option<Layer>,
+    colors: Option<Layer>,
 }
 
 impl Geo {
+    fn color(&self, c: &Corner) -> Option<[f32; 3]> {
+        let l = self.colors.as_ref()?;
+        let i = l.slot(self, c)? * l.width;
+        Some([l.data[i], l.data[i + 1], l.data[i + 2]])
+    }
+    fn color_key(&self, c: &Corner) -> i64 {
+        self.colors.as_ref().and_then(|l| l.slot(self, c)).map(|i| i as i64).unwrap_or(-1)
+    }
     fn normal(&self, c: &Corner) -> Option<[f32; 3]> {
         let l = self.normals.as_ref()?;
         let i = l.slot(self, c)? * 3;
@@ -494,5 +511,7 @@ fn read_geometry(n: &Node) -> Result<Geo> {
     }
     let normals = n.child("LayerElementNormal").and_then(|l| read_layer(l, "Normals", "NormalsIndex", 3));
     let uvs = n.child("LayerElementUV").and_then(|l| read_layer(l, "UV", "UVIndex", 2));
-    Ok(Geo { positions, cp, triangles, normals, uvs })
+    // LayerElementColor stores RGBA; alpha is dropped.
+    let colors = n.child("LayerElementColor").and_then(|l| read_layer(l, "Colors", "ColorIndex", 4));
+    Ok(Geo { positions, cp, triangles, normals, uvs, colors })
 }

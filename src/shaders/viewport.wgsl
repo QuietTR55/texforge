@@ -65,6 +65,7 @@ struct VOut {
     @location(2) tangent: vec4<f32>,
     @location(3) uv: vec2<f32>,
     @location(4) curvature: f32,
+    @location(5) color: vec3<f32>,
 };
 
 @vertex
@@ -76,6 +77,7 @@ fn vs_mesh(v: MeshIn) -> VOut {
     o.tangent = v.tangent;
     o.uv = v.uv;
     o.curvature = v.curvature;
+    o.color = v.color;
     return o;
 }
 
@@ -307,6 +309,7 @@ fn mesh_color(i: VOut, glow: ptr<function, vec3<f32>>) -> vec4<f32> {
             return vec4<f32>(srgb_to_linear(select(vec3<f32>(0.05), id.rgb, id.a > 0.5)), 1.0);
         }
         case 9u: { return vec4<f32>(srgb_to_linear(s2.rgb), 1.0); }
+        case 12u: { return vec4<f32>(srgb_to_linear(i.color), 1.0); }
         case 10u: { return gray(s2.a); }
         case 11u: {
             let dims = vec2<i32>(textureDimensions(texel_map, 0));

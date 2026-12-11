@@ -204,8 +204,8 @@ impl TexForgeApp {
             }
         });
         ui.horizontal(|ui| {
-            let any = self.engine.has_baked_normal() || self.engine.has_hp_curvature() || self.engine.bake_status().ao || self.engine.id_source() != texforge::idmap::IdSource::None;
-            if ui.add_enabled(!running && any, egui::Button::new("Export mesh maps…")).clicked() {
+            // The object normal and position always exist, so the export is always available.
+            if ui.add_enabled(!running, egui::Button::new("Export mesh maps…")).on_hover_text("Writes the baked maps that exist, plus object normal, object position and vertex color (when the mesh has colors)").clicked() {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     let conv = if self.bake_ui.dx_normals { texforge::mesh_maps::NormalConvention::DirectX } else { texforge::mesh_maps::NormalConvention::OpenGl };
                     self.status = match texforge::mesh_maps::export_mesh_maps(&self.engine, &dir, conv) {
