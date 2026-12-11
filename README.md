@@ -71,6 +71,9 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
 - **Path tool** (`P`): place points on the model or in the 2D view, adjust them, and paint a
   smooth curve along them as one stroke, open or closed, with taper. Good for seams and
   stitches.
+- **Decals** (`K`): place an image over the 3D view, move, scale and rotate it, and project
+  it onto the model in one step (visible surfaces only). The lasso fill can also paint
+  pixel-accurately instead of by faces.
 - **Geometry mask:** limit painting to selected mesh parts, UV islands or materials, and hide
   or isolate parts (Alt+I, Alt+H) to reach the ones behind.
 - **Colors:** recent colors, palettes with GIMP `.gpl` import/export, a built-in PBR

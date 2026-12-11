@@ -147,6 +147,7 @@ The tool buttons at the top of the Brush panel:
 | **Eyedropper (I)** | `I` | While on, click the model to copy its color, roughness and metallic into the brush |
 | **Polygon fill (G)** | `G` | Fills faces with the brush material (see below) |
 | **Path (P)** | `P` | Paints along a curve through points you place (see below) |
+| **Decal (K)** | `K` | Projects an image onto the model once (see below) |
 
 The eyedropper is the **Eyedropper (I)** toggle (or `I`). While it is on, click the model to copy
 its color, roughness and metallic into the brush.
@@ -175,7 +176,9 @@ source), but only with the target set to **Content**, not the mask.
    draw an outline instead; with **Polygon lasso**, click corners and double-click or press
    Enter to close (Esc cancels). Faces whose centre is inside are filled, expanded to the
    fill mode's units. Tick **Skip hidden faces** to leave out faces you can't see. The
-   lasso also works in the 2D view, by each face's UV centre.
+   lasso also works in the 2D view, by each face's UV centre. Tick **Pixel accurate**
+   (3D view only) to paint exactly the outline instead of whole faces; only surfaces
+   you can see take paint.
 
 Paint fills with the brush material. Erase clears the fill. Press `B` to return to the
 brush.
@@ -195,6 +198,20 @@ Polygon fill is undoable as one step.
 
 Points are stored on the surface, so you can orbit while placing them. Parts of the curve
 behind the model or the camera are skipped.
+
+#### Decal
+
+1. Press `K` or click **Decal (K)**, then **Load image…** (PNG, JPG or TGA; transparent
+   areas of the image don't paint).
+2. The image floats over the 3D view, half transparent. Drag to move it, Shift+drag or the
+   mouse wheel to scale, Ctrl+drag to rotate, or type **Width**, **Height** and **Angle**.
+   Orbit the camera to choose the angle it projects from.
+3. Press Enter or **Apply decal**. The image's colors go into the layer, with roughness,
+   metallic and height from the brush material, as one undo step. On a mask target, or
+   on a fill layer, only the image's alpha is used.
+
+Only surfaces facing the camera and not hidden behind others take the decal, and the
+geometry mask applies. **Remove** drops the image.
 
 #### Geometry mask
 
@@ -1075,6 +1092,7 @@ editor's built-in bindings. In the tables, Ctrl means Ctrl on Linux and Windows,
 | Eyedropper | `I` | Eyedropper: pick the material under the cursor |
 | Polygon fill mode | `G` | Polygon fill mode (toggle) |
 | Path tool | `P` | Path tool (Enter paints the path) |
+| Decal tool | `K` | Decal tool (Enter applies the decal) |
 | Stencil | `S` (hold) | Hold and drag to move the stencil (right drag scales and rotates) |
 | Paint content / mask | `M` | Paint content / mask (toggle) |
 | Brush smaller | `[` | Brush smaller |

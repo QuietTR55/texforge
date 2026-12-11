@@ -99,12 +99,13 @@ import, mipmapped viewport sampling, export presets dialog, 21 tests.
 - [x] Reused generator uniform buffers (CPU submit 6.3 → 4.5 ms at 2048²×30); bench
       survives GPU out-of-memory
 
-2026-12-11, ninth batch:
+2026-12-11, ninth batch (5 feature branches, 451 tests):
 - [x] Mask effects stay inside UV islands, with a live preview
 - [x] Viewport transparency (Blend shows what's behind; painting hits the front surface)
 - [x] Auto unwrap never folds a chart over itself; tiny charts merged
 - [x] Brush variation per stroke (hue, saturation, value, roughness, metallic) and a stroke
       preview
+- [x] Decal tool and pixel-accurate lasso (screen-space projection through the paint camera)
 
 ## Needs a human
 
@@ -154,6 +155,9 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
       .gpl files from GIMP/Krita; Auto unwrap on a real game mesh (chart count, packing);
       GIF turntable size and look; vertex-color meshes from Blender; the new patterns in
       triplanar and the six new smart materials on real models.
+- [ ] Ninth batch: Decal tool feel (drag, Shift/Ctrl+drag, wheel, Enter) and its placement
+      vs. the result; pixel-accurate lasso; Blend opacity on a glass-like model; mask effect
+      live preview; brush Variation and its preview.
 - [ ] Eighth batch: Pattern generator controls; Mask effects window on a painted mask; Smart
       masks section (save, apply, delete); lasso and polygon lasso feel (Enter/double click,
       Esc) in 3D and 2D.
@@ -181,7 +185,9 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
 - Turntable GIFs use a fixed palette per frame (no video formats).
 - The auto unwrap packs bounding rectangles (about 52% coverage on a torus, 69% on a
   sphere) with uniform texel density; it doesn't straighten charts.
-- Lasso fills select whole faces by their centre; there is no pixel-accurate lasso.
+- Decals sample the image nearest-neighbour and take roughness/metallic/height from the
+  brush (no per-channel toggles, no height from luminance). The pixel-accurate lasso has no
+  antialiased edge.
 - Thickness bake is approximate for meshes with holes; the Light generator casts no shadows.
 - FBX: 7.x only (FBX 6 ASCII is refused); only the XYZ rotation order is tested. "Reload mesh" re-reads the project's own copy
   once saved.

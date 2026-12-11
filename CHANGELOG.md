@@ -35,6 +35,7 @@ All notable changes to TexForge are listed here. The format follows
   projects and exports.
 - Symmetry guides in the 3D and 2D views.
 - Lasso and polygon lasso for polygon fill, in the 3D and 2D views.
+- Decal tool (`K`): project an image onto the model once; pixel-accurate lasso painting.
 - Path tool (`P`): paint along a curve through points placed on the model or in the 2D view.
 - Geometry mask: paint only on selected mesh parts, UV islands or materials; hide and isolate
   parts (Alt+I / Alt+H).
