@@ -12,7 +12,7 @@ use texforge::mesh_maps::{export_mesh_maps, NormalConvention};
 use texforge::project::{load_project, save_project, MeshSource};
 
 fn vertex(pos: [f32; 3], normal: [f32; 3], uv: [f32; 2]) -> Vertex {
-    Vertex { pos, normal, uv, tangent: [1.0, 0.0, 0.0, -1.0], curvature: 0.5 }
+    Vertex { pos, normal, uv, tangent: [1.0, 0.0, 0.0, -1.0], curvature: 0.5, color: [0.0; 3] }
 }
 
 /// Grid over x, y in [-1, 1] at z = height(x, y), UV = image convention (as in hpbake.rs).

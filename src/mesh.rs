@@ -20,6 +20,8 @@ pub struct Vertex {
     pub tangent: [f32; 4],
     /// 0.5 = flat, >0.5 convex, <0.5 concave
     pub curvature: f32,
+    /// Vertex color in sRGB 0..1 (see `Mesh::colors`); 0 when the mesh has none.
+    pub color: [f32; 3],
 }
 
 #[derive(Clone)]
@@ -35,6 +37,10 @@ pub struct Mesh {
     /// (center, scale) applied to the positions at normalization: original = stored * scale
     /// + center. Identity for meshes that were never normalized.
     pub normalization: (Vec3, f32),
+    /// Vertex colors, one per vertex in sRGB 0..1, or empty when the file has none. glTF
+    /// `COLOR_0` (linear) is converted to sRGB on load; OBJ and FBX colors are taken as they
+    /// are. Set through `set_colors`, which also fills `Vertex::color` for the viewport.
+    pub colors: Vec<[f32; 3]>,
 }
 
 /// Data derived from the geometry once per mesh.
@@ -57,10 +63,34 @@ impl Mesh {
         self.indices.len() / 3
     }
 
+    /// Sets the per-vertex colors (sRGB 0..1). A length that doesn't match the vertex count
+    /// clears them. Non-finite components become mid grey. Fills `Vertex::color` too.
+    pub fn set_colors(&mut self, colors: Vec<[f32; 3]>) {
+        if colors.len() != self.vertices.len() {
+            self.colors.clear();
+            for v in &mut self.vertices {
+                v.color = [1.0; 3];
+            }
+            return;
+        }
+        let colors: Vec<[f32; 3]> = colors
+            .into_iter()
+            .map(|c| c.map(|x| if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.5 }))
+            .collect();
+        for (v, c) in self.vertices.iter_mut().zip(&colors) {
+            v.color = *c;
+        }
+        self.colors = colors;
+    }
+
+    pub fn has_colors(&self) -> bool {
+        !self.colors.is_empty()
+    }
+
     /// Builds a mesh from raw geometry and its ray-cast hierarchy and face ids. Doesn't
     /// normalize the mesh or compute tangents and curvature (see `finalize`).
     pub fn new(name: impl Into<String>, vertices: Vec<Vertex>, indices: Vec<u32>) -> Mesh {
-        let mut m = Mesh { name: name.into(), vertices, indices, accel: None, face_material: Vec::new(), normalization: (Vec3::ZERO, 1.0) };
+        let mut m = Mesh { name: name.into(), vertices, indices, accel: None, face_material: Vec::new(), normalization: (Vec3::ZERO, 1.0), colors: Vec::new() };
         m.build_accel();
         m
     }
@@ -142,6 +172,9 @@ impl Mesh {
             if !v.curvature.is_finite() {
                 v.curvature = 0.5;
             }
+        }
+        if self.colors.len() != self.vertices.len() {
+            self.colors.clear();
         }
         let n = self.vertices.len() as u32;
         let tris = self.indices.len() / 3;
@@ -410,7 +443,7 @@ impl Mesh {
                 }
             }
         }
-        let mut m = Mesh { name: "Rounded Cube".into(), vertices, indices, accel: None, face_material: Vec::new(), normalization: (Vec3::ZERO, 1.0) };
+        let mut m = Mesh { name: "Rounded Cube".into(), vertices, indices, accel: None, face_material: Vec::new(), normalization: (Vec3::ZERO, 1.0), colors: Vec::new() };
         m.finalize();
         m
     }
@@ -437,7 +470,7 @@ impl Mesh {
                 indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
             }
         }
-        let mut m = Mesh { name: "Sphere".into(), vertices, indices, accel: None, face_material: Vec::new(), normalization: (Vec3::ZERO, 1.0) };
+        let mut m = Mesh { name: "Sphere".into(), vertices, indices, accel: None, face_material: Vec::new(), normalization: (Vec3::ZERO, 1.0), colors: Vec::new() };
         m.finalize();
         m
     }
@@ -484,11 +517,63 @@ fn load_obj(path: &Path) -> Result<Mesh> {
     if vertices.is_empty() {
         bail!("OBJ contains no geometry");
     }
-    let mut m = Mesh { name: String::new(), vertices, indices, accel: None, face_material, normalization: (Vec3::ZERO, 1.0) };
+    let mut m = Mesh { name: String::new(), vertices, indices, accel: None, face_material, normalization: (Vec3::ZERO, 1.0), colors: Vec::new() };
     if missing_normals {
         m.compute_smooth_normals();
     }
+    if let Some(colors) = obj_vertex_colors(path, &m.vertices) {
+        m.set_colors(colors);
+    }
     Ok(m)
+}
+
+/// Colors from the extended OBJ vertex lines `v x y z r g b` (a common export of Blender and
+/// ZBrush polypaint). tobj drops the extra numbers and merges vertices, so the colors are read
+/// here and matched to each loaded vertex by its exact position. When two positions in the
+/// file share a point with different colors, the first one wins. `None` when no line has a
+/// color.
+fn obj_vertex_colors(path: &Path, vertices: &[Vertex]) -> Option<Vec<[f32; 3]>> {
+    let src = std::fs::read_to_string(path).ok()?;
+    let mut by_pos: HashMap<[u32; 3], [f32; 3]> = HashMap::new();
+    for line in src.lines() {
+        let mut it = line.split_whitespace();
+        if it.next() != Some("v") {
+            continue;
+        }
+        let nums: Vec<f32> = it.filter_map(|t| t.parse::<f32>().ok()).collect();
+        if nums.len() < 6 {
+            continue;
+        }
+        let key = [nums[0].to_bits(), nums[1].to_bits(), nums[2].to_bits()];
+        by_pos.entry(key).or_insert([nums[3], nums[4], nums[5]]);
+    }
+    if by_pos.is_empty() {
+        return None;
+    }
+    let mut found = false;
+    let colors: Vec<[f32; 3]> = vertices
+        .iter()
+        .map(|v| match by_pos.get(&v.pos.map(f32::to_bits)) {
+            Some(c) => {
+                found = true;
+                *c
+            }
+            None => [1.0; 3],
+        })
+        .collect();
+    found.then_some(colors)
+}
+
+/// Linear to sRGB transfer function, per channel.
+fn linear_to_srgb(c: [f32; 3]) -> [f32; 3] {
+    c.map(|x| {
+        let x = x.clamp(0.0, 1.0);
+        if x <= 0.003_130_8 {
+            x * 12.92
+        } else {
+            1.055 * x.powf(1.0 / 2.4) - 0.055
+        }
+    })
 }
 
 fn load_gltf(path: &Path) -> Result<Mesh> {
@@ -499,6 +584,7 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
     let mut face_material = Vec::new();
     let mut missing_normals = false;
 
+    #[allow(clippy::too_many_arguments)]
     fn visit(
         node: gltf::Node,
         parent: Mat4,
@@ -507,6 +593,7 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
         indices: &mut Vec<u32>,
         face_material: &mut Vec<u32>,
         missing_normals: &mut bool,
+        colors: &mut Vec<Option<[f32; 3]>>,
     ) -> Result<()> {
         let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
         let nmat = world.inverse().transpose();
@@ -523,6 +610,8 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
                 };
                 let uvs: Vec<[f32; 2]> = uvs.into_f32().collect();
                 let nrm: Option<Vec<[f32; 3]>> = reader.read_normals().map(|n| n.collect());
+                // COLOR_0 is linear; stored colors are sRGB.
+                let cols: Option<Vec<[f32; 3]>> = reader.read_colors(0).map(|c| c.into_rgb_f32().map(linear_to_srgb).collect());
                 if nrm.is_none() {
                     *missing_normals = true;
                 }
@@ -534,6 +623,7 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
                         .map(|n| nmat.transform_vector3(Vec3::from(n[i])).normalize_or(Vec3::Y))
                         .unwrap_or(Vec3::Y);
                     vertices.push(Vertex { pos: p.into(), normal: n.into(), uv: uvs[i], ..Default::default() });
+                    colors.push(cols.as_ref().map(|c| c[i]));
                 }
                 let first = indices.len();
                 match reader.read_indices() {
@@ -545,21 +635,26 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
             }
         }
         for child in node.children() {
-            visit(child, world, buffers, vertices, indices, face_material, missing_normals)?;
+            visit(child, world, buffers, vertices, indices, face_material, missing_normals, colors)?;
         }
         Ok(())
     }
 
+    let mut colors: Vec<Option<[f32; 3]>> = Vec::new();
     let scene = doc.default_scene().or_else(|| doc.scenes().next()).context("glTF has no scene")?;
     for node in scene.nodes() {
-        visit(node, Mat4::IDENTITY, &buffers, &mut vertices, &mut indices, &mut face_material, &mut missing_normals)?;
+        visit(node, Mat4::IDENTITY, &buffers, &mut vertices, &mut indices, &mut face_material, &mut missing_normals, &mut colors)?;
     }
     if vertices.is_empty() {
         bail!("glTF contains no triangle geometry");
     }
-    let mut m = Mesh { name: String::new(), vertices, indices, accel: None, face_material, normalization: (Vec3::ZERO, 1.0) };
+    let any_colors = colors.iter().any(Option::is_some);
+    let mut m = Mesh { name: String::new(), vertices, indices, accel: None, face_material, normalization: (Vec3::ZERO, 1.0), colors: Vec::new() };
     if missing_normals {
         m.compute_smooth_normals();
+    }
+    if any_colors {
+        m.set_colors(colors.into_iter().map(|c| c.unwrap_or([1.0; 3])).collect());
     }
     Ok(m)
 }

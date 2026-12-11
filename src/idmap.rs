@@ -9,6 +9,7 @@
 
 use crate::mesh::Mesh;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Where the color ids come from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,10 +27,21 @@ pub enum IdSource {
     Image,
     /// The high-poly bake: the color of the high-poly material under each texel.
     HighPoly,
+    /// Vertex colors of the mesh (`Mesh::colors`): each triangle's average color, rounded to
+    /// 1/32 per channel, so near-equal colors share one id. Needs a mesh with colors.
+    VertexColors,
 }
 
 impl IdSource {
-    pub const ALL: [IdSource; 6] = [IdSource::None, IdSource::MeshParts, IdSource::UvIslands, IdSource::Materials, IdSource::Image, IdSource::HighPoly];
+    pub const ALL: [IdSource; 7] = [
+        IdSource::None,
+        IdSource::MeshParts,
+        IdSource::UvIslands,
+        IdSource::Materials,
+        IdSource::Image,
+        IdSource::HighPoly,
+        IdSource::VertexColors,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -39,6 +51,7 @@ impl IdSource {
             IdSource::Materials => "Materials (from file)",
             IdSource::Image => "Image (loaded)",
             IdSource::HighPoly => "High poly (baked)",
+            IdSource::VertexColors => "Vertex colors",
         }
     }
 }
@@ -75,12 +88,41 @@ pub fn face_ids(mesh: &Mesh, src: IdSource) -> Option<Vec<u32>> {
     let faces = mesh.triangle_count();
     match src {
         IdSource::None | IdSource::Image | IdSource::HighPoly => None,
+        IdSource::VertexColors => vertex_color_ids(mesh),
         IdSource::MeshParts => Some(mesh.element_ids().to_vec()).filter(|v| v.len() == faces),
         IdSource::UvIslands => Some(mesh.uv_island_ids().to_vec()).filter(|v| v.len() == faces),
         IdSource::Materials => Some(
             (0..faces).map(|f| mesh.face_material.get(f).copied().unwrap_or(0)).collect(),
         ),
     }
+}
+
+/// Ids from the vertex colors: each triangle's average color, rounded to 1/32 per channel,
+/// numbered in order of first appearance. `None` for meshes without colors.
+pub fn vertex_color_ids(mesh: &Mesh) -> Option<Vec<u32>> {
+    if !mesh.has_colors() {
+        return None;
+    }
+    let mut seen: HashMap<[u8; 3], u32> = HashMap::new();
+    let ids = mesh
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|tri| {
+            let mut avg = [0.0f32; 3];
+            for &i in tri {
+                let c = mesh.colors[i as usize];
+                for k in 0..3 {
+                    avg[k] += c[k] / 3.0;
+                }
+            }
+            let key = avg.map(|v| (v * 32.0).round().clamp(0.0, 32.0) as u8);
+            let next = seen.len() as u32;
+            *seen.entry(key).or_insert(next)
+        })
+        .collect();
+    Some(ids)
 }
 
 /// Rasterizes every triangle in UV space into an `n`×`n` map. `ids[f]` is the id of face `f`;

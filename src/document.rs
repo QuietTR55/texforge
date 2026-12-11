@@ -1170,10 +1170,12 @@ pub enum ViewMode {
     Opacity,
     /// Texel density relative to the mesh median: blue (half), green (even), red (double).
     TexelDensity,
+    /// The mesh's vertex colors (`Mesh::colors`), interpolated over each triangle.
+    VertexColor,
 }
 
 impl ViewMode {
-    pub const ALL: [ViewMode; 12] = [
+    pub const ALL: [ViewMode; 13] = [
         ViewMode::Material,
         ViewMode::BaseColor,
         ViewMode::Roughness,
@@ -1186,6 +1188,7 @@ impl ViewMode {
         ViewMode::Emissive,
         ViewMode::Opacity,
         ViewMode::TexelDensity,
+        ViewMode::VertexColor,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -1201,6 +1204,7 @@ impl ViewMode {
             ViewMode::Emissive => "Emissive",
             ViewMode::Opacity => "Opacity",
             ViewMode::TexelDensity => "Texel density",
+            ViewMode::VertexColor => "Vertex color",
         }
     }
     /// The number the viewport shader switches on (`cam.params.x`). Fixed per variant, so
@@ -1219,6 +1223,7 @@ impl ViewMode {
             ViewMode::Emissive => 9,
             ViewMode::Opacity => 10,
             ViewMode::TexelDensity => 11,
+            ViewMode::VertexColor => 12,
         }
     }
 }

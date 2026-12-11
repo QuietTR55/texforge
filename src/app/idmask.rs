@@ -16,7 +16,11 @@ impl TexForgeApp {
             ui.label("Source");
             egui::ComboBox::from_id_salt("id_source").selected_text(current.label()).show_ui(ui, |ui| {
                 for s in IdSource::ALL {
-                    ui.selectable_value(&mut chosen, s, s.label());
+                    // Vertex colors need a mesh that has them.
+                    let enabled = s != IdSource::VertexColors || self.engine.mesh.has_colors();
+                    ui.add_enabled_ui(enabled, |ui| ui.selectable_value(&mut chosen, s, s.label()))
+                        .response
+                        .on_disabled_hover_text("The mesh has no vertex colors");
                 }
             });
         });
