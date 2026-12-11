@@ -243,14 +243,18 @@ fn smart_material_file_round_trip() {
     let layers = pick_layers(&doc, Scope::AllEffects);
     assert_eq!(layers.len(), 2);
     doc.selected = doc.layers.last().map(|l| l.id);
-    let sm = SmartMaterial::from_layers(&engine, "Test material", &pick_layers(&doc, Scope::SelectedAndBelow(5))).unwrap();
-    assert_eq!(sm.layers.len(), 2, "the paint layer is left out");
+    // The paint layer at index 0 is not part of this material (paint is covered by limits2.rs).
+    let sm = SmartMaterial::from_layers(&engine, "Test material", &doc.layers[1..]).unwrap();
+    assert_eq!(sm.layers.len(), 2);
+    assert!(sm.pixels.is_empty(), "no painted masks, so no stored pixels");
     assert_eq!(sm.images.len(), 1);
     let path = dir.join("test.tfmat");
     sm.save(&path).unwrap();
     let back = SmartMaterial::load(&path).unwrap();
     assert_eq!(back, sm);
-    assert!(SmartMaterial::from_layers(&engine, "x", &doc.layers[..1]).is_err(), "a paint layer alone is refused");
+    // A paint layer alone is accepted now: its pixels are stored.
+    let paint_only = SmartMaterial::from_layers(&engine, "x", &doc.layers[..1]).unwrap();
+    assert_eq!(paint_only.pixels.len(), 1);
 
     // Applying it to a fresh engine registers the embedded image.
     let Some(mut other) = make_engine() else { return };

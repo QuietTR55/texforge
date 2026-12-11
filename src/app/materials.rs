@@ -150,18 +150,12 @@ impl TexForgeApp {
         let layers = smart_material::pick_layers(&self.doc, scope);
         let name = if self.materials.save_name.trim().is_empty() { "My material".to_string() } else { self.materials.save_name.clone() };
         let result = SmartMaterial::from_layers(&self.engine, &name, &layers).and_then(|sm| {
-            let skipped = layers.len() - sm.layers.len();
-            smart_material::save_to_library(&sm).map(|p| (sm, p, skipped))
+            smart_material::save_to_library(&sm).map(|p| (sm, p))
         });
         match result {
-            Ok((sm, path, skipped)) => {
-                self.status = format!(
-                    "Saved '{}' ({} layers{}) to {}",
-                    sm.name,
-                    sm.layers.len(),
-                    if skipped > 0 { format!(", {skipped} paint layer(s) left out") } else { String::new() },
-                    path.display()
-                );
+            Ok((sm, path)) => {
+                let painted = if sm.pixels.is_empty() { String::new() } else { format!(", {} with pixels", sm.pixels.len()) };
+                self.status = format!("Saved '{}' ({} layers{}) to {}", sm.name, sm.layers.len(), painted, path.display());
                 self.materials.library_loaded = false;
             }
             Err(e) => self.status = format!("Could not save smart material: {e:#}"),
@@ -264,7 +258,7 @@ impl TexForgeApp {
                 ui.separator();
                 ui.strong("Save as smart material");
                 ui.label(
-                    RichText::new("Keeps fill and adjustment layers with their generators and images. Paint layers and hand-painted masks are not saved.")
+                    RichText::new("Keeps fill, adjustment and paint layers with their generators and images. Paint and painted masks are saved as pixels and resampled to the project resolution. They only line up on a mesh with the same UV layout.")
                         .small()
                         .weak(),
                 );

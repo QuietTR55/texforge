@@ -4,6 +4,7 @@
 pub use eframe::egui_wgpu::wgpu;
 
 pub mod alpha;
+pub mod anchor_rules;
 pub mod bvh;
 pub mod camera;
 pub mod display_prefs;

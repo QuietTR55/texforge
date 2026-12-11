@@ -98,30 +98,115 @@ pub fn should_offer_recovery(has_autosave: bool, unclean_exit: bool, panic_marke
 
 /// Marker file written by the panic hook; holds the panic message.
 pub const PANIC_MARKER: &str = "last_panic.txt";
-/// Marker file present while a session runs; still there at the next start means a crash.
+/// Marker file present while a session runs. It holds `<pid> <heartbeat unix seconds>`; the
+/// running editor refreshes the heartbeat every `HEARTBEAT_INTERVAL_SECS`.
 pub const SESSION_LOCK: &str = "session.lock";
+/// A lock whose heartbeat is older than this belongs to a crashed session.
+pub const HEARTBEAT_STALE_SECS: u64 = 120;
+/// How often the running editor refreshes its heartbeat.
+pub const HEARTBEAT_INTERVAL_SECS: u64 = 30;
+
+/// What the session lock says about the editor that wrote it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockState {
+    /// No lock file: the last session closed cleanly (or there never was one).
+    Missing,
+    /// Heartbeat is fresh and the process is alive: another editor is running.
+    Live { pid: u32 },
+    /// Heartbeat is old, unreadable, or the process is gone: the session crashed.
+    Stale { pid: u32 },
+}
+
+/// Decides the state of a lock file's content at time `now` (unix seconds). Pure: the
+/// process check is passed in. Old locks without a heartbeat count as stale.
+pub fn lock_state(content: Option<&str>, now: u64, pid_alive: impl Fn(u32) -> bool) -> LockState {
+    let Some(content) = content else { return LockState::Missing };
+    let mut parts = content.split_whitespace();
+    let Some(pid) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
+        return LockState::Stale { pid: 0 };
+    };
+    let heartbeat = parts.next().and_then(|h| h.parse::<u64>().ok());
+    match heartbeat {
+        Some(hb) if now.saturating_sub(hb) <= HEARTBEAT_STALE_SECS && pid_alive(pid) => LockState::Live { pid },
+        _ => LockState::Stale { pid },
+    }
+}
+
+/// Whether a process with this id exists. Linux checks `/proc`; elsewhere we can't tell, so
+/// the heartbeat alone decides (returns true).
+pub fn pid_alive(pid: u32) -> bool {
+    if cfg!(target_os = "linux") {
+        Path::new("/proc").join(pid.to_string()).exists()
+    } else {
+        true
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn lock_content(pid: u32, now: u64) -> String {
+    format!("{pid} {now}")
+}
 
 /// What the previous session left behind, read once at startup.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PreviousSession {
+    /// The previous session crashed (its lock was stale).
     pub unclean_exit: bool,
     pub panic_message: Option<String>,
+    /// Another editor with this process id is running right now. This session does not own
+    /// the lock, must not autosave or offer recovery, and must not remove the lock.
+    pub other_instance: Option<u32>,
 }
 
-/// Reads the markers of the previous session and creates the lock for this one.
+impl PreviousSession {
+    /// A status line for the UI when another editor is running.
+    pub fn other_instance_note(&self) -> Option<String> {
+        self.other_instance.map(|pid| format!("another instance running (pid {pid}): autosave is off in this window"))
+    }
+}
+
+/// Reads the markers of the previous session and creates the lock for this one. If a live
+/// editor holds the lock, the lock is left alone and `other_instance` is set.
 pub fn begin_session(dir: &Path) -> PreviousSession {
     let _ = std::fs::create_dir_all(dir);
-    let unclean_exit = dir.join(SESSION_LOCK).exists();
+    let now = unix_now();
+    let content = std::fs::read_to_string(dir.join(SESSION_LOCK)).ok();
+    let state = lock_state(content.as_deref(), now, pid_alive);
+    let (unclean_exit, other_instance) = match state {
+        LockState::Missing => (false, None),
+        LockState::Stale { .. } => (true, None),
+        LockState::Live { pid } => (false, Some(pid)),
+    };
     let panic_path = dir.join(PANIC_MARKER);
     let panic_message = std::fs::read_to_string(&panic_path).ok();
     let _ = std::fs::remove_file(&panic_path);
-    let _ = std::fs::write(dir.join(SESSION_LOCK), std::process::id().to_string());
-    PreviousSession { unclean_exit, panic_message }
+    if other_instance.is_none() {
+        let _ = std::fs::write(dir.join(SESSION_LOCK), lock_content(std::process::id(), now));
+    }
+    PreviousSession { unclean_exit, panic_message, other_instance }
 }
 
-/// Removes the session lock on a normal exit.
+/// Refreshes this session's heartbeat. Does nothing if the lock belongs to another process.
+pub fn heartbeat(dir: &Path) {
+    let path = dir.join(SESSION_LOCK);
+    let me = std::process::id();
+    let owned = std::fs::read_to_string(&path).ok().and_then(|c| c.split_whitespace().next()?.parse::<u32>().ok()) == Some(me);
+    if owned {
+        let _ = std::fs::write(&path, lock_content(me, unix_now()));
+    }
+}
+
+/// Removes the session lock on a normal exit, but only if this process wrote it.
 pub fn end_session(dir: &Path) {
-    let _ = std::fs::remove_file(dir.join(SESSION_LOCK));
+    let path = dir.join(SESSION_LOCK);
+    let me = std::process::id();
+    let owned = std::fs::read_to_string(&path).ok().and_then(|c| c.split_whitespace().next()?.parse::<u32>().ok()) == Some(me);
+    if owned {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Writes the panic marker (best effort; called from the panic hook).

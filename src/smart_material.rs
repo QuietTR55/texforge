@@ -1,24 +1,45 @@
 //! Smart materials: a reusable stack of fill and adjustment layers (with their generators,
 //! adjustments and images), stored as a `.tfmat` file and applied to any project.
 //!
-//! A `.tfmat` file is JSON. It holds mask-only layers (fill and adjustment); **paint layers
-//! are left out** because their pixels belong to one mesh's UV layout, and **layer masks are
-//! not saved** (applied layers start with white masks and shape themselves through their
-//! generators). Images used by fill layers are embedded (base64 of the original file) so the
-//! file is self-contained.
+//! A `.tfmat` file is JSON. It holds fill, adjustment and paint layers. Paint layers and
+//! hand-painted layer masks are stored as PNG pixels in `pixels` (base64 inside the JSON), tied
+//! to the layer by index. Their pixels belong to one mesh's UV layout: on apply they are
+//! resampled to the project resolution, but they only line up on a mesh with the same UVs.
+//! Masks that were never painted are not saved (applied layers start with white masks and
+//! shape themselves through their generators). Images used by fill layers are embedded (base64
+//! of the original file) so the file is self-contained. Files from before paint support have no
+//! `pixels` and load as before.
 
 use crate::document::{
     ChannelSource, Document, GeneratorParams, ImageId, Layer, LayerId, LayerKind, MaskGenerator, Material, ProceduralKind,
     SourceKind,
 };
-use crate::engine::Engine;
+use crate::engine::{Engine, LayerPixels};
 use anyhow::{bail, Context, Result};
+use half::f16;
+use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const EXTENSION: &str = "tfmat";
 pub const SMART_MATERIAL_VERSION: u32 = 1;
+
+/// One texture of a layer's pixels, PNG encoded and base64 wrapped. `name` is one of
+/// `a`, `b`, `h`, `e`, `o`, `n` (paint layers) or `mask` (a painted layer mask).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SmartTexture {
+    pub name: String,
+    pub data: String,
+}
+
+/// The saved pixels of the layer at index `layer` of `SmartMaterial::layers`, `size` texels square.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SmartPixels {
+    pub layer: usize,
+    pub size: u32,
+    pub textures: Vec<SmartTexture>,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SmartImage {
@@ -38,10 +59,13 @@ pub struct SmartMaterial {
     /// sRGB color shown in the browser.
     #[serde(default)]
     pub swatch: [f32; 3],
-    /// Bottom to top. Only fill and adjustment layers.
+    /// Bottom to top: fill, adjustment and paint layers.
     pub layers: Vec<Layer>,
     #[serde(default)]
     pub images: Vec<SmartImage>,
+    /// Painted pixels of paint layers and painted masks (empty for mask-only materials).
+    #[serde(default)]
+    pub pixels: Vec<SmartPixels>,
 }
 
 /// Which layers of the document a new smart material is built from.
@@ -70,11 +94,22 @@ impl SmartMaterial {
     /// Builds a smart material from layers, dropping paint layers and embedding the images the
     /// fill layers use. Fails if no fill or adjustment layer is left.
     pub fn from_layers(engine: &Engine, name: &str, layers: &[Layer]) -> Result<SmartMaterial> {
-        // Anchors read paint layers, which a smart material never holds: their references are
-        // dropped here so they don't dangle when the material is applied elsewhere.
-        let layers: Vec<Layer> = layers.iter().filter(|l| l.is_mask_only()).cloned().map(strip_anchors).collect();
+        // Anchors read other paint layers, which may not be in the material: their references
+        // are dropped here so they don't dangle when the material is applied elsewhere.
+        let layers: Vec<Layer> = layers.iter().cloned().map(strip_anchors).collect();
         if layers.is_empty() {
-            bail!("nothing to save: smart materials hold fill and adjustment layers, not paint layers");
+            bail!("nothing to save: no layers selected");
+        }
+        let mut pixels = Vec::new();
+        for (i, l) in layers.iter().enumerate() {
+            let Some(px) = engine.read_layer(l.id) else { continue };
+            let paint = !l.is_mask_only();
+            let painted_mask = px.mask.iter().any(|&v| v != 255);
+            if !paint && !painted_mask {
+                continue;
+            }
+            let textures = encode_pixels(&px, paint, painted_mask)?;
+            pixels.push(SmartPixels { layer: i, size: px.size, textures });
         }
         let mut ids: Vec<ImageId> = layers.iter().flat_map(|l| l.sources.image_ids()).collect();
         ids.sort_unstable();
@@ -91,6 +126,7 @@ impl SmartMaterial {
             swatch,
             layers,
             images,
+            pixels,
         })
     }
 
@@ -136,7 +172,7 @@ impl SmartMaterial {
     }
 
     pub fn apply(&self, engine: &mut Engine, doc: &mut Document) -> Result<Vec<LayerId>> {
-        if !self.layers.iter().any(|l| l.is_mask_only()) {
+        if self.layers.is_empty() {
             bail!("'{}' has no layers", self.name);
         }
         // Do everything that can fail before touching the document.
@@ -146,11 +182,19 @@ impl SmartMaterial {
             let id = engine.import_image_bytes(&img.name, bytes)?;
             remap.insert(img.id, id);
         }
+        let res = engine.res;
+        let mut painted: Vec<Option<LayerPixels>> = vec![None; self.layers.len()];
+        for sp in &self.pixels {
+            if let Some(slot) = painted.get_mut(sp.layer) {
+                let px = decode_pixels(sp, res).with_context(|| format!("pixels of layer {}", sp.layer + 1))?;
+                *slot = Some(px);
+            }
+        }
         let before = doc.layers.clone();
         let selected = doc.selected;
         let first = doc.selected.and_then(|id| doc.index_of(id)).map(|i| i + 1).unwrap_or(doc.layers.len());
         let mut ids = Vec::new();
-        for (at, src) in (first..).zip(self.layers.iter().filter(|l| l.is_mask_only())) {
+        for (at, (i, src)) in (first..).zip(self.layers.iter().enumerate()) {
             let mut layer = doc.new_layer(src.kind);
             layer.name = src.name.clone();
             layer.visible = src.visible;
@@ -171,6 +215,9 @@ impl SmartMaterial {
                 }
             }
             engine.add_layer(&layer);
+            if let Some(px) = painted[i].take() {
+                engine.write_layer(layer.id, &px);
+            }
             ids.push(layer.id);
             doc.layers.insert(at, layer);
         }
@@ -178,6 +225,96 @@ impl SmartMaterial {
         engine.record_layers_named(doc, before, selected, "Apply smart material");
         Ok(ids)
     }
+}
+
+/// PNG-encodes the textures of one layer: the paint textures for a paint layer, and the mask
+/// when it is painted.
+fn encode_pixels(px: &LayerPixels, paint: bool, with_mask: bool) -> Result<Vec<SmartTexture>> {
+    let n = px.size;
+    let mut out = Vec::new();
+    let mut put = |name: &str, img: DynamicImage| -> Result<()> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, ImageFormat::Png)?;
+        out.push(SmartTexture { name: name.into(), data: base64_encode(&buf.into_inner()) });
+        Ok(())
+    };
+    let rgba = |v: &[u8], what: &str| RgbaImage::from_raw(n, n, v.to_vec()).map(DynamicImage::ImageRgba8).with_context(|| what.to_string());
+    if paint {
+        put("a", rgba(&px.a, "layer color")?)?;
+        put("b", rgba(&px.b, "layer roughness and metallic")?)?;
+        let h16: Vec<u16> = bytemuck::cast_slice::<u8, f16>(&px.h).iter().map(|v| (v.to_f32().clamp(0.0, 1.0) * 65535.0 + 0.5) as u16).collect();
+        let h = image::ImageBuffer::<image::LumaA<u16>, Vec<u16>>::from_raw(n, n, h16).context("layer height")?;
+        put("h", DynamicImage::ImageLumaA16(h))?;
+        // Emissive, opacity and normal are optional: layers from before them have none.
+        if !px.e.is_empty() {
+            put("e", rgba(&px.e, "layer emissive")?)?;
+        }
+        if !px.o.is_empty() {
+            let o = image::ImageBuffer::<image::LumaA<u8>, Vec<u8>>::from_raw(n, n, px.o.clone()).context("layer opacity")?;
+            put("o", DynamicImage::ImageLumaA8(o))?;
+        }
+        if !px.n.is_empty() {
+            put("n", rgba(&px.n, "layer normal")?)?;
+        }
+    }
+    if with_mask {
+        let m = image::GrayImage::from_raw(n, n, px.mask.clone()).context("layer mask")?;
+        put("mask", DynamicImage::ImageLuma8(m))?;
+    }
+    Ok(out)
+}
+
+/// Decodes a saved layer's textures into pixels at `res` texels square (nearest-neighbour
+/// resampling when the saved size differs). Textures that are missing stay empty.
+fn decode_pixels(sp: &SmartPixels, res: u32) -> Result<LayerPixels> {
+    let mut px = LayerPixels { size: res, ..Default::default() };
+    for t in &sp.textures {
+        let bytes = base64_decode(&t.data)?;
+        let img = image::load_from_memory_with_format(&bytes, ImageFormat::Png).with_context(|| format!("texture '{}'", t.name))?;
+        if img.width() != img.height() {
+            bail!("texture '{}' is not square", t.name);
+        }
+        let from = img.width();
+        // (bytes per texel, data) of each texture, in the layout the engine uses.
+        let (bpp, data) = match t.name.as_str() {
+            "a" | "b" | "e" | "n" => (4, img.to_rgba8().into_raw()),
+            "h" => {
+                let h: Vec<f16> = img.to_luma_alpha16().into_raw().iter().map(|v| f16::from_f32(*v as f32 / 65535.0)).collect();
+                (4, bytemuck::cast_slice::<f16, u8>(&h).to_vec())
+            }
+            "o" => (2, img.to_luma_alpha8().into_raw()),
+            "mask" => (1, img.to_luma8().into_raw()),
+            other => bail!("unknown texture '{other}'"),
+        };
+        let data = resample_square(&data, from, res, bpp);
+        match t.name.as_str() {
+            "a" => px.a = data,
+            "b" => px.b = data,
+            "h" => px.h = data,
+            "e" => px.e = data,
+            "o" => px.o = data,
+            "n" => px.n = data,
+            _ => px.mask = data,
+        }
+    }
+    Ok(px)
+}
+
+/// Nearest-neighbour resampling of a square texel grid with `bpp` bytes per texel.
+fn resample_square(data: &[u8], from: u32, to: u32, bpp: usize) -> Vec<u8> {
+    if from == to {
+        return data.to_vec();
+    }
+    let mut out = Vec::with_capacity((to as usize * to as usize) * bpp);
+    for y in 0..to as u64 {
+        let sy = (y * from as u64 / to as u64) as usize;
+        for x in 0..to as u64 {
+            let sx = (x * from as u64 / to as u64) as usize;
+            let i = (sy * from as usize + sx) * bpp;
+            out.extend_from_slice(&data[i..i + bpp]);
+        }
+    }
+    out
 }
 
 /// The color a smart material is shown with: the topmost fill layer that covers everything,
@@ -347,6 +484,7 @@ fn smart(name: &str, description: &str, swatch: [f32; 3], layers: Vec<Layer>) ->
         swatch,
         layers,
         images: Vec::new(),
+        pixels: Vec::new(),
     }
 }
 

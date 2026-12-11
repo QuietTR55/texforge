@@ -60,6 +60,7 @@ pub fn fill_material(name: &str, color: [f32; 3], roughness: f32, metallic: f32)
         swatch: color,
         layers: vec![layer],
         images: Vec::new(),
+        pixels: Vec::new(),
     }
 }
 
