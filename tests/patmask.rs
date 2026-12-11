@@ -66,7 +66,9 @@ fn pattern_world(kind: ProceduralKind, scale: f32, uv: bool) -> WorldGenParams {
 
 #[test]
 fn pattern_mode_is_appended_and_labelled() {
-    assert_eq!(MaskGenerator::ALL.len(), 14);
+    // Later generators are appended after Pattern.
+    assert!(MaskGenerator::ALL.len() >= 14);
+    assert_eq!(MaskGenerator::ALL[13], MaskGenerator::Pattern);
     assert_eq!(MaskGenerator::Pattern.index(), 13);
     assert_eq!(MaskGenerator::Anchor.index(), 12);
     assert!(!MaskGenerator::Pattern.label().is_empty());

@@ -98,7 +98,8 @@ fn new_builtin_smart_materials_apply_and_change_the_material() {
     engine.composite(&Document::default());
     let (base, _) = engine.read_material();
     let materials = builtin();
-    let new: Vec<SmartMaterial> = materials.into_iter().skip(6).collect();
+    // The six added with the patterns (later built-ins are tested where they were added).
+    let new: Vec<SmartMaterial> = materials.into_iter().skip(6).take(6).collect();
     assert_eq!(new.len(), 6);
     for sm in new {
         let mut doc = Document::default();
