@@ -65,6 +65,7 @@ pub enum Action {
     Bookmark7,
     Bookmark8,
     Bookmark9,
+    History,
 }
 
 const CMD: u8 = 1;
@@ -73,7 +74,7 @@ const ALT: u8 = 4;
 
 impl Action {
     /// All actions, in the order the editor lists them.
-    pub const ALL: [Action; 53] = [
+    pub const ALL: [Action; 54] = [
         Action::ToolPaint,
         Action::ToolErase,
         Action::ToolClone,
@@ -127,6 +128,7 @@ impl Action {
         Action::Bookmark7,
         Action::Bookmark8,
         Action::Bookmark9,
+        Action::History,
     ];
 
     /// The (id, description, default key name, default modifiers) of the action. The id is
@@ -186,6 +188,7 @@ impl Action {
             Action::Bookmark7 => ("bookmark_7", "Go to camera bookmark 7", "7", CMD | ALT),
             Action::Bookmark8 => ("bookmark_8", "Go to camera bookmark 8", "8", CMD | ALT),
             Action::Bookmark9 => ("bookmark_9", "Go to camera bookmark 9", "9", CMD | ALT),
+            Action::History => ("history", "History window (undo steps)", "H", CMD),
         }
     }
 

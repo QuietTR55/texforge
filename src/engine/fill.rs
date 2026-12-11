@@ -192,7 +192,8 @@ impl Engine {
             }
         }
         self.queue.submit([enc.finish()]);
-        self.push_undo(UndoEntry::Pixels(Snapshot { layer: id, target, textures }));
+        let label = if erase { "Polygon erase" } else { "Polygon fill" };
+        self.push_undo(UndoEntry::Pixels(Snapshot { layer: id, target, textures }), label);
         self.composite_dirty = true;
         true
     }

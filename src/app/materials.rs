@@ -140,7 +140,7 @@ impl TexForgeApp {
         let idx = self.doc.selected.and_then(|id| self.doc.index_of(id)).map(|i| i + 1).unwrap_or(self.doc.layers.len());
         self.doc.selected = Some(layer.id);
         self.doc.layers.insert(idx, layer);
-        self.engine.record_layers(&self.doc, before, sel);
+        self.engine.record_layers_named(&self.doc, before, sel, "Add fill layer");
         self.status = format!("Added fill layer '{}'", preset.name);
     }
 

@@ -967,6 +967,19 @@ pub enum Tool {
     Blur,
 }
 
+impl Tool {
+    /// The name of the undo step a stroke with this tool makes in the History panel.
+    pub fn stroke_name(self) -> &'static str {
+        match self {
+            Tool::Paint => "Paint stroke",
+            Tool::Erase => "Erase",
+            Tool::Clone => "Clone stroke",
+            Tool::Smudge => "Smudge",
+            Tool::Blur => "Blur",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Brush {
