@@ -23,6 +23,7 @@ pub mod mesh;
 pub mod mesh_maps;
 pub mod mesh_topology;
 pub mod palette;
+pub mod path_curve;
 pub mod presets;
 pub mod robust;
 pub mod prefs;

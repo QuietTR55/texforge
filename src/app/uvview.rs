@@ -229,6 +229,12 @@ impl TexForgeApp {
             self.status = "Clone source set. Paint to copy from it.".into();
             press_pos = None;
         }
+        let path_mode = self.tool == Tool::Path && !space;
+        if path_mode {
+            let hover_px = hover_pos.map(to_px).map(|p| [p.x, p.y]);
+            self.path_uv_input(&resp, &pointer, hover_px, alt, ppp);
+        }
+        let press_pos = press_pos.filter(|_| !path_mode);
         if let (true, Some(p)) = (self.picking, press_pos) {
             self.pick_uv(to_px(p));
         } else if let Some(press_pos) = press_pos {
@@ -283,6 +289,10 @@ impl TexForgeApp {
             self.note_painted_color();
         }
 
+        if self.path_take_request(true) {
+            self.path_paint_uv();
+        }
+
         // Render
         if self.engine.composite_dirty {
             self.engine.composite(&self.doc);
@@ -305,6 +315,9 @@ impl TexForgeApp {
         }
         self.stencil_overlay(&painter, rect, true);
         self.uv_mirror_overlay(&painter, rect, ppp);
+        if self.tool == Tool::Path {
+            self.path_overlay_uv(&painter, rect, ppp);
+        }
         // Clone source: at its UV, or following the cursor by the offset while painting.
         if let (true, Some(src)) = (self.tool == Tool::Clone, self.uv.clone_src) {
             let k = self.uv.view.scale / ppp;
@@ -335,6 +348,7 @@ impl TexForgeApp {
                     Tool::Clone => Color32::from_white_alpha(60),
                     Tool::Smudge => Color32::from_rgb(160, 255, 160),
                     Tool::Blur => Color32::from_rgb(255, 220, 120),
+                    Tool::Path => Color32::from_rgb(255, 160, 255),
                 };
                 let r = self.brush.radius * self.uv.view.texel_px(res) / ppp;
                 painter.circle_stroke(p, r, Stroke::new(1.2, col));
