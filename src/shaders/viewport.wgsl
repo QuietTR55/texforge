@@ -246,16 +246,43 @@ struct MeshOut {
     @location(1) glow: vec4<f32>,
 };
 
+// Which part of a blended mesh a draw covers: 0 everything (Cutout, Ignore and the default),
+// 1 the opaque texels (opacity >= 0.99, depth written), 2 the transparent texels (drawn after
+// the opaque ones, back faces then front faces, depth read only). The split only applies in
+// Blend mode and to the material view; debug views draw everything in the opaque pass.
 @fragment
 fn fs_mesh(i: VOut) -> MeshOut {
+    return mesh_out(i, 0u);
+}
+
+@fragment
+fn fs_mesh_opaque(i: VOut) -> MeshOut {
+    return mesh_out(i, 1u);
+}
+
+@fragment
+fn fs_mesh_glass(i: VOut) -> MeshOut {
+    return mesh_out(i, 2u);
+}
+
+fn mesh_out(i: VOut, part: u32) -> MeshOut {
     var glow = vec3<f32>(0.0);
     var o: MeshOut;
-    o.color = mesh_color(i, &glow);
+    o.color = mesh_color(i, part, &glow);
     o.glow = vec4<f32>(glow * cam.params.w, 0.0);
     return o;
 }
 
-fn mesh_color(i: VOut, glow: ptr<function, vec3<f32>>) -> vec4<f32> {
+// Depth-only prepass for the SSAO occluders: in Blend mode transparent texels don't occlude.
+@fragment
+fn fs_depth_ao(i: VOut) {
+    let o = clamp(textureSampleLevel(mat2, samp, i.uv, 0.0).a, 0.0, 1.0);
+    if (u32(cam.viewport.z + 0.5) == 1u && o < 0.99) {
+        discard;
+    }
+}
+
+fn mesh_color(i: VOut, part: u32, glow: ptr<function, vec3<f32>>) -> vec4<f32> {
     let res = cam.params.z;
     // Height differences are taken one *sampled* texel apart: when the material is seen
     // from far away (a coarser mip), the step widens and the slope is scaled back to
@@ -296,6 +323,14 @@ fn mesh_color(i: VOut, glow: ptr<function, vec3<f32>>) -> vec4<f32> {
     let n = normalize(tangent * ts.x + bitangent * ts.y + n_geo * ts.z);
 
     let mode = u32(cam.params.x + 0.5);
+    if (part != 0u && u32(cam.viewport.z + 0.5) == 1u) {
+        if (part == 1u && s2.a < 0.99 && mode == 0u) {
+            discard;
+        }
+        if (part == 2u && (s2.a >= 0.99 || mode != 0u)) {
+            discard;
+        }
+    }
     switch mode {
         case 1u: { return vec4<f32>(srgb_to_linear(s0.rgb), 1.0); }
         case 2u: { return gray(s1.x); }

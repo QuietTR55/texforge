@@ -493,6 +493,10 @@ struct Pipelines {
     mip: wgpu::RenderPipeline,
     mip_n: wgpu::RenderPipeline,
     vp_mesh: wgpu::RenderPipeline,
+    /// Blend mode: opaque texels, then the transparent ones (back faces, front faces).
+    vp_mesh_opaque: wgpu::RenderPipeline,
+    vp_glass_back: wgpu::RenderPipeline,
+    vp_glass_front: wgpu::RenderPipeline,
     vp_wire: wgpu::RenderPipeline,
     vp_background: wgpu::RenderPipeline,
     blit_module: wgpu::ShaderModule,
@@ -985,6 +989,9 @@ impl Engine {
                 }), viewport::glow_target(true)],
                 depth: Some(depth_test(true, wgpu::CompareFunction::Less)),
             }),
+            vp_mesh_opaque: viewport::mesh_part_pipeline(&device, &l_vp, &m_vp, "fs_mesh_opaque", None, true, true),
+            vp_glass_back: viewport::mesh_part_pipeline(&device, &l_vp, &m_vp, "fs_mesh_glass", Some(wgpu::Face::Front), false, false),
+            vp_glass_front: viewport::mesh_part_pipeline(&device, &l_vp, &m_vp, "fs_mesh_glass", Some(wgpu::Face::Back), false, false),
             vp_wire: make_pipeline_with(
                 &device,
                 PipeDesc {

@@ -210,6 +210,8 @@ pub struct ViewportFx {
     p_irradiance: wgpu::RenderPipeline,
     p_shadow: wgpu::RenderPipeline,
     p_prepass: wgpu::RenderPipeline,
+    /// The SSAO prepass: like `p_prepass`, but transparent texels (Blend mode) are discarded.
+    p_ao_prepass: wgpu::RenderPipeline,
     p_ssao: wgpu::RenderPipeline,
     p_blur: wgpu::RenderPipeline,
     p_ground: wgpu::RenderPipeline,
@@ -222,6 +224,9 @@ pub struct ViewportFx {
     brdf: Tex,
     shadow_map: Tex,
     ao_depth: Option<Tex>,
+    /// Shading depth of the Blend-mode viewport pass: the opaque surfaces only. `vp_depth`
+    /// holds the frontmost surface of every texel, so painting also reaches transparent ones.
+    shade_depth: Option<Tex>,
     ssao_raw: Option<Tex>,
     ssao_blur: Option<Tex>,
 
@@ -278,6 +283,49 @@ fn depth_only_pipeline(
         }),
         multisample: wgpu::MultisampleState::default(),
         fragment: None,
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// A mesh pipeline for one part of the Blend-mode split (`fs_mesh_opaque`, `fs_mesh_glass`):
+/// the same targets as `vp_mesh`, with the culling and depth writes the part needs.
+pub(super) fn mesh_part_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    fs: &str,
+    cull: Option<wgpu::Face>,
+    write_depth: bool,
+    glow: bool,
+) -> wgpu::RenderPipeline {
+    let vbufs = [Some(vertex_layout())];
+    let color = wgpu::ColorTargetState { format: FMT_VIEWPORT, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL };
+    let targets = [Some(color), glow_target(glow)];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(fs),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_mesh"),
+            compilation_options: Default::default(),
+            buffers: &vbufs,
+        },
+        primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: FMT_DEPTH,
+            depth_write_enabled: Some(write_depth),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fs),
+            compilation_options: Default::default(),
+            targets: &targets,
+        }),
         multiview_mask: None,
         cache: None,
     })
@@ -494,7 +542,23 @@ impl ViewportFx {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let p_prepass = depth_only_pipeline(device, "ao_prepass", &l_cam, m_vp, "vs_mesh");
+        let p_prepass = depth_only_pipeline(device, "depth_prepass", &l_cam, m_vp, "vs_mesh");
+        let p_ao_prepass = make_pipeline(device, PipeDesc {
+            label: "ao_prepass",
+            layout: &l_cam,
+            module: m_vp,
+            vs: "vs_mesh",
+            fs: "fs_depth_ao",
+            mesh: true,
+            targets: &[],
+            depth: Some(wgpu::DepthStencilState {
+                format: FMT_DEPTH,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+        });
 
         let env_samp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("env"),
@@ -538,6 +602,7 @@ impl ViewportFx {
             p_irradiance,
             p_shadow,
             p_prepass,
+            p_ao_prepass,
             p_ssao,
             p_blur,
             p_ground,
@@ -548,6 +613,7 @@ impl ViewportFx {
             brdf,
             shadow_map,
             ao_depth: None,
+            shade_depth: None,
             ssao_raw: None,
             ssao_blur: None,
             envs: [None, None, None, None],
@@ -587,6 +653,7 @@ impl ViewportFx {
     pub(super) fn resize(&mut self, device: &wgpu::Device, w: u32, h: u32) {
         let rt = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         self.ao_depth = Some(create_tex(device, "ao_depth", w, h, FMT_DEPTH, rt));
+        self.shade_depth = Some(create_tex(device, "shade_depth", w, h, FMT_DEPTH, rt));
         self.ssao_raw = Some(create_tex(device, "ssao_raw", w, h, FMT_AO, rt));
         self.ssao_blur = Some(create_tex(device, "ssao_blur", w, h, FMT_AO, rt));
         self.post_scene = Some(create_tex(device, "post_scene", w, h, FMT_VIEWPORT, rt));
@@ -725,7 +792,7 @@ impl Engine {
     /// and any ground shadow keep alpha), for compositing renders.
     pub fn render_viewport_image_with(&mut self, cam: &OrbitCamera, width: u32, height: u32, settings: &ViewSettings, transparent: bool) -> image::RgbaImage {
         let saved = (self.vp_color.take(), self.vp_depth.take(), self.vp_ui_view.take());
-        let saved_fx = (self.fx.ao_depth.take(), self.fx.ssao_raw.take(), self.fx.ssao_blur.take());
+        let saved_fx = (self.fx.ao_depth.take(), self.fx.ssao_raw.take(), self.fx.ssao_blur.take(), self.fx.shade_depth.take());
         let saved_post = (self.fx.post_scene.take(), self.fx.emis.take(), std::mem::take(&mut self.fx.bloom));
         let saved_paint = self.paint_view;
         let saved_generation = self.viewport_generation;
@@ -741,6 +808,7 @@ impl Engine {
         self.fx.ao_depth = saved_fx.0;
         self.fx.ssao_raw = saved_fx.1;
         self.fx.ssao_blur = saved_fx.2;
+        self.fx.shade_depth = saved_fx.3;
         self.fx.post_scene = saved_post.0;
         self.fx.emis = saved_post.1;
         self.fx.bloom = saved_post.2;
@@ -891,7 +959,7 @@ impl Engine {
         if settings.ssao {
             {
                 let mut pass = begin_pass(&mut enc, "ao_prepass", &[], Some(depth_att(&ao_depth.view)));
-                pass.set_pipeline(&fx.p_prepass);
+                pass.set_pipeline(&fx.p_ao_prepass);
                 pass.set_bind_group(0, cam_bg, &[]);
                 draw_mesh(&mut pass, mesh);
             }
@@ -906,6 +974,16 @@ impl Engine {
             }
         }
         let vp_bg = self.bakes.viewport_group(&self.device, &self.ids.tex.view, self.hp.view(), &self.uvt.density.view);
+        // Blend mode: `depth` gets the frontmost surface of every texel (painting reads it), and
+        // the shaded passes depth-test against the opaque surfaces only (`shade`).
+        let blend = settings.opacity_mode == OpacityMode::Blend;
+        let shade = if blend { fx.shade_depth.as_ref().unwrap() } else { depth };
+        if blend {
+            let mut pass = begin_pass(&mut enc, "depth_prepass", &[], Some(depth_att(&depth.view)));
+            pass.set_pipeline(&fx.p_prepass);
+            pass.set_bind_group(0, cam_bg, &[]);
+            draw_mesh(&mut pass, mesh);
+        }
         {
             // With post effects the scene goes to its own target and the post pass writes the viewport.
             let scene_view = if post_on { &post_scene.view } else { &color.view };
@@ -913,7 +991,7 @@ impl Engine {
                 &mut enc,
                 "viewport",
                 &[color_attachment(scene_view, Some([0.0, 0.0, 0.0, 1.0])), color_attachment(&glow.view, Some([0.0; 4]))],
-                Some(depth_att(&depth.view)),
+                Some(depth_att(&shade.view)),
             );
             pass.set_bind_group(0, cam_bg, &[]);
             pass.set_bind_group(1, &fx_bg, &[]);
@@ -924,8 +1002,19 @@ impl Engine {
                 pass.set_pipeline(&fx.p_ground);
                 pass.draw(0..6, 0..1);
             }
-            pass.set_pipeline(&self.pipes.vp_mesh);
-            draw_mesh(&mut pass, mesh);
+            if blend {
+                // Opaque texels first (depth written), then the transparent ones: back faces,
+                // then front faces, depth tested but not written.
+                pass.set_pipeline(&self.pipes.vp_mesh_opaque);
+                draw_mesh(&mut pass, mesh);
+                pass.set_pipeline(&self.pipes.vp_glass_back);
+                draw_mesh(&mut pass, mesh);
+                pass.set_pipeline(&self.pipes.vp_glass_front);
+                draw_mesh(&mut pass, mesh);
+            } else {
+                pass.set_pipeline(&self.pipes.vp_mesh);
+                draw_mesh(&mut pass, mesh);
+            }
             if settings.wireframe && mesh.edge_count > 0 {
                 let (edges, n) = match &mesh.vis_edge {
                     Some((buf, n)) => (buf, *n),
