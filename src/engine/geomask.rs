@@ -57,6 +57,12 @@ impl GeomState {
 }
 
 impl Engine {
+    /// Index count of the wireframe overlay: the edges of the visible faces when some faces are
+    /// hidden, otherwise every edge.
+    pub fn wireframe_edge_count(&self) -> u32 {
+        self.mesh_gpu.vis_edge.as_ref().map_or(self.mesh_gpu.edge_count, |(_, n)| *n)
+    }
+
     /// The geometry mask currently applied to painting.
     pub fn geometry_mask(&self) -> &GeometryMask {
         &self.geo.gm
@@ -102,6 +108,25 @@ impl Engine {
                 usage: wgpu::BufferUsages::INDEX,
             });
             (buf, idx.len() as u32)
+        });
+        // Wireframe edges of the visible faces only, so hidden parts show no edges either.
+        self.mesh_gpu.vis_edge = any_hidden.then(|| {
+            let mut seen = HashSet::new();
+            let mut edges: Vec<u32> = Vec::new();
+            for f in (0..faces).filter(|&f| !hidden_face[f]) {
+                let t = &self.mesh.indices[f * 3..f * 3 + 3];
+                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                    if seen.insert((a.min(b), a.max(b))) {
+                        edges.extend([a, b]);
+                    }
+                }
+            }
+            let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("visible_edges"),
+                contents: bytemuck::cast_slice(&edges),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            (buf, edges.len() as u32)
         });
         self.geo.paint_mask = restrict.then(|| self.rasterize_paint_mask(&face_ok));
         self.geo.face_ok = restrict.then_some(face_ok);

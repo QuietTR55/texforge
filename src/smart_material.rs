@@ -273,7 +273,7 @@ fn encode_pixels(px: &LayerPixels, paint: bool, with_mask: bool) -> Result<Vec<S
     Ok(out)
 }
 
-/// Decodes a saved layer's textures into pixels at `res` texels square (nearest-neighbour
+/// Decodes a saved layer's textures into pixels at `res` texels square (bilinear
 /// resampling when the saved size differs). Textures that are missing stay empty.
 fn decode_pixels(sp: &SmartPixels, res: u32) -> Result<LayerPixels> {
     let mut px = LayerPixels { size: res, ..Default::default() };
@@ -285,17 +285,20 @@ fn decode_pixels(sp: &SmartPixels, res: u32) -> Result<LayerPixels> {
         }
         let from = img.width();
         // (bytes per texel, data) of each texture, in the layout the engine uses.
-        let (bpp, data) = match t.name.as_str() {
-            "a" | "b" | "e" | "n" => (4, img.to_rgba8().into_raw()),
+        // Textures with a coverage or alpha channel are resampled premultiplied (see
+        // `resample_f32`); the height is kept as f32 until it is packed back into f16.
+        let data = match t.name.as_str() {
+            "a" | "b" | "e" | "n" => resample_square(&img.to_rgba8().into_raw(), from, res, 4, Some(3)),
             "h" => {
-                let h: Vec<f16> = img.to_luma_alpha16().into_raw().iter().map(|v| f16::from_f32(*v as f32 / 65535.0)).collect();
-                (4, bytemuck::cast_slice::<f16, u8>(&h).to_vec())
+                let src: Vec<f32> = img.to_luma_alpha16().into_raw().iter().map(|v| *v as f32 / 65535.0).collect();
+                let h = if from == res { src } else { resample_f32(&src, from, res, 2, Some(1)) };
+                let h: Vec<f16> = h.iter().map(|v| f16::from_f32(*v)).collect();
+                bytemuck::cast_slice::<f16, u8>(&h).to_vec()
             }
-            "o" => (2, img.to_luma_alpha8().into_raw()),
-            "mask" => (1, img.to_luma8().into_raw()),
+            "o" => resample_square(&img.to_luma_alpha8().into_raw(), from, res, 2, Some(1)),
+            "mask" => resample_square(&img.to_luma8().into_raw(), from, res, 1, None),
             other => bail!("unknown texture '{other}'"),
         };
-        let data = resample_square(&data, from, res, bpp);
         match t.name.as_str() {
             "a" => px.a = data,
             "b" => px.b = data,
@@ -309,21 +312,59 @@ fn decode_pixels(sp: &SmartPixels, res: u32) -> Result<LayerPixels> {
     Ok(px)
 }
 
-/// Nearest-neighbour resampling of a square texel grid with `bpp` bytes per texel.
-fn resample_square(data: &[u8], from: u32, to: u32, bpp: usize) -> Vec<u8> {
-    if from == to {
-        return data.to_vec();
-    }
-    let mut out = Vec::with_capacity((to as usize * to as usize) * bpp);
-    for y in 0..to as u64 {
-        let sy = (y * from as u64 / to as u64) as usize;
-        for x in 0..to as u64 {
-            let sx = (x * from as u64 / to as u64) as usize;
-            let i = (sy * from as usize + sx) * bpp;
-            out.extend_from_slice(&data[i..i + bpp]);
+/// Bilinear resampling of a square grid of `channels` float values per texel. When `alpha` is
+/// given, colour channels are interpolated premultiplied by it and divided back out, so a
+/// transparent neighbour's colour can't darken the edge of a painted area.
+fn resample_f32(src: &[f32], from: u32, to: u32, channels: usize, alpha: Option<usize>) -> Vec<f32> {
+    let (fw, tw) = (from as usize, to as usize);
+    let scale = from as f32 / to as f32;
+    let mut out = vec![0.0f32; tw * tw * channels];
+    // Source position of each destination column/row: (lower index, upper index, weight).
+    let taps: Vec<(usize, usize, f32)> = (0..tw)
+        .map(|i| {
+            let s = ((i as f32 + 0.5) * scale - 0.5).clamp(0.0, (fw - 1) as f32);
+            let i0 = s.floor() as usize;
+            (i0, (i0 + 1).min(fw - 1), s - i0 as f32)
+        })
+        .collect();
+    let mut acc = vec![0.0f32; channels];
+    for (y, &(y0, y1, fy)) in taps.iter().enumerate() {
+        for (x, &(x0, x1, fx)) in taps.iter().enumerate() {
+            acc.iter_mut().for_each(|v| *v = 0.0);
+            let corners = [(y0, x0, (1.0 - fy) * (1.0 - fx)), (y0, x1, (1.0 - fy) * fx), (y1, x0, fy * (1.0 - fx)), (y1, x1, fy * fx)];
+            for (sy, sx, w) in corners {
+                let i = (sy * fw + sx) * channels;
+                let a = alpha.map_or(1.0, |ai| src[i + ai]);
+                for c in 0..channels {
+                    if Some(c) == alpha {
+                        acc[c] += w * a;
+                    } else {
+                        acc[c] += w * a * src[i + c];
+                    }
+                }
+            }
+            let o = (y * tw + x) * channels;
+            match alpha {
+                Some(ai) => {
+                    let a = acc[ai];
+                    for c in 0..channels {
+                        out[o + c] = if c == ai { a } else if a > 1e-6 { acc[c] / a } else { 0.0 };
+                    }
+                }
+                None => out[o..o + channels].copy_from_slice(&acc),
+            }
         }
     }
     out
+}
+
+/// Bilinear resampling of a square texel grid of 8-bit channels (see `resample_f32`).
+fn resample_square(data: &[u8], from: u32, to: u32, channels: usize, alpha: Option<usize>) -> Vec<u8> {
+    if from == to {
+        return data.to_vec();
+    }
+    let src: Vec<f32> = data.iter().map(|&v| v as f32 / 255.0).collect();
+    resample_f32(&src, from, to, channels, alpha).iter().map(|v| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8).collect()
 }
 
 /// The color a smart material is shown with: the topmost fill layer that covers everything,

@@ -127,7 +127,7 @@ fn check_unwrap(name: &str, src: &Mesh, max_overlap: f32, min_coverage: f32, max
 #[test]
 fn cube_unwraps_with_no_overlap_and_uniform_density() {
     // Every face of a cube is its own chart, so every face has the same scale.
-    let stretch = check_unwrap("cube", &cube_no_uv(), 0.001, 0.45, 1.01);
+    let stretch = check_unwrap("cube", &cube_no_uv(), 0.001, 0.6, 1.01);
     assert!(stretch < 1.01);
 }
 
@@ -137,14 +137,14 @@ fn torus_unwraps_with_no_overlap() {
     // so UV area / world area can vary by up to 1 / cos(66°)² ≈ 6 in theory. Charts here stay
     // near-planar, so 2.6 (about 1 / cos(66°)) is a generous bound in practice.
     // Coverage is lower than for the sphere: the torus charts are curved bands, and a band's
-    // minimum bounding rectangle is roughly half empty. The packer is already at the largest
-    // fitting scale, so 0.35 is the honest bound here (measured 0.38).
-    check_unwrap("torus", &torus_no_uv(), 0.001, 0.35, 2.6);
+    // minimum bounding rectangle is roughly half empty. The skyline packer with 90° turns
+    // reaches 0.52 here, so 0.48 is the bound.
+    check_unwrap("torus", &torus_no_uv(), 0.001, 0.48, 2.6);
 }
 
 #[test]
 fn sphere_unwraps_with_no_overlap() {
-    check_unwrap("sphere", &sphere_no_uv(), 0.001, 0.4, 2.6);
+    check_unwrap("sphere", &sphere_no_uv(), 0.001, 0.6, 2.6);
 }
 
 #[test]

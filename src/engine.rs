@@ -474,6 +474,8 @@ struct MeshGpu {
     edge_count: u32,
     /// Index buffer without the hidden faces, when some faces are hidden (`engine/geomask.rs`).
     vis: Option<(wgpu::Buffer, u32)>,
+    /// Wireframe edges of the visible faces, when some faces are hidden (`engine/geomask.rs`).
+    vis_edge: Option<(wgpu::Buffer, u32)>,
 }
 
 struct Pipelines {
@@ -1155,6 +1157,7 @@ impl Engine {
                 usage: wgpu::BufferUsages::INDEX,
             }),
             edge_count: edges.len() as u32,
+            vis_edge: None,
             vbuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("vertices"),
                 contents: bytemuck::cast_slice(&mesh.vertices),
