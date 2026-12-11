@@ -1139,6 +1139,16 @@ pub struct Brush {
     pub uv_mirror: [bool; 2],
     /// 2D view: a dab near a UV border also paints the wrapped copy on the opposite border.
     pub uv_wrap: bool,
+    /// Per-stroke color variation: hue (as a fraction of a full turn / 2), saturation and value,
+    /// each 0..1. One random offset is drawn at the start of every stroke (see `engine/jitter.rs`).
+    #[serde(default)]
+    pub color_jitter: [f32; 3],
+    /// Per-stroke roughness and metallic variation, each 0..1.
+    #[serde(default)]
+    pub material_jitter: [f32; 2],
+    /// Seed of the per-stroke jitter sequence. Equal seeds give the same sequence of strokes.
+    #[serde(default)]
+    pub jitter_seed: u32,
 }
 
 /// Most mirror and radial images a 3D stroke may paint per texel (mirror variants times copies).
@@ -1192,6 +1202,9 @@ impl Default for Brush {
             radial_axis: 1,
             uv_mirror: [false; 2],
             uv_wrap: false,
+            color_jitter: [0.0; 3],
+            material_jitter: [0.0; 2],
+            jitter_seed: 0,
         }
     }
 }

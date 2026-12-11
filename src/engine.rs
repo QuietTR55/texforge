@@ -69,6 +69,7 @@ mod uvtools;
 pub mod maskfx;
 mod viewport;
 mod symmetry;
+mod jitter;
 pub use viewport::{BackgroundMode, EnvPreset, ToneMap, ViewportFx};
 
 // --------------------------------------------------------------------------------------------
@@ -567,6 +568,10 @@ pub struct Engine {
     redo_stack: Vec<HistoryStep>,
     /// Name of the stroke in progress, given to its undo step at `end_stroke`.
     stroke_label: &'static str,
+    /// Counts the strokes begun so far; seeds each stroke's color jitter (`engine/jitter.rs`).
+    stroke_serial: u64,
+    /// The current stroke's color / material jitter, drawn on its first paint.
+    stroke_jit: Option<jitter::StrokeJitter>,
     pub composite_dirty: bool,
     /// Most GPU memory (bytes) the undo + redo history may hold. The oldest steps are
     /// dropped past it; the newest step is always kept.
@@ -1117,6 +1122,8 @@ impl Engine {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             stroke_label: "Paint stroke",
+            stroke_serial: 0,
+            stroke_jit: None,
             composite_dirty: true,
             undo_budget: DEFAULT_UNDO_BUDGET,
             revision: 0,
@@ -1475,6 +1482,8 @@ impl Engine {
             return false;
         }
         self.stroke_label = label;
+        self.stroke_serial += 1;
+        self.stroke_jit = None;
         let mut enc = self.device.create_command_encoder(&Default::default());
         let textures = self.snapshot_textures(&mut enc, layer, target);
         {
@@ -1535,6 +1544,9 @@ impl Engine {
         if tool == Tool::Clone && !self.prepare_clone(uv_mode) {
             return;
         }
+        self.ensure_stroke_jitter(brush);
+        let jb = jitter::jittered(brush, self.stroke_jit.unwrap_or([0.0; 5]));
+        let brush = &jb;
         let textured = self.brush_material_prepare(brush);
         let (Some(snap), Some(view)) = (&self.stroke, if uv_mode { self.uv.paint_view } else { self.paint_view }) else { return };
         let Some(layer) = self.layers.get(&snap.layer) else { return };
