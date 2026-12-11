@@ -175,9 +175,9 @@ pub fn builtin() -> Vec<SmartMask> {
         ),
         mask(
             "Cavity dirt",
-            "Grime in occluded, concave areas (needs the AO bake), plus sparse noise patches for dirt on open surfaces.",
-            gen(AoDirt, 0.1, 0.8, 10.0, 0.3),
-            vec![effect(Noise, 0.3, 0.9, 10.0, MaskOp::Max, 1.0)],
+            "Grime in occluded, concave areas (needs the AO bake). Convex shapes get little or none.",
+            gen(AoDirt, 0.65, 0.8, 10.0, 0.3),
+            Vec::new(),
         ),
         mask(
             "Dust on top",

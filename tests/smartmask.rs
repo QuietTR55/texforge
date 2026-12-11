@@ -135,7 +135,9 @@ fn every_builtin_makes_a_partial_mask_on_the_rounded_cube() {
     engine.bake_blocking(BakeSettings { samples: 128, depth_size: 512, ..BakeSettings::default() });
     let builtins = smart_mask::builtin();
     assert!(builtins.len() >= 8);
-    for sm in &builtins {
+    // Cavity dirt needs concave areas, which the rounded cube doesn't have: it is checked on
+    // a floor-and-wall corner below.
+    for sm in builtins.iter().filter(|m| m.name != "Cavity dirt") {
         engine.clear_all_layers();
         let mut doc = Document::default();
         let layer = doc.new_layer(LayerKind::Fill);
@@ -151,6 +153,32 @@ fn every_builtin_makes_a_partial_mask_on_the_rounded_cube() {
         eprintln!("{:<26} coverage {:5.1}% of island texels", sm.name, on * 100.0);
         assert!((0.02..=0.98).contains(&on), "{}: coverage {on:.3} outside 2..98%", sm.name);
     }
+}
+
+#[test]
+fn cavity_dirt_finds_the_inside_corner() {
+    let Some((device, queue)) = gpu() else { return };
+    let res = 256;
+    // A floor meeting a wall: the corner between them is occluded, the open floor isn't.
+    let mesh = Mesh::load(std::path::Path::new("tests/fixtures/corner.obj")).unwrap();
+    let inside = island_texels(&mesh, res);
+    let islands = inside.iter().filter(|&&b| b).count();
+    let mut engine = Engine::new(device, queue, mesh, res);
+    engine.bake_blocking(BakeSettings { samples: 128, depth_size: 512, ..BakeSettings::default() });
+    let sm = smart_mask::builtin().into_iter().find(|m| m.name == "Cavity dirt").unwrap();
+    let mut doc = Document::default();
+    let layer = doc.new_layer(LayerKind::Fill);
+    let id = layer.id;
+    engine.add_layer(&layer);
+    doc.layers.push(layer);
+    doc.selected = Some(id);
+    sm.apply(&mut engine, &mut doc, id).unwrap();
+    engine.composite(&doc);
+    assert!(engine.bake_generators(&mut doc, id));
+    let mask = engine.read_layer(id).unwrap().mask;
+    let on = mask.iter().zip(&inside).filter(|(&v, &i)| i && v >= 128).count() as f64 / islands as f64;
+    eprintln!("Cavity dirt in the corner: {:.1}% of island texels", on * 100.0);
+    assert!((0.02..=0.7).contains(&on), "cavity dirt coverage {on:.3}");
 }
 
 /// Renders every built-in over a grey base as a red fill, for eyeballing. Only runs with
