@@ -61,7 +61,8 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   views, on content or masks.
 - **Polygon fill:** fill a triangle, a connected mesh part, a UV island or the whole mesh
   with the brush material (or clear it), on content or masks. Drag a rectangle to fill many
-  faces; the faces under the cursor are highlighted first.
+  faces, or draw a lasso or polygon lasso (also in the 2D view); the faces under the cursor
+  are highlighted first.
 - **Symmetry** across the object's X, Y and Z planes through a movable center (or "set from
   cursor"), **radial symmetry** with up to 32 copies around an axis, and in the 2D view
   mirroring across U/V plus **wrap-around painting** for tileable textures. Guides show the
@@ -120,11 +121,17 @@ On macOS no extra dependencies are needed (Metal). On Linux you need Vulkan driv
   planks, scratched steel, leaking rust, ceramic tiles.
 - **Mask generators** (fill, adjustment, filter layers and folders): Edges (wear), Cavity
   (dirt), Top (dust), Noise, Gradient (height), AO dirt, Thickness, World-space gradient,
-  Edge wear with a width in world units, a directional Light, and Color selection (pick
-  colors from the ID map, with tolerance and softness), and **Anchor** (reuse the painted
-  alpha, height or luminance of another layer). Each has level, contrast, noise breakup and
+  Edge wear with a width in world units, a directional Light, Color selection (pick colors
+  from the ID map, with tolerance and softness), **Pattern** (any procedural pattern, in UV
+  or triplanar, as a mask) and **Anchor** (reuse the painted alpha, height or luminance of
+  another layer). Each has level, contrast, noise breakup and
   invert, and a layer can stack up to three more generators (multiply, add, subtract, max,
   min, replace).
+- **Smart masks:** save a layer's generator setup as a `.tfmask` and apply it anywhere; eight
+  built-ins (edge wear, chipped edges, cavity dirt, dust, leaks, ground dirt, scratched
+  edges, sun-bleached).
+- **Mask effects:** blur, levels, grow/shrink, sharpen and a gradient fill for painted masks,
+  each one undo step.
 - **Mesh map baking:** ambient occlusion and thickness, baked on the GPU in the background
   and saved with the project. Baked AO also shades the viewport and can be exported.
 - **High → low poly normal baking:** load a high-poly mesh and bake its detail into a

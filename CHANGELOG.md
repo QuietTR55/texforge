@@ -34,6 +34,7 @@ All notable changes to TexForge are listed here. The format follows
   compositing, the viewport (cutout or blended opacity, Emissive and Opacity views),
   projects and exports.
 - Symmetry guides in the 3D and 2D views.
+- Lasso and polygon lasso for polygon fill, in the 3D and 2D views.
 - Path tool (`P`): paint along a curve through points placed on the model or in the 2D view.
 - Geometry mask: paint only on selected mesh parts, UV islands or materials; hide and isolate
   parts (Alt+I / Alt+H).
@@ -67,6 +68,10 @@ All notable changes to TexForge are listed here. The format follows
   or cylindrical projection, with a 3D transform and "Fit to mesh") or a procedural pattern
   (noise, cells, fractal noise).
 - Material browser with rendered sphere thumbnails.
+- Pattern mask generator: any procedural pattern as a mask (UV or triplanar); the leaking
+  rust, brick and tile smart materials use it.
+- Smart masks (`.tfmask`) with eight built-ins, and mask effects: blur, levels, grow/shrink,
+  sharpen, gradient.
 - Ten more procedural patterns (scratches, grunge, bricks, tiles, stripes, dots, cell edges,
   wood grain, leaks, checker) and six more built-in smart materials. Smart materials can
   hold paint layers and painted masks.
@@ -150,6 +155,9 @@ All notable changes to TexForge are listed here. The format follows
 - Meshes without UVs are unwrapped automatically; File > Auto unwrap UVs… generates new UVs
   for any mesh. Vertex colors load from OBJ, glTF and FBX, with a Vertex color view.
 - Turntables as animated GIFs.
+- Better automatic UV packing (skyline with rotation: about 35% more coverage on curved
+  meshes); a 200k-triangle mesh unwraps in a quarter of a second.
+- Composite submits faster with many layers (per-layer generator buffers are reused).
 
 ### Fixed
 
@@ -159,6 +167,7 @@ All notable changes to TexForge are listed here. The format follows
 - Two editors running at once no longer make the second one offer crash recovery, and the
   second one doesn't autosave over the first's recovery file.
 - OBJ material files are copied into the project, so file materials survive a save.
+- The wireframe no longer draws hidden parts; smart material paint is resampled smoothly.
 - Planar fill projections ignored the 2D rotation; spherical projections shimmer less at the
   poles.
 

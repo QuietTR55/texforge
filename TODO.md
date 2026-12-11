@@ -90,6 +90,15 @@ import, mipmapped viewport sampling, export presets dialog, 21 tests.
 - [x] Vertex colors (OBJ/glTF/FBX), vertex color ID maps and view, object-space mesh maps
 - [x] Fix: OBJ material files weren't copied into projects
 
+2026-12-11, eighth batch (6 feature branches, 431 tests):
+- [x] Pattern mask generator; leaking rust, bricks and tiles reworked (checked in renders)
+- [x] Mask effects (blur, levels, grow/shrink, sharpen, gradient)
+- [x] Smart masks (.tfmask, eight built-ins)
+- [x] Lasso / polygon lasso fills (3D and 2D, face based)
+- [x] Skyline UV packing, wireframe hides hidden parts, bilinear smart material paint
+- [x] Reused generator uniform buffers (CPU submit 6.3 → 4.5 ms at 2048²×30); bench
+      survives GPU out-of-memory
+
 ## Needs a human
 
 Nobody has clicked through any of the new UI. Engine-side behavior is covered by tests; the
@@ -138,6 +147,9 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
       .gpl files from GIMP/Krita; Auto unwrap on a real game mesh (chart count, packing);
       GIF turntable size and look; vertex-color meshes from Blender; the new patterns in
       triplanar and the six new smart materials on real models.
+- [ ] Eighth batch: Pattern generator controls; Mask effects window on a painted mask; Smart
+      masks section (save, apply, delete); lasso and polygon lasso feel (Enter/double click,
+      Esc) in 3D and 2D.
 - [ ] Release workflow has never run: try a `workflow_dispatch` run before the first tag.
 - [ ] `cargo fmt`: the code doesn't match rustfmt at any width. One big formatting commit
       (with a `rustfmt.toml`, e.g. `max_width = 130`) then `fmt --check` in CI?
@@ -157,11 +169,11 @@ panels and shortcuts only compile and survive a 20 s launch under Xvfb.
 - The memory warning is an estimate (wgpu reports no VRAM size) and only guards resolution
   changes. A second editor running at once doesn't autosave.
 - Turntable GIFs use a fixed palette per frame (no video formats).
-- A fill's color pattern multiplies the color, so patterns can't yet act as a mask between
-  two colors: "Leaking rust" shows blotches rather than streaks. A Pattern mask generator
-  would fix it.
-- The auto unwrap packs bounding rectangles on shelves (about 40% coverage on curved
-  meshes) and has no chart size cap. Wireframe overlay still draws hidden faces.
+- The auto unwrap packs bounding rectangles (about 52% coverage on a torus, 69% on a
+  sphere) and has no chart size cap or tiny-chart merge.
+- Lasso fills select whole faces by their centre; there is no pixel-accurate lasso. Mask
+  effects ignore UV island borders (blur and grow can bleed across seams by their radius)
+  and have no live preview.
 - Thickness bake is approximate for meshes with holes; the Light generator casts no shadows.
 - FBX: 7.x only (FBX 6 ASCII is refused); only the XYZ rotation order is tested. "Reload mesh" re-reads the project's own copy
   once saved.

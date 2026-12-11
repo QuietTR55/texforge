@@ -171,8 +171,11 @@ source), but only with the target set to **Content**, not the mask.
    **UV island**, **Whole mesh**.
 3. Click on the mesh to fill the triangle, part, UV island or whole mesh under the cursor.
    The faces under the cursor are highlighted first.
-4. Drag a rectangle to fill every face inside it. Tick **Rectangle skips hidden faces** to
-   leave out faces that face away from the camera.
+4. Drag a rectangle to fill every face inside it. With **Shape** set to **Lasso**, hold and
+   draw an outline instead; with **Polygon lasso**, click corners and double-click or press
+   Enter to close (Esc cancels). Faces whose centre is inside are filled, expanded to the
+   fill mode's units. Tick **Skip hidden faces** to leave out faces you can't see. The
+   lasso also works in the 2D view, by each face's UV centre.
 
 Paint fills with the brush material. Erase clears the fill. Press `B` to return to the
 brush.
@@ -466,6 +469,10 @@ The drop-down lists these generators (labels as shown in the editor):
 - **Light (directional)**: controls **Direction** (a vector) and **Wrap**.
 - **Color selection (ID)**: uses the color ID map (see [Color ID maps](#color-id-maps)).
 - **Anchor (paint layer)**: uses an anchor layer (see [Anchors](#anchors)).
+- **Pattern (procedural)**: any procedural pattern (bricks, tiles, scratches, grunge, leaks,
+  checker, …) as a mask, with **Scale** and **Object** (triplanar, no seams) or **UV**
+  projection. Use it to put a second material in the mortar of bricks, rust in streaks, or
+  dirt in grunge.
 
 Most generators share these controls, shown under the drop-down:
 
@@ -489,6 +496,29 @@ run in order, each with its own combine operation:
 - Each effect has an **On** checkbox, an operation drop-down, an **Opacity** slider, and
   **Up**, **Down**, **Remove** buttons.
 - The operations are **Multiply**, **Add**, **Subtract**, **Max**, **Min**, **Replace**.
+
+### Smart masks
+
+The **Smart masks** section of the Materials window holds ready-made mask setups (a generator
+and its effects). Click one to give the selected layer that mask, as one undo step:
+
+- **Edge wear (soft)**, **Edge wear (chipped)**, **Cavity dirt** (needs the AO bake, and only
+  finds concave areas), **Dust on top**, **Leaks from top**, **Ground dirt**,
+  **Scratches on edges**, **Sun-bleached**.
+
+**Save current mask as smart mask** stores the selected layer's setup in your library as a
+`.tfmask` file (anchor references are left out). Paint layers and locked layers can't take a
+smart mask.
+
+### Mask effects
+
+For painted masks, **Mask > Mask effects…** in the layer's right-click menu applies one of:
+
+- **Blur** (radius in texels), **Levels** (input and output range, gamma), **Grow / shrink**
+  (by up to 32 texels), **Sharpen**, and **Gradient** (a linear ramp between two UV points).
+
+Each **Apply** is one undo step. There is no live preview: undo and try again. Blur and grow
+work on the texture, so they can bleed across UV seams by their radius.
 
 ### Anchors
 
